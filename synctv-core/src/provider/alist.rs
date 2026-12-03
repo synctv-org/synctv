@@ -561,6 +561,99 @@ fn alist_route_selection(
     }
 }
 
+/// Whether an Alist/OpenList playback URL is streamed by the server's own
+/// web proxy.
+///
+/// Alist and OpenList answer `fs/get` with two kinds of playback URLs. With
+/// the storage web proxy enabled, or for proxy-only storages, the URL points
+/// at the server's `/p/` endpoint, which fetches the storage link itself and
+/// sends whatever headers the storage requires, so any HTTP client can play
+/// it as is. Any other URL is the storage's own link, which may be bound to
+/// the `User-Agent` that requested it (115 Cloud) or require a
+/// storage-specific one (Baidu Netdisk); the response does not tell the two
+/// apart beyond the `/p/` prefix.
+fn is_alist_web_proxy_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| parsed.path().starts_with("/p/"))
+}
+
+/// The playback routes of one mode as handed to a client that cannot attach
+/// custom headers.
+///
+/// Such a client cannot send the provider `User-Agent`, and the web proxy
+/// URL does not need it, so the header is dropped from web proxy routes to
+/// keep them eligible for direct playback. Storage links keep the header:
+/// their playback can depend on it, so the capability check continues to
+/// withhold them from these clients. Clients that can attach headers, and
+/// requests without a profile, get the routes unchanged.
+fn alist_routes_for_client(
+    source: &PlaybackInfo,
+    client_profile: Option<&PlaybackClientProfile>,
+) -> PlaybackInfo {
+    if client_profile.is_none_or(|profile| profile.supports_custom_http_headers) {
+        return source.clone();
+    }
+    let medias = source
+        .medias
+        .iter()
+        .map(|media| match &media.provider {
+            PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
+                url,
+                locator,
+                resource,
+                ..
+            }) if is_alist_web_proxy_url(url) => PlaybackMedia {
+                name: media.name.clone(),
+                format: media.format.clone(),
+                expire_at: media.expire_at,
+                metadata: media.metadata.clone(),
+                p2p_swarm_id: media.p2p_swarm_id.clone(),
+                provider: PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
+                    url: url.clone(),
+                    headers: HashMap::new(),
+                    locator: locator.clone(),
+                    resource: resource.clone(),
+                }),
+            },
+            _ => media.clone(),
+        })
+        .collect();
+    let subtitles = source
+        .subtitles
+        .iter()
+        .map(|subtitle| match &subtitle.provider {
+            PlaybackSubtitleProvider::Alist(PlaybackAlistSubtitle::Refresh {
+                url,
+                locator,
+                resource,
+                expires_at,
+                ..
+            }) if is_alist_web_proxy_url(url) => PlaybackSubtitle {
+                name: subtitle.name.clone(),
+                language: subtitle.language.clone(),
+                format: subtitle.format.clone(),
+                p2p_swarm_id: subtitle.p2p_swarm_id.clone(),
+                provider: PlaybackSubtitleProvider::Alist(PlaybackAlistSubtitle::Refresh {
+                    url: url.clone(),
+                    headers: HashMap::new(),
+                    expires_at: *expires_at,
+                    locator: locator.clone(),
+                    resource: resource.clone(),
+                }),
+            },
+            _ => subtitle.clone(),
+        })
+        .collect();
+    PlaybackInfo {
+        thumbnail: source.thumbnail.clone(),
+        medias,
+        default_media_index: source.default_media_index,
+        subtitles,
+        default_subtitle_index: source.default_subtitle_index,
+        danmakus: source.danmakus.clone(),
+        default_danmaku_index: source.default_danmaku_index,
+    }
+}
+
 fn mark_alist_playback_resources(
     result: &mut PlaybackResult,
     version: &str,
@@ -591,7 +684,7 @@ fn mark_alist_playback_resources(
         if selection.direct
             && let Some(direct_info) = super::build_direct_playback_info_for_client(
                 &mode_name,
-                &original_info,
+                &alist_routes_for_client(&original_info, client_profile),
                 client_profile,
             )
         {
@@ -3907,6 +4000,268 @@ mod tests {
             proxy.subtitles[0].expiration_timestamp(),
             Some(transport_expires_at)
         );
+    }
+
+    /// Browser profile as sent by the web client: it cannot attach custom
+    /// headers (`User-Agent` among them) and plays HTTPS media directly.
+    fn web_progressive_profile() -> PlaybackClientProfile {
+        PlaybackClientProfile {
+            profile_version: super::super::CURRENT_PLAYBACK_CLIENT_PROFILE_VERSION,
+            environment: super::super::PlaybackClientEnvironment::Web,
+            media_capabilities: vec![super::super::PlaybackMediaCapability {
+                transport: super::super::PlaybackMediaTransport::Progressive,
+                container: Some(super::super::PlaybackContainer::Mp4),
+                video_codec: Some(super::super::PlaybackVideoCodec::H264),
+                audio_codec: Some(super::super::PlaybackAudioCodec::Aac),
+                pipeline: super::super::PlaybackMediaPipeline::Native,
+                codec_string: None,
+            }],
+            supports_custom_http_headers: false,
+            supports_provider_proxy: true,
+            supports_insecure_http_media: false,
+            ..Default::default()
+        }
+    }
+
+    fn direct_result(
+        locator: &AlistPlaybackLocator,
+        media_url: &str,
+        subtitle_url: &str,
+    ) -> PlaybackResult {
+        PlaybackResult {
+            playback_infos: HashMap::from([(
+                "direct".to_string(),
+                PlaybackInfo {
+                    thumbnail: None,
+                    medias: vec![playback_media(
+                        "movie.mp4".to_string(),
+                        "mp4".to_string(),
+                        None,
+                        PlaybackMediaProvider::Alist(PlaybackAlistMedia::Direct {
+                            url: media_url.to_string(),
+                            headers: alist_headers(),
+                            locator: locator.clone(),
+                            resource: AlistPlaybackMediaLocator::File,
+                        }),
+                    )],
+                    default_media_index: Some(0),
+                    subtitles: vec![PlaybackSubtitle {
+                        name: "movie.srt".to_string(),
+                        language: "und".to_string(),
+                        format: "srt".to_string(),
+                        p2p_swarm_id: None,
+                        provider: PlaybackSubtitleProvider::Alist(PlaybackAlistSubtitle::Refresh {
+                            url: subtitle_url.to_string(),
+                            headers: alist_headers(),
+                            expires_at: None,
+                            locator: locator.clone(),
+                            resource: AlistPlaybackSubtitleLocator::RelatedFile {
+                                path: "/movie.srt".to_string(),
+                            },
+                        }),
+                    }],
+                    default_subtitle_index: Some(0),
+                    danmakus: Vec::new(),
+                    default_danmaku_index: None,
+                },
+            )]),
+            default_mode: "direct".to_string(),
+            provider: crate::models::SourceProvider::Alist,
+            provider_instance_name: None,
+            duration_seconds: None,
+            playback_kind: Some(crate::models::PlaybackKind::Regular),
+            metadata: None,
+        }
+    }
+
+    fn mark_for(
+        result: &mut PlaybackResult,
+        proxy_mode: crate::models::PlaybackProxyMode,
+        profile: Option<&PlaybackClientProfile>,
+    ) {
+        mark_alist_playback_resources(
+            result,
+            "version",
+            crate::SystemClock.now().timestamp() + 3_600,
+            proxy_mode,
+            profile,
+        );
+    }
+
+    const WEB_PROXY_VIDEO: &str =
+        "https://openlist.example.test/p/115/Movie/video.mp4?sign=web-proxy-signature";
+    const WEB_PROXY_SUBTITLE: &str =
+        "https://openlist.example.test/p/115/Movie/video.srt?sign=web-proxy-signature";
+    // A storage link as returned for a storage without the web proxy.
+    const STORAGE_VIDEO: &str = "https://cdn.example.test/115/Movie/video.mp4?sign=storage-sign";
+    const STORAGE_SUBTITLE: &str = "https://cdn.example.test/115/Movie/video.srt?sign=storage-sign";
+
+    #[test]
+    fn only_web_proxy_urls_are_recognized() {
+        for url in [
+            "https://openlist.example.test/p/Movie/video.mp4",
+            "https://openlist.example.test/p/Movie%20Folder/video.mp4?sign=web-proxy-signature",
+            "http://127.0.0.1:5244/p/video.mp4?sign=web-proxy-signature",
+        ] {
+            assert!(is_alist_web_proxy_url(url), "{url}");
+        }
+        for url in [
+            "https://cdn.example.test/115/Movie/video.mp4?sign=storage-sign",
+            "https://openlist.example.test/d/Movie/video.mp4?sign=web-proxy-signature",
+            "https://openlist.example.test/p",
+            "https://openlist.example.test/api/fs/get",
+            "/p/Movie/video.mp4",
+        ] {
+            assert!(!is_alist_web_proxy_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn web_client_plays_web_proxy_routes_directly() {
+        // With proxy mode DirectOnly this used to leave no route at all,
+        // surfacing as "No playback route matches the client capabilities
+        // and proxy mode DirectOnly".
+        let locator = locator(UserId::new());
+        let profile = web_progressive_profile();
+        let mut result = direct_result(&locator, WEB_PROXY_VIDEO, WEB_PROXY_SUBTITLE);
+
+        mark_for(
+            &mut result,
+            crate::models::PlaybackProxyMode::DirectOnly,
+            Some(&profile),
+        );
+
+        assert_eq!(result.default_mode, "direct");
+        assert_eq!(result.playback_infos.len(), 1);
+        let direct = &result.playback_infos["direct"];
+        assert_eq!(direct.medias.len(), 1);
+        assert!(direct.medias[0].upstream_headers().is_empty());
+        assert_eq!(direct.medias[0].upstream_url(), Some(WEB_PROXY_VIDEO));
+        assert_eq!(direct.subtitles.len(), 1);
+        assert!(direct.subtitles[0].upstream_headers().is_empty());
+        assert_eq!(direct.subtitles[0].upstream_url(), WEB_PROXY_SUBTITLE);
+    }
+
+    #[test]
+    fn web_client_keeps_the_proxy_route_beside_the_web_proxy_route() {
+        let locator = locator(UserId::new());
+        let profile = web_progressive_profile();
+        let mut result = direct_result(&locator, WEB_PROXY_VIDEO, WEB_PROXY_SUBTITLE);
+
+        mark_for(
+            &mut result,
+            crate::models::PlaybackProxyMode::DirectPrefer,
+            Some(&profile),
+        );
+
+        // The browser now fetches the storage through the Alist/OpenList web
+        // proxy itself; the SyncTV proxy route remains as the fallback.
+        assert_eq!(result.default_mode, "direct");
+        assert!(result.playback_infos.contains_key("proxy_direct"));
+    }
+
+    #[test]
+    fn web_client_is_still_withheld_storage_links() {
+        // A storage link may be bound to the provider User-Agent that
+        // requested it or need a storage-specific one, which a browser cannot
+        // send, so these routes are unchanged: withheld from the direct side,
+        // served through the SyncTV proxy instead.
+        let locator = locator(UserId::new());
+        let profile = web_progressive_profile();
+
+        let mut direct_only = direct_result(&locator, STORAGE_VIDEO, STORAGE_SUBTITLE);
+        mark_for(
+            &mut direct_only,
+            crate::models::PlaybackProxyMode::DirectOnly,
+            Some(&profile),
+        );
+        assert!(direct_only.playback_infos.is_empty());
+
+        for mode in [
+            crate::models::PlaybackProxyMode::DirectPrefer,
+            crate::models::PlaybackProxyMode::Prefer,
+            crate::models::PlaybackProxyMode::Auto,
+        ] {
+            let mut result = direct_result(&locator, STORAGE_VIDEO, STORAGE_SUBTITLE);
+            mark_for(&mut result, mode, Some(&profile));
+            assert!(!result.playback_infos.contains_key("direct"), "{mode:?}");
+            assert_eq!(result.default_mode, "proxy_direct", "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn clients_that_attach_headers_keep_the_provider_user_agent() {
+        // A native client sends the route headers, and a 115 Cloud link is
+        // bound to the User-Agent that requested it, so the header stays on
+        // every route handed to such a client.
+        let locator = locator(UserId::new());
+        let native = PlaybackClientProfile {
+            supports_custom_http_headers: true,
+            ..web_progressive_profile()
+        };
+        for url in [WEB_PROXY_VIDEO, STORAGE_VIDEO] {
+            for profile in [None, Some(&native)] {
+                let mut result = direct_result(&locator, url, WEB_PROXY_SUBTITLE);
+                mark_for(
+                    &mut result,
+                    crate::models::PlaybackProxyMode::DirectOnly,
+                    profile,
+                );
+                let direct = &result.playback_infos["direct"];
+                assert_eq!(
+                    direct.medias[0].upstream_headers(),
+                    alist_headers(),
+                    "{url}"
+                );
+                assert_eq!(
+                    direct.subtitles[0].upstream_headers(),
+                    alist_headers(),
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn link_requests_send_the_provider_user_agent() {
+        // 115 Cloud binds a download link to the User-Agent that requested
+        // it, so the `fs/get` request and the proxy fetch have to agree on it.
+        let config = ResolvedAlistConfig {
+            host: "https://openlist.example.test".to_string(),
+            token: "token".to_string(),
+            server_id: "server-1".to_string(),
+            path: "/movie.mp4".to_string(),
+            password: None,
+            credential_owner_user_id: UserId::new(),
+            credential_owner_id: "owner-1".to_string(),
+            credential_revision: "revision-1".to_string(),
+            provider_instance_name: None,
+        };
+        let request = alist_fs_get_request(&config, "/movie.mp4".to_string());
+        assert_eq!(request.headers, alist_headers());
+        assert_eq!(
+            alist_headers().get("User-Agent").map(String::as_str),
+            Some(synctv_media_providers::PROVIDER_USER_AGENT)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_fetches_send_the_provider_user_agent() -> TestResult {
+        let client = Arc::new(RotatingAlistClient::default());
+        let provider = test_provider(client)?;
+        let access = TestAccessService::default();
+
+        let target = provider
+            .resolve_media_target(
+                &locator(UserId::new()),
+                &AlistPlaybackMediaLocator::File,
+                &access,
+                None,
+            )
+            .await?;
+
+        assert_eq!(target.headers, alist_headers());
+        Ok(())
     }
 
     #[test]

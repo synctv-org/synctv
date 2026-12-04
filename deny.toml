@@ -11,6 +11,7 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained with no safe upgrade; used only for duration formatting - drop this ignore when the workspace migrates to a maintained formatter" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no fixed successor release; used pervasively for wall-clock timestamps and also pulled in transitively (cel, codegen) - drop this ignore when the workspace migrates to jiff or time" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained with no safe upgrade (announced alongside chrono); timezone database for chrono - drop together with RUSTSEC-2026-0543" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is reached through jsonwebtoken 11 -> ed25519-dalek 2 and through opaque-ke 4.1.0-pre.2 -> voprf 0.5, and only its AVX-512 backend is affected, which nightly x86_64 builds select at runtime; .cargo/config.toml forces the serial backend on those builds (every other target already gets it from the crate's build script), the workaround the advisory gives for 4.0.0-4.1.3, which compiles the vector backends out - the fix (curve25519-dalek >=5.1.0) needs both chains to move first: jsonwebtoken 12 (the workspace pins =11.1.0) and opaque-ke 5.0.0-pre.0, a pre-release that also moves to elliptic-curve 0.14; drop this ignore and the rustflag once every chain is on curve25519-dalek >=5.1.0" },
 ]
 
 [licenses]

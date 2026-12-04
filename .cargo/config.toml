@@ -8,7 +8,23 @@
 # with coherence, which exceeds hosted CI runners; see rust-lang/rust#161748.
 # -Zthreads=8 (parallel frontend) measured 32s vs 53s at -Zthreads=1 with a
 # +0.9 GB peak difference on the same crate - a good trade for 16 GB runners.
-rustflags = ["-Zthreads=8", "-Zshare-generics=y", "-Znext-solver=coherence"]
+#
+# curve25519-dalek 4.1.3 picks its AVX-512 backend at runtime on nightly x86_64
+# builds, and that backend miscomputes scalar multiplication with
+# attacker-chosen points (RUSTSEC-2026-0620). 4.x has no switch that keeps
+# AVX2 while dropping AVX-512, so the serial backend is forced as the advisory
+# recommends for 4.0.0-4.1.3; it compiles the vector backends out entirely.
+# The override only changes x86_64 builds: every other target already gets the
+# serial backend from the crate's build script. Builds that set RUSTFLAGS
+# replace these lists and lose the override. Remove it together with the
+# RUSTSEC-2026-0620 ignore entries once every chain is on
+# curve25519-dalek >= 5.1.0.
+rustflags = [
+    "-Zthreads=8",
+    "-Zshare-generics=y",
+    "-Znext-solver=coherence",
+    '--cfg=curve25519_dalek_backend="serial"',
+]
 
 # lld replaces bfd for native Linux links: test binaries and dev builds link
 # several times faster, and -Wl,-z,pack-relative-relocs keeps release binaries
@@ -20,6 +36,7 @@ rustflags = [
     "-Zthreads=8",
     "-Zshare-generics=y",
     "-Znext-solver=coherence",
+    '--cfg=curve25519_dalek_backend="serial"',
     "-C", "link-arg=-fuse-ld=lld",
     "-C", "link-arg=-Wl,-z,pack-relative-relocs",
 ]
@@ -29,6 +46,7 @@ rustflags = [
     "-Zthreads=8",
     "-Zshare-generics=y",
     "-Znext-solver=coherence",
+    '--cfg=curve25519_dalek_backend="serial"',
     "-C", "link-arg=-fuse-ld=lld",
     "-C", "link-arg=-Wl,-z,pack-relative-relocs",
 ]

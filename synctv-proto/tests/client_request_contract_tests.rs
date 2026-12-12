@@ -76,6 +76,18 @@ fn alist_playlist_source_config(
     })
 }
 
+/// A violation's text carries the rule's message, so the id that names a
+/// message-level rule is only available from the violation itself.
+fn violates_rule(error: &prost_protovalidate::Error, rule_id: &str) -> bool {
+    let prost_protovalidate::Error::Validation(error) = error else {
+        panic!("expected a validation error, got: {error}");
+    };
+    error
+        .violations()
+        .iter()
+        .any(|violation| violation.rule_id() == rule_id)
+}
+
 #[test]
 fn playback_resources_share_the_explicit_p2p_delivery_contract() {
     let pool = &synctv_proto::DESCRIPTOR_POOL;
@@ -833,10 +845,12 @@ fn test_unlink_provider_request_requires_instance_for_specific_identity() {
     };
 
     let error = synctv_proto::validate(&request).expect_err("request should be invalid");
-    let message = error.to_string();
     assert!(
-        message.contains("oauth2.unlink_provider.instance_for_specific_identity"),
-        "{message}"
+        violates_rule(
+            &error,
+            "oauth2.unlink_provider.instance_for_specific_identity"
+        ),
+        "{error}"
     );
 }
 
@@ -1053,10 +1067,9 @@ fn test_update_playback_state_rejects_missing_type() {
     };
 
     let error = synctv_proto::validate(&request).expect_err("request should be invalid");
-    let message = error.to_string();
     assert!(
-        message.contains("update_playback_state.type_required"),
-        "{message}"
+        violates_rule(&error, "update_playback_state.type_required"),
+        "{error}"
     );
 }
 

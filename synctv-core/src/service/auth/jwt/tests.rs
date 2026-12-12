@@ -151,7 +151,8 @@ fn test_empty_token_identity_fields_are_rejected_during_decode() {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+                &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes())
+                    .expect("test HMAC key is accepted"),
             ),
             "malformed token should encode",
         );
@@ -233,7 +234,8 @@ fn test_access_token_rejects_invalid_user_id_claim() {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes())
+                .expect("test HMAC key is accepted"),
         ),
         "manually encoded access token should sign",
     );
@@ -261,7 +263,8 @@ fn test_guest_token_rejects_invalid_room_id_claim() {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes())
+                .expect("test HMAC key is accepted"),
         ),
         "manually encoded guest token should sign",
     );
@@ -442,7 +445,8 @@ fn test_claims_credential_binding_rejects_malformed_binding() {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+                &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes())
+                    .expect("test HMAC key is accepted"),
             ),
             "malformed token should encode",
         );
@@ -467,7 +471,8 @@ fn test_claims_credential_binding_rejects_malformed_binding() {
         encode(
             &Header::new(Algorithm::HS256),
             &invalid_webauthn,
-            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()),
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes())
+                .expect("test HMAC key is accepted"),
         ),
         "malformed token should encode",
     );
@@ -586,7 +591,7 @@ fn test_expired_token_is_rejected() {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).expect("test HMAC key is accepted"),
         ),
         "expired token should encode",
     );

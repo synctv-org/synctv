@@ -1579,17 +1579,20 @@ async fn assert_restore_identity_conflict_modes(pool: PgPool) {
     assert!(
         restored
             .released_identities
-            .contains(&"username:restore_conflict".to_string())
+            .iter()
+            .any(|identity| identity == "username:restore_conflict")
     );
     assert!(
         restored
             .released_identities
-            .contains(&"email:restore-conflict@example.com".to_string())
+            .iter()
+            .any(|identity| identity == "email:restore-conflict@example.com")
     );
     assert!(
         restored
             .released_identities
-            .contains(&"oauth2:github:restore-conflict-subject".to_string())
+            .iter()
+            .any(|identity| identity == "oauth2:github:restore-conflict-subject")
     );
     assert_eq!(
         service

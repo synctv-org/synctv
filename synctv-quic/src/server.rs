@@ -358,6 +358,9 @@ async fn drive_webtransport_session<S, ReqBody, ResBody, F>(
     // wrapper to satisfy the loop's move check.
     let mut session_done_tx = Some(session_done_tx);
     let mut session_done = Some(session_done);
+    // WebTransport streams classified off the accept loop. The first one is
+    // the control stream and is taken by the loop; later ones are dropped.
+    let (control_stream_tx, mut control_stream_rx) = tokio::sync::mpsc::channel(1);
     let establishment_deadline = tokio::time::sleep(WT_ESTABLISHMENT_DEADLINE);
     tokio::pin!(establishment_deadline);
     loop {
@@ -373,39 +376,55 @@ async fn drive_webtransport_session<S, ReqBody, ResBody, F>(
             }
             accepted = session.accept_bi() => {
                 match accepted {
-                    Ok(Some(h3_webtransport::server::AcceptedBi::BidiStream(_session_id, stream))) => {
-                        if frame_stream_taken {
-                            // The realtime protocol uses exactly one control
-                            // stream; surplus bidis are dropped (resetting them).
-                            continue;
-                        }
-                        frame_stream_taken = true;
-                        let driver = crate::webtransport::share_session(Arc::clone(&session), stream);
-                        let handler = Arc::clone(&handler);
-                        let request = request.clone();
-                        let done_tx = session_done_tx.take();
-                        tokio::spawn(async move {
-                            handler.run_session(request, driver).await;
-                            if let Some(done_tx) = done_tx {
-                                let _ = done_tx.send(());
-                            }
-                        });
-                    }
-                    Ok(Some(h3_webtransport::server::AcceptedBi::Request(mut request, stream))) => {
-                        // Requests arriving on an established WebTransport
-                        // session are rebuilt from the h3 parts, so the peer
-                        // address must be re-attached for them as well.
-                        request.extensions_mut().insert(peer);
+                    // A stream's kind is only known once its first frame
+                    // arrives, so classification runs in its own task: a
+                    // stream that stays silent holds up nothing else.
+                    Ok(Some(resolver)) => {
+                        let control_stream_tx = control_stream_tx.clone();
                         let mut service = service.clone();
                         let make_body = make_body.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = serve_request(stream, request, make_body, &mut service).await {
-                                tracing::debug!(error = %error, "HTTP/3 request failed");
+                            match resolver.resolve().await {
+                                Ok(h3_webtransport::server::AcceptedBi::BidiStream(_session_id, stream)) => {
+                                    // A closed session drops the stream with the channel.
+                                    let _ = control_stream_tx.send(stream).await;
+                                }
+                                Ok(h3_webtransport::server::AcceptedBi::Request(mut request, stream)) => {
+                                    // Requests arriving on an established WebTransport
+                                    // session are rebuilt from the h3 parts, so the peer
+                                    // address must be re-attached for them as well.
+                                    request.extensions_mut().insert(peer);
+                                    if let Err(error) = serve_request(stream, request, make_body, &mut service).await {
+                                        tracing::debug!(error = %error, "HTTP/3 request failed");
+                                    }
+                                }
+                                Err(_) => {}
                             }
                         });
                     }
                     Ok(None) | Err(_) => return,
                 }
+            }
+            control_stream = control_stream_rx.recv() => {
+                let Some(stream) = control_stream else {
+                    continue;
+                };
+                if frame_stream_taken {
+                    // The realtime protocol uses exactly one control
+                    // stream; surplus bidis are dropped (resetting them).
+                    continue;
+                }
+                frame_stream_taken = true;
+                let driver = crate::webtransport::share_session(Arc::clone(&session), stream);
+                let handler = Arc::clone(&handler);
+                let request = request.clone();
+                let done_tx = session_done_tx.take();
+                tokio::spawn(async move {
+                    handler.run_session(request, driver).await;
+                    if let Some(done_tx) = done_tx {
+                        let _ = done_tx.send(());
+                    }
+                });
             }
             accepted_uni = session.accept_uni() => {
                 match accepted_uni {

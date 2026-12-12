@@ -864,24 +864,44 @@ mod tests {
         let manager = test_manager();
 
         let types = manager.list_types();
-        assert!(types.contains(&"alist".to_string()));
-        assert!(types.contains(&"bilibili".to_string()));
-        assert!(types.contains(&"live_proxy".to_string()));
-        assert!(types.contains(&"cloudreve".to_string()));
-        assert!(types.contains(&"twitch".to_string()));
-        assert!(types.contains(&"youtube".to_string()));
-        assert!(types.contains(&"huya".to_string()));
-        assert!(types.contains(&"douyu".to_string()));
-        assert!(types.contains(&"douyin".to_string()));
-        assert!(types.contains(&"tiktok".to_string()));
-        assert!(types.contains(&"acfun".to_string()));
-        assert!(types.contains(&"cctv".to_string()));
-        assert!(types.contains(&"fnos".to_string()));
-        assert!(types.contains(&"qnap".to_string()));
-        assert!(types.contains(&"synology".to_string()));
-        assert!(types.contains(&"nextcloud".to_string()));
-        assert!(types.contains(&"seafile".to_string()));
-        assert!(types.contains(&"truenas".to_string()));
+        assert!(types.iter().any(|provider_type| provider_type == "alist"));
+        assert!(
+            types
+                .iter()
+                .any(|provider_type| provider_type == "bilibili")
+        );
+        assert!(
+            types
+                .iter()
+                .any(|provider_type| provider_type == "live_proxy")
+        );
+        assert!(
+            types
+                .iter()
+                .any(|provider_type| provider_type == "cloudreve")
+        );
+        assert!(types.iter().any(|provider_type| provider_type == "twitch"));
+        assert!(types.iter().any(|provider_type| provider_type == "youtube"));
+        assert!(types.iter().any(|provider_type| provider_type == "huya"));
+        assert!(types.iter().any(|provider_type| provider_type == "douyu"));
+        assert!(types.iter().any(|provider_type| provider_type == "douyin"));
+        assert!(types.iter().any(|provider_type| provider_type == "tiktok"));
+        assert!(types.iter().any(|provider_type| provider_type == "acfun"));
+        assert!(types.iter().any(|provider_type| provider_type == "cctv"));
+        assert!(types.iter().any(|provider_type| provider_type == "fnos"));
+        assert!(types.iter().any(|provider_type| provider_type == "qnap"));
+        assert!(
+            types
+                .iter()
+                .any(|provider_type| provider_type == "synology")
+        );
+        assert!(
+            types
+                .iter()
+                .any(|provider_type| provider_type == "nextcloud")
+        );
+        assert!(types.iter().any(|provider_type| provider_type == "seafile"));
+        assert!(types.iter().any(|provider_type| provider_type == "truenas"));
         assert_eq!(types.len(), 21);
     }
 

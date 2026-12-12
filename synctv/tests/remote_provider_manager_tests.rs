@@ -891,7 +891,9 @@ async fn scenario_redis_invalidation_on_delete() {
         .await
         .checked("test operation should succeed");
     assert!(
-        !instances2.contains(&"test-instance-5".to_string()),
+        !instances2
+            .iter()
+            .any(|instance| instance == "test-instance-5"),
         "Manager2 should not list deleted instance"
     );
     let status = manager2.runtime_status("test-instance-5").await;
@@ -1396,7 +1398,9 @@ async fn scenario_tls_configuration_secure() {
         .await
         .checked("test operation should succeed");
     assert!(
-        instances.contains(&"test-instance-8".to_string()),
+        instances
+            .iter()
+            .any(|instance| instance == "test-instance-8"),
         "Should list the TLS instance"
     );
 }
@@ -2143,7 +2147,9 @@ async fn scenario_manager_without_redis() {
         .await
         .checked("test operation should succeed");
     assert!(
-        instances.contains(&"test-instance-19".to_string()),
+        instances
+            .iter()
+            .any(|instance| instance == "test-instance-19"),
         "Should list the instance even without Redis"
     );
 

@@ -137,7 +137,8 @@ async fn test_jwt_expiry_enforcement() {
     };
 
     let secret = "test-secret-key-for-integration-tests-minimum-length-32-chars";
-    let encoding_key = EncodingKey::from_secret(secret.as_bytes());
+    let encoding_key =
+        EncodingKey::from_secret(secret.as_bytes()).expect("test HMAC key is accepted");
     let expired_token = ok(
         encode(&Header::new(Algorithm::HS256), &claims, &encoding_key),
         "expired token should encode",
@@ -265,7 +266,8 @@ async fn test_jwt_wrong_algorithm_rejection() {
     };
 
     let secret = "test-secret-key-for-integration-tests-minimum-length-32-chars";
-    let encoding_key = EncodingKey::from_secret(secret.as_bytes());
+    let encoding_key =
+        EncodingKey::from_secret(secret.as_bytes()).expect("test HMAC key is accepted");
     let wrong_alg_token = ok(
         encode(&Header::new(Algorithm::HS512), &claims, &encoding_key),
         "wrong-algorithm token should encode",
@@ -305,7 +307,8 @@ async fn test_jwt_future_issued_at_rejection() {
     };
 
     let secret = "test-secret-key-for-integration-tests-minimum-length-32-chars";
-    let encoding_key = EncodingKey::from_secret(secret.as_bytes());
+    let encoding_key =
+        EncodingKey::from_secret(secret.as_bytes()).expect("test HMAC key is accepted");
     let future_token = ok(
         encode(&Header::new(Algorithm::HS256), &claims, &encoding_key),
         "future-issued token should encode",
@@ -583,7 +586,8 @@ async fn test_verify_custom_still_validates_expiry() {
     };
 
     // Sign it manually (can't use sign_custom since it adds a valid exp)
-    let encoding_key = EncodingKey::from_secret(secret.as_bytes());
+    let encoding_key =
+        EncodingKey::from_secret(secret.as_bytes()).expect("test HMAC key is accepted");
     let token = ok(
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
@@ -766,7 +770,8 @@ async fn test_expired_refresh_token_rejected() {
     };
 
     let encoding_key =
-        EncodingKey::from_secret(b"test-secret-key-for-integration-tests-minimum-length-32-chars");
+        EncodingKey::from_secret(b"test-secret-key-for-integration-tests-minimum-length-32-chars")
+            .expect("test HMAC key is accepted");
     let expired_token = ok(
         jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &encoding_key),
         "expired refresh token should encode",

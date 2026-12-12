@@ -101,6 +101,7 @@ mod inner {
             }
 
             // Build operator
+            opendal::Executor::install_default(opendal_executor_tokio::TokioExecutor::default());
             opendal::HttpTransporter::install_default(
                 opendal_http_transport_reqwest::ReqwestTransport::default(),
             );

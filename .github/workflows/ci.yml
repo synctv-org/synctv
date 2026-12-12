@@ -34,14 +34,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      VERUS_VERSION: 0.2026.11.22.1ce6a59
-      VERUS_SHA256: c955d5958877f4f907cce80aa996d4239a481984829d82e325938c7bf242b0db
+      VERUS_VERSION: 0.2026.12.06.d8ac11a
+      VERUS_SHA256: 48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e
     steps:
       - uses: actions/checkout@v7
       - name: Install Verus and its Rust toolchain
         working-directory: ${{ runner.temp }}
         run: |
-          rustup toolchain install 1.100.0 --profile minimal
+          rustup toolchain install 1.100.1 --profile minimal
           curl --fail --location --retry 3 -o verus.zip \
             "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip"
           echo "${VERUS_SHA256}  verus.zip" | sha256sum --check
@@ -59,7 +59,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
           components: rustfmt
 
       - name: Check formatting
@@ -75,7 +75,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
           components: clippy
 
       - name: Install build dependencies
@@ -102,7 +102,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler nasm libclang-dev lld
@@ -126,7 +126,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler nasm libclang-dev lld
@@ -148,7 +148,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler nasm libclang-dev lld
@@ -179,7 +179,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -231,7 +231,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -260,7 +260,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install cargo-audit
         run: make install-cargo-audit
@@ -283,7 +283,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install cargo-deny
         run: make install-cargo-deny
@@ -318,7 +318,7 @@ jobs:
       - name: Install Rust nightly
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-11-11
+          toolchain: nightly-2026-12-12
 
       - name: Install build dependencies
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler nasm libclang-dev lld

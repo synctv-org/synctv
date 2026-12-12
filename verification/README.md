@@ -1,13 +1,13 @@
 # Verifying SyncTV backend rules
 
-Run from the workspace root with the official Verus release `0.2026.11.22.1ce6a59` for your platform. Its archive includes the solver, the verified standard library and the launcher. Install the matching Rust toolchain alongside the workspace nightly.
+Run from the workspace root with the official Verus release `0.2026.12.06.d8ac11a` for your platform. Its archive includes the solver, the verified standard library and the launcher. Install the matching Rust toolchain alongside the workspace nightly.
 
 ```sh
-rustup toolchain install 1.100.0 --profile minimal
+rustup toolchain install 1.100.1 --profile minimal
 make verify VERUS=/path/to/extracted/verus
 ```
 
-With the launcher on your PATH, use `make verify`. The CI job checks the Linux archive's SHA-256 digest and runs the same target. When upgrading, update the release, digest and matching Rust version together and recheck every proof. [Official release](https://github.com/verus-lang/verus/releases/tag/release/0.2026.11.22.1ce6a59)
+With the launcher on your PATH, use `make verify`. The CI job checks the Linux archive's SHA-256 digest and runs the same target. When upgrading, update the release, digest and matching Rust version together and recheck every proof. [Official release](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.06.d8ac11a)
 
 ## Why verify these rules
 
@@ -69,9 +69,9 @@ The verification root includes 39 production Rust files across 15 of the 16 back
 
 Use an independently reviewable specification for the property at risk. The permission proofs compare dual-mode conversions to fixed wire layouts. The QUIC decoder and decimal scanner relate each loop iteration to recursive definitions over mathematical integers and sequences. Loop invariants prove indexing and arithmetic safety, and decreasing measures establish termination. At an I/O boundary, add a regression test that exercises the real caller and passes the resulting values to the verified function. [Executable annotations](https://verus-lang.github.io/verus/guide/exec_attr.html) · [Dual-mode specifications](https://verus-lang.github.io/verus/guide/exec_to_spec.html) · [Bit-vector proofs](https://verus-lang.github.io/verus/guide/bitvec.html)
 
-The MFA proof uses sequence membership and the standard library’s sequence lemmas to connect a prefix loop invariant to the complete list. The encoded-path contract uses quantifiers for both existence and earliest match. The email retry proof relates a bounded accumulator to the mathematical sum modulo five and uses bit-vector reasoning for the backoff factor. [Sequence lemmas at the pinned release](https://github.com/verus-lang/verus/blob/1ce6a59/source/vstd/seq_lib.rs) · [Quantifiers and triggers](https://verus-lang.github.io/verus/guide/forall.html)
+The MFA proof uses sequence membership and the standard library’s sequence lemmas to connect a prefix loop invariant to the complete list. The encoded-path contract uses quantifiers for both existence and earliest match. The email retry proof relates a bounded accumulator to the mathematical sum modulo five and uses bit-vector reasoning for the backoff factor. [Sequence lemmas at the pinned release](https://github.com/verus-lang/verus/blob/d8ac11a/source/vstd/seq_lib.rs) · [Quantifiers and triggers](https://verus-lang.github.io/verus/guide/forall.html)
 
-The RTMP contract follows the parser/serializer approach used by Vest. The executable codec refines a specification over byte sequences. A separate framing lemma covers any following payload and any incomplete prefix. Upload planning uses a quantified loop invariant and Euclidean division to relate each generated part and each accepted range to the same layout. [Vest](https://github.com/secure-foundations/vest) · [Verus sequence library](https://github.com/verus-lang/verus/blob/1ce6a59/source/vstd/seq_lib.rs)
+The RTMP contract follows the parser/serializer approach used by Vest. The executable codec refines a specification over byte sequences. A separate framing lemma covers any following payload and any incomplete prefix. Upload planning uses a quantified loop invariant and Euclidean division to relate each generated part and each accepted range to the same layout. [Vest](https://github.com/secure-foundations/vest) · [Verus sequence library](https://github.com/verus-lang/verus/blob/d8ac11a/source/vstd/seq_lib.rs)
 
 Anvil models cluster transitions and dependencies between controllers to reason about eventual progress. CapybaraKV models persistent storage to reason about crashes. SyncTV's timing and upload contracts cover local decisions. Claims about eventual leadership or recovery of a partially completed upload would also require explicit network, storage and failure models. [Anvil](https://github.com/anvil-verifier/anvil) · [CapybaraKV](https://github.com/microsoft/verified-storage)
 

@@ -2,9 +2,11 @@ use aes::Aes256;
 use base64::Engine;
 use cbc::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 use hmac::{Hmac, KeyInit, Mac};
+use rand::TryRng;
+use rand::rngs::SysRng;
 use rsa::pkcs1::DecodeRsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
-use rsa::{Pkcs1v15Encrypt, RsaPublicKey};
+use rsa::{Pkcs1v15Encrypt, PublicKey};
 use sha2::Sha256;
 
 use crate::ProviderClientError;
@@ -19,13 +21,13 @@ pub(crate) struct LoginCipher {
 
 impl LoginCipher {
     pub(crate) fn random() -> Self {
-        use rsa::rand_core::RngCore;
-
-        let mut rng = rsa::rand_core::OsRng;
+        let mut rng = SysRng;
         let mut key = [0_u8; 32];
         let mut iv = [0_u8; 16];
-        rng.fill_bytes(&mut key);
-        rng.fill_bytes(&mut iv);
+        rng.try_fill_bytes(&mut key)
+            .expect("the system random source must be available");
+        rng.try_fill_bytes(&mut iv)
+            .expect("the system random source must be available");
         Self { key, iv }
     }
 
@@ -34,11 +36,11 @@ impl LoginCipher {
         public_key: &str,
         payload: &[u8],
     ) -> Result<serde_json::Value, ProviderClientError> {
-        let public_key = RsaPublicKey::from_public_key_pem(public_key)
-            .or_else(|_| RsaPublicKey::from_pkcs1_pem(public_key))
+        let public_key = PublicKey::from_public_key_pem(public_key)
+            .or_else(|_| PublicKey::from_pkcs1_pem(public_key))
             .map_err(|error| ProviderClientError::Parse(error.to_string()))?;
         let encrypted_key = public_key
-            .encrypt(&mut rsa::rand_core::OsRng, Pkcs1v15Encrypt, &self.key)
+            .encrypt(&mut SysRng, Pkcs1v15Encrypt, &self.key)
             .map_err(|error| ProviderClientError::Parse(error.to_string()))?;
         let encrypted = Aes256CbcEnc::new(&self.key.into(), &self.iv.into())
             .encrypt_padded_vec::<Pkcs7>(payload);

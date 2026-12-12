@@ -894,7 +894,11 @@ async fn load_metrics_tls_server_config(
         }
     })?;
 
-    rustls::ServerConfig::builder()
+    // The metrics listener shares the QUIC listener's crypto provider so one
+    // process serves both with the same TLS stack.
+    rustls::ServerConfig::builder_with_provider(synctv_quic::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the selected provider supports TLS 1.3")
         .with_no_client_auth()
         .with_single_cert(cert_chain, private_key)
         .context("failed to build metrics TLS server config")

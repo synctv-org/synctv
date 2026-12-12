@@ -294,11 +294,15 @@ fn test_build_playback_state_update_rejects_missing_type() -> TestResult {
         synctv_proto::client::UpdatePlaybackStateRequest::default(),
         &codec,
     ))?;
+    let crate::impls::ApiError::InvalidRequest { violations, .. } = err else {
+        return Err(test_error("expected an invalid request error"));
+    };
 
-    let message = err.to_string();
     assert!(
-        message.contains("update_playback_state.type_required") || message.contains("type"),
-        "{message}"
+        violations
+            .iter()
+            .any(|violation| { violation.description == "playback state update type is required" }),
+        "{violations:?}"
     );
     Ok(())
 }

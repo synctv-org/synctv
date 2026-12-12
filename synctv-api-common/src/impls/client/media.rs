@@ -3253,8 +3253,16 @@ mod tests {
             },
             &codec,
         ));
+        let crate::impls::ApiError::InvalidRequest { violations, .. } = err else {
+            panic!("expected an invalid request error, got: {err}");
+        };
 
-        assert!(err.to_string().contains("delete_entries"));
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.description == "delete request cannot be empty"),
+            "{violations:?}"
+        );
     }
 
     #[test]

@@ -490,7 +490,9 @@ mod tests {
             encrypted_payload: "enc:test".to_string(),
             dedupe_key: format!("dedupe-{id}"),
             attempts: 0,
-            next_attempt_at: Utc::now(),
+            // claim_batch compares this with the database clock, which can
+            // trail the test process by a few milliseconds on VM-based Docker.
+            next_attempt_at: Utc::now() - Duration::seconds(1),
             lock_version: 0,
             expires_at: Utc::now() + Duration::hours(1),
             created_at: Utc::now(),

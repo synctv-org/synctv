@@ -332,6 +332,18 @@ mod tests {
         error.to_string()
     }
 
+    /// A violation's text carries the rule's message, so the id that names a
+    /// message-level rule is only available from the violation itself.
+    fn violates_rule(error: &prost_protovalidate::Error, rule_id: &str) -> bool {
+        let prost_protovalidate::Error::Validation(error) = error else {
+            panic!("expected a validation error, got: {error}");
+        };
+        error
+            .violations()
+            .iter()
+            .any(|violation| violation.rule_id() == rule_id)
+    }
+
     fn direct_url_media_source_config(url: &str) -> crate::source_config::MediaSourceConfig {
         crate::source_config::MediaSourceConfig {
             provider: Some(
@@ -1686,53 +1698,50 @@ mod tests {
 
     #[test]
     fn validate_move_media_request_rejects_conflicting_scope_and_selection_modes() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::MoveMediaRequest {
-                media_ids: vec!["media-1".into()],
-                source_playlist_id: Some("playlist-1".into()),
-                target_playlist_id: None,
-                all_from_scope: false,
-                before_media_id: None,
-                after_media_id: None,
-            })
-            .unwrap_err(),
-        );
+        let error = crate::validate(&crate::client::MoveMediaRequest {
+            media_ids: vec!["media-1".into()],
+            source_playlist_id: Some("playlist-1".into()),
+            target_playlist_id: None,
+            all_from_scope: false,
+            before_media_id: None,
+            after_media_id: None,
+        })
+        .unwrap_err();
 
-        assert!(error.contains("move_media.source_scope"), "{error}");
+        assert!(violates_rule(&error, "move_media.source_scope"), "{error}");
     }
 
     #[test]
     fn validate_move_media_request_rejects_missing_media_ids_for_explicit_move() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::MoveMediaRequest {
-                media_ids: Vec::new(),
-                source_playlist_id: None,
-                target_playlist_id: None,
-                all_from_scope: false,
-                before_media_id: None,
-                after_media_id: None,
-            })
-            .unwrap_err(),
-        );
+        let error = crate::validate(&crate::client::MoveMediaRequest {
+            media_ids: Vec::new(),
+            source_playlist_id: None,
+            target_playlist_id: None,
+            all_from_scope: false,
+            before_media_id: None,
+            after_media_id: None,
+        })
+        .unwrap_err();
 
-        assert!(error.contains("move_media.explicit_selection"), "{error}");
+        assert!(
+            violates_rule(&error, "move_media.explicit_selection"),
+            "{error}"
+        );
     }
 
     #[test]
     fn validate_move_media_request_rejects_multiple_anchor_ids() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::MoveMediaRequest {
-                media_ids: vec!["media-1".into()],
-                source_playlist_id: None,
-                target_playlist_id: None,
-                all_from_scope: false,
-                before_media_id: Some("media-before".into()),
-                after_media_id: Some("media-after".into()),
-            })
-            .unwrap_err(),
-        );
+        let error = crate::validate(&crate::client::MoveMediaRequest {
+            media_ids: vec!["media-1".into()],
+            source_playlist_id: None,
+            target_playlist_id: None,
+            all_from_scope: false,
+            before_media_id: Some("media-before".into()),
+            after_media_id: Some("media-after".into()),
+        })
+        .unwrap_err();
 
-        assert!(error.contains("move_media.anchor"), "{error}");
+        assert!(violates_rule(&error, "move_media.anchor"), "{error}");
     }
 
     #[test]
@@ -1816,64 +1825,59 @@ mod tests {
 
     #[test]
     fn validate_start_playback_request_rejects_static_media_with_target() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::StartPlaybackRequest {
-                media_id: "media-1".into(),
-                playlist_id: String::new(),
-                target: Some(alist_target("/tv")),
-                client_operation_id: None,
-            })
-            .unwrap_err(),
-        );
-
-        assert!(error.contains("start_playback.dynamic_target"), "{error}");
-    }
-
-    #[test]
-    fn validate_start_playback_request_rejects_dynamic_playlist_without_target() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::StartPlaybackRequest {
-                media_id: String::new(),
-                playlist_id: "playlist-1".into(),
-                target: None,
-                client_operation_id: None,
-            })
-            .unwrap_err(),
-        );
-
-        assert!(error.contains("start_playback.playlist_source"), "{error}");
-    }
-
-    #[test]
-    fn validate_delete_entries_request_rejects_empty_target_set() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::DeleteEntriesRequest {
-                playlist_ids: Vec::new(),
-                media_ids: Vec::new(),
-                force: false,
-            })
-            .unwrap_err(),
-        );
+        let error = crate::validate(&crate::client::StartPlaybackRequest {
+            media_id: "media-1".into(),
+            playlist_id: String::new(),
+            target: Some(alist_target("/tv")),
+            client_operation_id: None,
+        })
+        .unwrap_err();
 
         assert!(
-            error.contains("delete_entries") || error.contains("playlist_ids"),
+            violates_rule(&error, "start_playback.dynamic_target"),
             "{error}"
         );
     }
 
     #[test]
-    fn validate_delete_entries_request_rejects_batch_size_above_limit() {
-        let error = validation_error_text(
-            &crate::validate(&crate::client::DeleteEntriesRequest {
-                playlist_ids: (0..51).map(|idx| format!("playlist-{idx}")).collect(),
-                media_ids: (0..50).map(|idx| format!("media-{idx}")).collect(),
-                force: true,
-            })
-            .unwrap_err(),
-        );
+    fn validate_start_playback_request_rejects_dynamic_playlist_without_target() {
+        let error = crate::validate(&crate::client::StartPlaybackRequest {
+            media_id: String::new(),
+            playlist_id: "playlist-1".into(),
+            target: None,
+            client_operation_id: None,
+        })
+        .unwrap_err();
 
         assert!(
-            error.contains("delete_entries") || error.contains("playlist_ids"),
+            violates_rule(&error, "start_playback.playlist_source"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_delete_entries_request_rejects_empty_target_set() {
+        let error = crate::validate(&crate::client::DeleteEntriesRequest {
+            playlist_ids: Vec::new(),
+            media_ids: Vec::new(),
+            force: false,
+        })
+        .unwrap_err();
+
+        assert!(violates_rule(&error, "delete_entries.non_empty"), "{error}");
+    }
+
+    #[test]
+    fn validate_delete_entries_request_rejects_batch_size_above_limit() {
+        let error = crate::validate(&crate::client::DeleteEntriesRequest {
+            playlist_ids: (0..51).map(|idx| format!("playlist-{idx}")).collect(),
+            media_ids: (0..50).map(|idx| format!("media-{idx}")).collect(),
+            force: true,
+        })
+        .unwrap_err();
+
+        assert!(
+            violates_rule(&error, "delete_entries.max_targets"),
             "{error}"
         );
     }

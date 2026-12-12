@@ -825,8 +825,16 @@ impl Socks5SmtpTransport {
             .peer_addr()
             .map_err(|error| EmailError::SendError(error.to_string()))?;
         let stream: Box<dyn AsyncTokioStream> = if self.use_tls {
+            crate::install_process_crypto_provider();
             let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let tls_config = ClientConfig::builder()
+            let provider = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .ok_or_else(|| {
+                    EmailError::SendError("no rustls crypto provider is installed".to_string())
+                })?;
+            let tls_config = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("the selected provider supports TLS 1.3")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             let server_name = ServerName::try_from(self.smtp_host.clone()).map_err(|_| {

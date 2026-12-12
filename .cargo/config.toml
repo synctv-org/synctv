@@ -16,9 +16,9 @@
 # recommends for 4.0.0-4.1.3; it compiles the vector backends out entirely.
 # The override only changes x86_64 builds: every other target already gets the
 # serial backend from the crate's build script. Builds that set RUSTFLAGS
-# replace these lists and lose the override. Remove it together with the
-# RUSTSEC-2026-0620 ignore entries once every chain is on
-# curve25519-dalek >= 5.1.0.
+# replace these lists and lose the override. opaque-ke 4.1.0-pre.2 -> voprf 0.5
+# is the only chain left on curve25519-dalek 4.x; remove the override together
+# with the RUSTSEC-2026-0620 ignore entries once it is on >= 5.1.0.
 rustflags = [
     "-Zthreads=8",
     "-Zshare-generics=y",

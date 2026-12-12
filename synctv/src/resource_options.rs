@@ -763,12 +763,40 @@ mod tests {
                 .expect("logging component must exist")
         };
 
-        assert!(targets_for("access").contains(&"synctv::access".to_string()));
-        assert!(!targets_for("server").contains(&"synctv::access".to_string()));
-        assert!(targets_for("server").contains(&"synctv_api_http".to_string()));
-        assert!(targets_for("metrics").contains(&"synctv_core::metrics".to_string()));
-        assert!(targets_for("livestream").contains(&"synctv_livestream".to_string()));
-        assert!(targets_for("livestream").contains(&"synctv_xiu".to_string()));
-        assert!(targets_for("webrtc").contains(&"synctv_core::service::stun_server".to_string()));
+        assert!(
+            targets_for("access")
+                .iter()
+                .any(|target| target == "synctv::access")
+        );
+        assert!(
+            !targets_for("server")
+                .iter()
+                .any(|target| target == "synctv::access")
+        );
+        assert!(
+            targets_for("server")
+                .iter()
+                .any(|target| target == "synctv_api_http")
+        );
+        assert!(
+            targets_for("metrics")
+                .iter()
+                .any(|target| target == "synctv_core::metrics")
+        );
+        assert!(
+            targets_for("livestream")
+                .iter()
+                .any(|target| target == "synctv_livestream")
+        );
+        assert!(
+            targets_for("livestream")
+                .iter()
+                .any(|target| target == "synctv_xiu")
+        );
+        assert!(
+            targets_for("webrtc")
+                .iter()
+                .any(|target| target == "synctv_core::service::stun_server")
+        );
     }
 }

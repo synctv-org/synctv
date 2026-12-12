@@ -3111,7 +3111,12 @@ async fn test_runtime_settings_export_import_round_trip_and_dry_run() -> TestRes
             .await,
     )?;
     assert!(!dry_run.applied);
-    assert!(dry_run.changed_sections.contains(&"server".to_string()));
+    assert!(
+        dry_run
+            .changed_sections
+            .iter()
+            .any(|section| section == "server")
+    );
     assert_eq!(
         core_ok(registry.runtime_settings())?.server.name,
         changed.server.name

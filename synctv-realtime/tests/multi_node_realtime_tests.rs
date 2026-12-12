@@ -150,15 +150,15 @@ async fn test_node_discovery_three_nodes() {
 
     let node_ids: Vec<String> = nodes.iter().map(|n| n.node_id.clone()).collect();
     assert!(
-        node_ids.contains(&"node_a".to_string()),
+        node_ids.iter().any(|node_id| node_id == "node_a"),
         "Should contain node_a: {node_ids:?}"
     );
     assert!(
-        node_ids.contains(&"node_b".to_string()),
+        node_ids.iter().any(|node_id| node_id == "node_b"),
         "Should contain node_b: {node_ids:?}"
     );
     assert!(
-        node_ids.contains(&"node_c".to_string()),
+        node_ids.iter().any(|node_id| node_id == "node_c"),
         "Should contain node_c: {node_ids:?}"
     );
     assert_eq!(nodes.len(), 3, "Should have exactly 3 nodes");
@@ -208,7 +208,7 @@ async fn test_node_discovery_three_nodes() {
 
     let remaining_ids: Vec<String> = nodes_after.iter().map(|n| n.node_id.clone()).collect();
     assert!(
-        !remaining_ids.contains(&"node_c".to_string()),
+        !remaining_ids.iter().any(|node_id| node_id == "node_c"),
         "Node C should be unregistered: {remaining_ids:?}"
     );
     assert_eq!(

@@ -1532,10 +1532,20 @@ async fn resource_retention_purges_only_expired_user_deleted_rows() {
         "deleted object key recorder lock should be acquired",
     )
     .clone();
-    assert!(deleted_object_keys.contains(&"resource-retention-media-cover".to_string()));
-    assert!(deleted_object_keys.contains(&"resource-retention-playlist-cover".to_string()));
     assert!(
-        deleted_object_keys.contains(&"normalized/raw/resource-retention-chat.webp".to_string())
+        deleted_object_keys
+            .iter()
+            .any(|key| key == "resource-retention-media-cover")
+    );
+    assert!(
+        deleted_object_keys
+            .iter()
+            .any(|key| key == "resource-retention-playlist-cover")
+    );
+    assert!(
+        deleted_object_keys
+            .iter()
+            .any(|key| key == "normalized/raw/resource-retention-chat.webp")
     );
 }
 

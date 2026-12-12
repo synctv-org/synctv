@@ -358,10 +358,13 @@ fn connect_insecure_tls(
 ) -> TransportChannel {
     crate::install_process_crypto_provider();
 
-    let tls_config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerifier))
-        .with_no_client_auth();
+    let tls_config =
+        ClientConfig::builder_with_provider(Arc::new(crate::default_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the selected provider supports TLS 1.3")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth();
 
     let connector = tower::service_fn(move |uri: TransportUri| {
         let tls_config = tls_config.clone();

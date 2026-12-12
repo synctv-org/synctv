@@ -87,7 +87,6 @@ fn test_wrong_secret_unauthenticated() {
 /// We test the `constant_time_eq` behavior through the interceptor by verifying
 /// that the comparison is correct for equal, not-equal same-length, and
 /// different-length secrets.
-
 #[test]
 fn test_constant_time_eq_same_secret() {
     let interceptor = ClusterAuthInterceptor::new("abc123".to_string());

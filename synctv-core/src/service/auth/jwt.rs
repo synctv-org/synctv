@@ -254,8 +254,14 @@ impl JwtService {
         duration_hours(guest_token_duration_hours, "guest token duration hours")?;
         duration_hours_to_seconds(access_token_duration_hours, "access token duration hours")?;
 
-        let encoding_key = EncodingKey::from_secret(secret.as_bytes());
-        let decoding_key = DecodingKey::from_secret(secret.as_bytes());
+        // jsonwebtoken rejects empty HMAC keys; the checks above already rule
+        // that out, so a failure here is a key construction error.
+        let encoding_key = EncodingKey::from_secret(secret.as_bytes()).map_err(|error| {
+            Error::Internal(format!("Failed to build the JWT encoding key: {error}"))
+        })?;
+        let decoding_key = DecodingKey::from_secret(secret.as_bytes()).map_err(|error| {
+            Error::Internal(format!("Failed to build the JWT decoding key: {error}"))
+        })?;
 
         Ok(Self {
             clock,

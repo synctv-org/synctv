@@ -17,6 +17,7 @@ const S3_MULTIPART_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn s3_operator_from_config(config: &S3FileStorageConfig) -> Result<Operator> {
     crate::install_process_crypto_provider();
+    opendal::Executor::install_default(opendal_executor_tokio::TokioExecutor::default());
     opendal::HttpTransporter::install_default(
         opendal_http_transport_reqwest::ReqwestTransport::default(),
     );

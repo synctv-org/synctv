@@ -267,9 +267,9 @@ mod tests {
         ] {
             let scopes = provider.default_scopes();
             assert!(provider.is_oidc());
-            assert!(scopes.contains(&"openid".to_string()));
-            assert!(scopes.contains(&"profile".to_string()));
-            assert!(!scopes.contains(&"email".to_string()));
+            assert!(scopes.iter().any(|scope| scope == "openid"));
+            assert!(scopes.iter().any(|scope| scope == "profile"));
+            assert!(!scopes.iter().any(|scope| scope == "email"));
         }
 
         assert_eq!(

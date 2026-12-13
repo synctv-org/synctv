@@ -24,6 +24,9 @@ pub struct ConnectProperties {
     pub object_encoding: Option<f64>,
     pub page_url: Option<String>, // http://host/sample.html
     pub pub_type: Option<String>,
+    /// Whether to state the Enhanced RTMP codecs this side decodes and forwards, which lets the
+    /// peer send them in the enhanced format.
+    pub announce_enhanced: bool,
 }
 
 /// The Enhanced RTMP video codecs the server accepts and forwards, by FourCC.
@@ -46,6 +49,37 @@ pub fn declares_enhanced_rtmp(command_obj: &IndexMap<String, Amf0ValueType>) -> 
             "fourCcList" | "videoFourCcInfoMap" | "audioFourCcInfoMap" | "capsEx"
         ) && !matches!(value, Amf0ValueType::Null)
     })
+}
+
+/// Whether a peer decodes or forwards a FourCC, going by the Enhanced RTMP properties it
+/// stated in the object of a `connect` command or of the `_result` that answers one. An entry
+/// of `[audio|video]FourCcInfoMap` states the capabilities of the peer and takes precedence
+/// over a `fourCcList` entry, which only names the codecs the peer handles.
+pub fn peer_takes_four_cc(properties: &IndexMap<String, Amf0ValueType>, four_cc: &str) -> bool {
+    const RECEIVING: [u32; 2] = [
+        four_cc_info_mask::CAN_DECODE,
+        four_cc_info_mask::CAN_FORWARD,
+    ];
+    for map in ["videoFourCcInfoMap", "audioFourCcInfoMap"] {
+        let Some(Amf0ValueType::Object(codecs)) = properties.get(map) else {
+            continue;
+        };
+        if let Some((_, Amf0ValueType::Number(mask))) = codecs
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(four_cc))
+        {
+            // Whether a capability flag is set in a mask that arrives as a number: the
+            // remainder below twice the flag is at least the flag. A mask that is not a
+            // non-negative whole number sets none.
+            return RECEIVING.iter().any(|flag| {
+                let flag = f64::from(*flag);
+                *mask % (2.0 * flag) >= flag
+            });
+        }
+    }
+    matches!(properties.get("fourCcList"), Some(Amf0ValueType::StrictArray(list))
+        if list.iter().any(|item| matches!(item, Amf0ValueType::UTF8String(value)
+            if value.eq_ignore_ascii_case(four_cc))))
 }
 
 /// The Enhanced RTMP properties for the `_result` of a `connect` command: the codecs the
@@ -101,6 +135,7 @@ impl ConnectProperties {
             object_encoding: Some(0_f64),
             page_url: Some(String::new()),
             pub_type: Some("nonprivate".to_string()),
+            announce_enhanced: false,
         }
     }
     #[must_use]
@@ -118,6 +153,7 @@ impl ConnectProperties {
             object_encoding: None,
             page_url: None,
             pub_type: None,
+            announce_enhanced: false,
         }
     }
 }
@@ -229,6 +265,10 @@ impl NetConnection {
                 Amf0ValueType::Number(object_encoding),
             );
         }
+
+        if properties.announce_enhanced {
+            properties_map.extend(enhanced_rtmp_properties());
+        }
         self.amf0_writer.write_object(&properties_map)?;
 
         self.write_chunk().await
@@ -336,9 +376,11 @@ impl NetConnection {
 
 #[cfg(test)]
 mod tests {
-    use super::{Amf0ValueType, Arc, ConnectResponse, IndexMap, Mutex};
+    use super::{Amf0ValueType, Arc, ConnectProperties, ConnectResponse, IndexMap, Mutex};
     use super::{ENHANCED_VIDEO_FOUR_CCS, four_cc_info_mask};
-    use super::{NetConnection, declares_enhanced_rtmp, enhanced_rtmp_properties};
+    use super::{
+        NetConnection, declares_enhanced_rtmp, enhanced_rtmp_properties, peer_takes_four_cc,
+    };
     use crate::bytesio::bytesio_errors::BytesIOError;
     use crate::bytesio::net_io::{NetType, TNetIO};
     use crate::rtmp::chunk::define::CHUNK_SIZE;
@@ -524,5 +566,104 @@ mod tests {
             second.keys().collect::<Vec<_>>(),
             ["level", "code", "description", "objectEncoding"]
         );
+    }
+
+    #[test]
+    fn four_cc_support_follows_the_properties_a_peer_states() {
+        let mut properties = IndexMap::new();
+        assert!(!peer_takes_four_cc(&properties, "hvc1"));
+
+        properties.insert(
+            String::from("fourCcList"),
+            Amf0ValueType::StrictArray(vec![
+                Amf0ValueType::UTF8String("avc1".to_owned()),
+                Amf0ValueType::UTF8String("HVC1".to_owned()),
+            ]),
+        );
+        assert!(peer_takes_four_cc(&properties, "hvc1"));
+        assert!(!peer_takes_four_cc(&properties, "av01"));
+
+        // A capability entry states what the peer does with the codec and wins over the list.
+        for (mask, takes) in [
+            (four_cc_info_mask::CAN_ENCODE, false),
+            (four_cc_info_mask::CAN_DECODE, true),
+            (four_cc_info_mask::CAN_FORWARD, true),
+        ] {
+            let mut video = IndexMap::new();
+            video.insert(String::from("hvc1"), Amf0ValueType::Number(f64::from(mask)));
+            properties.insert(
+                String::from("videoFourCcInfoMap"),
+                Amf0ValueType::Object(video),
+            );
+            assert_eq!(peer_takes_four_cc(&properties, "hvc1"), takes, "{mask}");
+        }
+        assert!(properties.shift_remove("videoFourCcInfoMap").is_some());
+        assert!(
+            peer_takes_four_cc(&properties, "hvc1"),
+            "the list applies again"
+        );
+
+        let mut audio = IndexMap::new();
+        audio.insert(
+            String::from("Opus"),
+            Amf0ValueType::Number(f64::from(four_cc_info_mask::CAN_ENCODE)),
+        );
+        properties.insert(
+            String::from("audioFourCcInfoMap"),
+            Amf0ValueType::Object(audio),
+        );
+        assert!(!peer_takes_four_cc(&properties, "Opus"));
+    }
+
+    /// The `connect` command a session writes for the given properties.
+    async fn connect_command(announce_enhanced: bool) -> Box<Amf0CommandMessage> {
+        let written = StdArc::new(StdMutex::new(Vec::new()));
+        let io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>> = Arc::new(Mutex::new(Box::new(
+            RecordingNetIo(StdArc::clone(&written)),
+        )));
+        NetConnection::new(io)
+            .write_connect(
+                &1.0,
+                &ConnectProperties {
+                    announce_enhanced,
+                    ..ConnectProperties::new_none()
+                },
+            )
+            .await
+            .expect("the connect command is written");
+
+        let mut unpacketizer = ChunkUnpacketizer::new();
+        unpacketizer
+            .extend_data(&written.lock().expect("written bytes"))
+            .expect("a valid chunk stream");
+        let UnpackResult::Chunks(chunks) = unpacketizer
+            .read_chunks()
+            .unwrap_or_else(|error| panic!("the chunk stream is invalid: {error:?}"))
+        else {
+            panic!("the connect command has no complete message");
+        };
+        let messages = chunks
+            .into_iter()
+            .filter_map(|chunk| MessageParser::new(chunk).parse().ok().flatten())
+            .collect::<Vec<_>>();
+        match messages.into_iter().next() {
+            Some(RtmpMessageData::Amf0Command(command)) => command,
+            other => panic!("one command message is written, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_announces_the_enhanced_codecs_when_asked_to() {
+        let Amf0ValueType::Object(properties) = connect_command(false).await.command_object else {
+            panic!("the connect command carries its command object");
+        };
+        assert!(properties.get("fourCcList").is_none());
+
+        let Amf0ValueType::Object(properties) = connect_command(true).await.command_object else {
+            panic!("the connect command carries its command object");
+        };
+        for (property, value) in enhanced_rtmp_properties() {
+            assert_eq!(properties.get(&property), Some(&value), "{property}");
+        }
     }
 }

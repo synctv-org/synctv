@@ -1,0 +1,99 @@
+name: Verus Update
+
+on:
+  schedule:
+    # Try the latest stable Verus release every Tuesday at 03:17 UTC
+    - cron: '17 3 * * 2'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    name: Try the latest stable release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compare the pinned release with the latest stable release
+        id: release
+        run: |
+          pinned="$(sed -n 's/^ *VERUS_VERSION: //p' .github/workflows/ci.yml)"
+          tag="$(gh api repos/verus-lang/verus/releases/latest --jq .tag_name)"
+          latest="${tag#release/}"
+          {
+            echo "pinned=$pinned"
+            echo "latest=$latest"
+            echo "changed=$([ "$latest" != "$pinned" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pinned ${pinned}, latest stable ${latest}." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install the latest release and its Rust toolchain
+        id: install
+        if: steps.release.outputs.changed == 'true'
+        env:
+          RELEASE: ${{ steps.release.outputs.latest }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          rust="$(gh api "repos/verus-lang/verus/contents/rust-toolchain.toml?ref=release/${RELEASE}" \
+            --jq .content | base64 --decode | sed -n 's/^channel = "\([^"]*\)".*/\1/p')"
+          if [ -z "$rust" ]; then
+            echo "The release names no Rust channel." >&2
+            exit 1
+          fi
+          rustup toolchain install "$rust" --profile minimal
+          curl --fail --location --retry 3 -o verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release/${RELEASE}/verus-${RELEASE}-x86-linux.zip"
+          unzip -q verus.zip
+          {
+            echo "rust=$rust"
+            echo "sha256=$(sha256sum verus.zip | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify every proof with the latest release
+        if: steps.release.outputs.changed == 'true'
+        run: make verify VERUS="$RUNNER_TEMP/verus-x86-linux/verus"
+
+      - name: Pin the latest release
+        if: steps.release.outputs.changed == 'true'
+        env:
+          RELEASE: ${{ steps.release.outputs.latest }}
+          SHA256: ${{ steps.install.outputs.sha256 }}
+          RUST: ${{ steps.install.outputs.rust }}
+        run: scripts/set-verus-version.sh "$RELEASE" "$SHA256" "$RUST"
+
+      - name: Create the update pull request
+        if: steps.release.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          commit-message: "chore(verification): move Verus to ${{ steps.release.outputs.latest }}"
+          branch: "automation/verus-${{ steps.release.outputs.latest }}"
+          delete-branch: true
+          title: "chore(verification): move Verus to ${{ steps.release.outputs.latest }}"
+          body: |
+            Moves the verification suite from Verus `${{ steps.release.outputs.pinned }}` to `${{ steps.release.outputs.latest }}`, which uses Rust ${{ steps.install.outputs.rust }}.
+
+            The weekly check downloaded the Linux archive, ran `make verify` with this release on the base commit and pinned the archive's SHA-256 digest. The pipeline does not start on its own for a pull request opened by a workflow. Reopen it to run the checks.
+
+      - name: Report a release that fails a proof
+        if: failure() && steps.release.outputs.changed == 'true'
+        env:
+          PINNED: ${{ steps.release.outputs.pinned }}
+          RELEASE: ${{ steps.release.outputs.latest }}
+        run: |
+          {
+            echo "## Verus ${RELEASE} fails verification"
+            echo
+            echo "\`make verify\` does not pass with the latest stable release. The pin stays at ${PINNED}."
+            echo "To adopt it, fix the proofs and pin it with \`scripts/set-verus-version.sh ${RELEASE} <sha256> <rust-version>\`."
+          } >> "$GITHUB_STEP_SUMMARY"

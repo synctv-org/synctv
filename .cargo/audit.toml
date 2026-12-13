@@ -1,14 +1,6 @@
 [advisories]
 ignore = [
     "RUSTSEC-2025-0141",
-    # crypto-bigint 0.5.5 timing side channel (RUSTSEC-2026-0387): reachable
-    # only via opaque-ke 4.1.0-pre.2 -> voprf 0.5 -> elliptic-curve 0.13, and
-    # the fix (>=0.7.6) has no 0.5.x backport. opaque-ke 5.0.0-pre.0 moves to
-    # elliptic-curve 0.14 but changes the login handshake: 4.x clients fail
-    # with InvalidLoginError against it, so adopting it needs a new
-    # ciphersuite and re-registration. Ignore until a wire-compatible
-    # opaque-ke release ships on elliptic-curve >=0.14.
-    "RUSTSEC-2026-0387",
     # libsqlite3-sys 0.37.0 bundles a SQLite with CVE-2026-119375
     # (RUSTSEC-2026-0459). The crate reaches the tree only through the sqlx
     # 0.9.0 macros chain (sqlx-macros-core -> sqlx-sqlite); the server links
@@ -16,16 +8,6 @@ ignore = [
     # libsqlite3-sys =0.37.0 and no sqlx release carries >=0.39 yet. Drop
     # this ignore once sqlx ships the bundled-SQLite refresh.
     "RUSTSEC-2026-0459",
-    # curve25519-dalek 4.1.3 AVX-512 scalar multiplication bug
-    # (RUSTSEC-2026-0620). Only the AVX-512 backend is affected, and since
-    # jsonwebtoken 12 the crate is reached only through opaque-ke
-    # 4.1.0-pre.2 -> voprf 0.5. .cargo/config.toml forces the serial backend,
-    # the workaround the advisory gives for 4.0.0-4.1.3, which compiles the
-    # vector backends out. opaque-ke 5.0.0-pre.0 is on curve25519-dalek 5 but
-    # changes the login handshake (see RUSTSEC-2026-0387). Drop this ignore
-    # and the rustflag once a wire-compatible opaque-ke release is on
-    # curve25519-dalek >=5.1.0.
-    "RUSTSEC-2026-0620",
 ]
 informational_warnings = ["notice", "unmaintained", "unsound"]
 

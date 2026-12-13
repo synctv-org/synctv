@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
 use opaque_ke::ciphersuite::CipherSuite;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -43,7 +42,7 @@ struct TestOpaqueCipherSuite;
 
 impl CipherSuite for TestOpaqueCipherSuite {
     type OprfCs = opaque_ke::Ristretto255;
-    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2_010::Sha512>;
+    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = OpaqueArgon2Ksf<'static>;
 }
 
@@ -441,7 +440,7 @@ fn create_user_service_with_failing_username_cache(pool: &PgPool) -> UserService
 }
 
 fn opaque_client_registration_start(
-    rng: &mut OsRng,
+    rng: &mut impl rand::CryptoRng,
     password: &[u8],
     context: &str,
 ) -> opaque_ke::ClientRegistrationStartResult<TestOpaqueCipherSuite> {
@@ -452,7 +451,7 @@ fn opaque_client_registration_start(
 }
 
 fn opaque_client_login_start(
-    rng: &mut OsRng,
+    rng: &mut impl rand::CryptoRng,
     password: &[u8],
     context: &str,
 ) -> opaque_ke::ClientLoginStartResult<TestOpaqueCipherSuite> {
@@ -494,7 +493,7 @@ async fn opaque_register(
     email: Option<String>,
     password: &str,
 ) -> synctv_core::Result<(synctv_core::models::User, Option<String>, Option<String>)> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = opaque_client_registration_start(
         &mut rng,
         password.as_bytes(),
@@ -551,7 +550,7 @@ async fn opaque_update_password(
     current_password: &str,
     new_password: &str,
 ) -> synctv_core::Result<synctv_core::models::User> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let login_start = opaque_client_login_start(
         &mut rng,
         current_password.as_bytes(),
@@ -610,7 +609,7 @@ async fn opaque_reset_password_after_external_verification(
     user_id: &UserId,
     new_password: &str,
 ) -> synctv_core::Result<synctv_core::models::User> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let registration_start = opaque_client_registration_start(
         &mut rng,
         new_password.as_bytes(),
@@ -649,7 +648,7 @@ async fn pending_passkey_opaque_update_upload(
     user_id: &UserId,
     new_password: &str,
 ) -> synctv_core::Result<(String, Vec<u8>)> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let registration_start = opaque_client_registration_start(
         &mut rng,
         new_password.as_bytes(),
@@ -708,7 +707,7 @@ async fn opaque_login_outcome(
     let login_session = service
         .start_login_with_control(identifier, true, true, None, None)
         .await?;
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = opaque_client_login_start(
         &mut rng,
         password.as_bytes(),
@@ -900,7 +899,7 @@ async fn test_opaque_challenge_keeps_identified_login_session_reusable() {
         .start_login_with_control(username, true, true, None, None)
         .await
         .checked("login session should start");
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = opaque_client_login_start(
         &mut rng,
         b"WrongPass1",
@@ -1846,7 +1845,7 @@ async fn test_opaque_password_update_requires_current_credential_proof() {
     let (user, username) =
         register_password_user_with_username(&service, "opaque_update_proof").await;
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let login_start = opaque_client_login_start(
         &mut rng,
         b"WrongStrongPass1",

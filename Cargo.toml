@@ -178,10 +178,12 @@ redis = { version = "=1.8.4", default-features = false, features = [
 ] }
 
 # Security
-# Stay on opaque-ke 4.x: 5.0.0-pre.0 changes the login handshake, and 4.x
-# clients (every released app) fail with InvalidLoginError against it. Moving
-# needs a new ciphersuite, re-registration and a lockstep client release.
-opaque-ke = { version = "=4.1.0-pre.2", features = ["argon2"] }
+# 5.0.0-pre.0 is the first release on the RustCrypto 0.14 crates. It removes the
+# only chains left on elliptic-curve 0.13 (RUSTSEC-2026-0387) and on
+# curve25519-dalek 4 (RUSTSEC-2026-0620). For this ciphersuite it keeps the wire
+# format of 4.x (the app ships 4.0.1) and the seed-derived server setup, so the
+# server moves without a client release or re-registration.
+opaque-ke = { version = "=5.0.0-pre.0", features = ["argon2"] }
 jsonwebtoken = { version = "=12.0.0", features = ["rust_crypto"] }
 oauth2 = { version = "=5.0.0", default-features = false }
 webauthn-rs = { version = "=0.6.3", features = ["conditional-ui", "danger-allow-state-serialisation"] }
@@ -225,9 +227,9 @@ lru = "=0.19.2"
 nanoid = "=0.5.0"
 uuid = { version = "=1.29.3", features = ["v4", "v5", "serde"] }
 sqids = "=0.4.2"
-rand = "=0.10.5"
-rand_08 = { package = "rand", version = "=0.8.6" }
-rand_chacha_08 = { package = "rand_chacha", version = "=0.3.1" }
+# The chacha feature provides the ChaCha20Rng that derives the OPAQUE server
+# setup from its secret.
+rand = { version = "=0.10.5", features = ["chacha"] }
 base64 = "=0.23.1"
 humantime = "=2.4.0"
 hex = "=0.4.3"

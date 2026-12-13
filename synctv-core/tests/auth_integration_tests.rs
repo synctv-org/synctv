@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
 use opaque_ke::ciphersuite::CipherSuite;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -41,7 +40,7 @@ struct TestOpaqueCipherSuite;
 
 impl CipherSuite for TestOpaqueCipherSuite {
     type OprfCs = opaque_ke::Ristretto255;
-    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2_010::Sha512>;
+    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = OpaqueArgon2Ksf<'static>;
 }
 
@@ -98,7 +97,7 @@ async fn opaque_login(
     let login_session = service
         .start_login_with_control(identifier, true, true, None, None)
         .await?;
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ok(
         ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes()),
         "client OPAQUE login start should succeed",
@@ -152,7 +151,7 @@ async fn opaque_register(
     email: Option<String>,
     password: &str,
 ) -> synctv_core::Result<(synctv_core::models::User, Option<String>, Option<String>)> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ok(
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes()),
         "client OPAQUE registration start should succeed",
@@ -210,7 +209,7 @@ async fn opaque_update_password(
     old_password: &str,
     new_password: &str,
 ) -> synctv_core::Result<synctv_core::models::User> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let login_start = ok(
         ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, old_password.as_bytes()),
         "client OPAQUE login start should succeed",

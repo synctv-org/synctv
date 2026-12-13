@@ -7,7 +7,6 @@ use synctv_api::ApiRuntimeSettings as Config;
 use chrono::Utc;
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
 use opaque_ke::ciphersuite::CipherSuite;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -33,7 +32,7 @@ struct TestOpaqueCipherSuite;
 
 impl CipherSuite for TestOpaqueCipherSuite {
     type OprfCs = opaque_ke::Ristretto255;
-    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2_010::Sha512>;
+    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = OpaqueArgon2Ksf<'static>;
 }
 
@@ -78,7 +77,7 @@ async fn opaque_room_login(
     password: &str,
     client_ip: &str,
 ) -> Result<synctv_proto::client::JoinRoomResponse, synctv_api::ApiError> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
         .expect("client OPAQUE login start should succeed");
     let challenge = client_api
@@ -124,7 +123,7 @@ async fn start_opaque_room_login(
     password: &str,
     client_ip: &str,
 ) -> Result<PendingOpaqueRoomLogin, synctv_api::ApiError> {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
         .expect("client OPAQUE login start should succeed");
     let challenge = client_api
@@ -230,7 +229,7 @@ async fn opaque_room_password_registration_upload(
     String,
     synctv_proto::client::FinishRoomPasswordRegistrationRequest,
 ) {
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
             .expect("client OPAQUE registration start should succeed");
@@ -386,7 +385,7 @@ async fn test_finish_room_password_login_rejects_session_for_different_room_befo
     let room_a_public_id = codec.encode_room_id(room_a.id).unwrap();
     let room_b_public_id = codec.encode_room_id(room_b.id).unwrap();
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, b"RoomPassword123")
         .expect("client OPAQUE login start should succeed");
     let challenge = client_api

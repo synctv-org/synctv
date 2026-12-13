@@ -200,4 +200,6 @@ clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
 tokio-stream.workspace = true
 opaque-ke.workspace = true
+rand.workspace = true
+sha2.workspace = true
 sha2_010.workspace = true

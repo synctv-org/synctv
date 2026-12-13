@@ -7,7 +7,7 @@ rustup toolchain install 1.100.1 --profile minimal
 make verify VERUS=/path/to/extracted/verus
 ```
 
-With the launcher on your PATH, use `make verify`. The CI job checks the Linux archive's SHA-256 digest and runs the same target. When upgrading, update the release, digest and matching Rust version together and recheck every proof. [Official release](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.06.d8ac11a)
+With the launcher on your PATH, use `make verify`. The CI job checks the Linux archive's SHA-256 digest and runs the same target. When upgrading, update the release, digest and matching Rust version together and recheck every proof. `scripts/set-verus-version.sh` rewrites every pin from those three values. The weekly Verus Update workflow tries the latest stable release this way and opens a pull request once every proof passes. [Official release](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.06.d8ac11a)
 
 ## Why verify these rules
 

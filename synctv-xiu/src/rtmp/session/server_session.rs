@@ -23,7 +23,9 @@ use {
         config, handshake,
         handshake::{define::ServerHandshakeState, handshake_server::HandshakeServer},
         messages::{define::RtmpMessageData, parser::MessageParser},
-        netconnection::writer::{ConnectProperties, ConnectResponse, NetConnection},
+        netconnection::writer::{
+            ConnectProperties, ConnectResponse, NetConnection, declares_enhanced_rtmp,
+        },
         netstream::writer::NetStreamWriter,
         protocol_control_messages::writer::ProtocolControlMessagesWriter,
         user_control_messages::writer::EventMessagesWriter,
@@ -607,6 +609,9 @@ impl ServerSession {
                         self.connect_properties.object_encoding = Some(*object_encoding);
                     }
                 }
+                // The Enhanced RTMP support of the client only decides what the
+                // connect response states.
+                "fourCcList" | "videoFourCcInfoMap" | "audioFourCcInfoMap" | "capsEx" => {}
                 _ => {
                     tracing::warn!("unknown connect properties: {property}:{value:?}");
                 }
@@ -671,6 +676,7 @@ impl ServerSession {
                 level: define::LEVEL,
                 description: "Connection Succeeded.",
                 encoding: *encoding,
+                enhanced_rtmp: declares_enhanced_rtmp(command_obj),
             })
             .await?;
 

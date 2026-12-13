@@ -2298,39 +2298,37 @@ async fn test_get_user_rooms_respects_related_room_query_semantics() -> TestResu
     Ok(())
 }
 
-// Role hierarchy rules enforced by set_user_password.
-
-/// Helper for password reset role checks.
-fn password_reset_allowed(caller_role: UserRole, target_role: UserRole) -> bool {
-    if target_role == UserRole::Root && caller_role != UserRole::Root {
-        return false;
-    }
-    if target_role == UserRole::Admin && caller_role != UserRole::Root {
-        return false;
-    }
-    true
-}
+// Role hierarchy rules enforced by set_user_password through
+// check_role_hierarchy and UserRole::can_manage.
 
 #[test]
 fn test_root_can_reset_any_password() {
-    assert!(password_reset_allowed(UserRole::Root, UserRole::Root));
-    assert!(password_reset_allowed(UserRole::Root, UserRole::Admin));
-    assert!(password_reset_allowed(UserRole::Root, UserRole::User));
+    for target_role in [UserRole::Root, UserRole::Admin, UserRole::User] {
+        check_role_hierarchy(UserRole::Root, target_role, "reset the password of")
+            .expect("root may act on every role");
+    }
 }
 
 #[test]
-fn test_admin_cannot_reset_root_password() {
-    assert!(!password_reset_allowed(UserRole::Admin, UserRole::Root));
+fn test_admin_cannot_reset_root_password() -> TestResult {
+    assert_authorization_error(
+        check_role_hierarchy(UserRole::Admin, UserRole::Root, "reset the password of"),
+        "root",
+    )
 }
 
 #[test]
-fn test_admin_cannot_reset_other_admin_password() {
-    assert!(!password_reset_allowed(UserRole::Admin, UserRole::Admin));
+fn test_admin_cannot_reset_other_admin_password() -> TestResult {
+    assert_authorization_error(
+        check_role_hierarchy(UserRole::Admin, UserRole::Admin, "reset the password of"),
+        "root",
+    )
 }
 
 #[test]
 fn test_admin_can_reset_user_password() {
-    assert!(password_reset_allowed(UserRole::Admin, UserRole::User));
+    check_role_hierarchy(UserRole::Admin, UserRole::User, "reset the password of")
+        .expect("admin may act on ordinary users");
 }
 
 #[test]
@@ -2383,6 +2381,31 @@ fn test_check_role_hierarchy_admin_cannot_update_admin_preferences() -> TestResu
 #[test]
 fn test_check_role_hierarchy_admin_can_operate_on_user() {
     assert!(check_role_hierarchy(UserRole::Admin, UserRole::User, "ban").is_ok());
+}
+
+#[test]
+fn test_check_role_hierarchy_plain_user_cannot_operate_on_anyone() {
+    for target_role in [UserRole::Root, UserRole::Admin, UserRole::User] {
+        let result = check_role_hierarchy(UserRole::User, target_role, "ban");
+        assert!(
+            matches!(result, Err(ApiError::Authorization(_))),
+            "a plain user must not act on {target_role:?} users"
+        );
+    }
+}
+
+/// The production check accepts exactly the pairs of the verified hierarchy.
+#[test]
+fn test_check_role_hierarchy_matches_verified_hierarchy() {
+    for caller_role in [UserRole::Root, UserRole::Admin, UserRole::User] {
+        for target_role in [UserRole::Root, UserRole::Admin, UserRole::User] {
+            assert_eq!(
+                check_role_hierarchy(caller_role, target_role, "act on").is_ok(),
+                caller_role.can_manage(&target_role),
+                "{caller_role:?} acting on {target_role:?}"
+            );
+        }
+    }
 }
 
 /// Verify that proto_role_to_user_role maps Admin role correctly

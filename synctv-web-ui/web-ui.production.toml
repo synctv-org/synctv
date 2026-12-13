@@ -3,8 +3,8 @@ schema-version = 1
 [source]
 kind = "git"
 repository = "https://github.com/synctv-org/synctv-app.git"
-revision = "1df6a6269b57aa46c591f720ed4ff251b0cbe309"
-commit = "1df6a6269b57aa46c591f720ed4ff251b0cbe309"
+revision = "83a869c7f33f4bebba35b55d0159f2f66abfdcdf"
+commit = "83a869c7f33f4bebba35b55d0159f2f66abfdcdf"
 
 [build]
 flutter = "flutter"

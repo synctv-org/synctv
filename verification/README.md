@@ -19,7 +19,7 @@ The article also uses lock invariants to reason about custom synchronization. Sy
 
 ## Coverage
 
-The verification root includes 39 production Rust files across 15 of the 16 backend implementation and facade crates. In those files, 116 executable functions carry an explicit `verus_spec` contract. The sixteenth crate, `synctv-api`, re-exports the HTTP, gRPC and shared API implementations. The crate count excludes protocol-generation crates, the web UI and test support. Each row names the property and where its guarantee ends. [Verification root](lib.rs)
+The verification root includes 40 production Rust files across 15 of the 16 backend implementation and facade crates. In those files, 120 executable functions carry an explicit `verus_spec` contract. The sixteenth crate, `synctv-api`, re-exports the HTTP, gRPC and shared API implementations. The crate count excludes protocol-generation crates, the web UI and test support. Each row names the property and where its guarantee ends. [Verification root](lib.rs)
 
 | Production code | Machine-checked property | Boundary at its caller |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ The verification root includes 39 production Rust files across 15 of the 16 back
 | [Outbox retries](../synctv-core/src/repository/outbox_retry.rs) | Realtime retries stop on the twelfth failure and their delay follows capped exponential backoff. Email delay includes deterministic jitter from every byte of the job ID and stays within 5–900 seconds. | Worker claims, SQL lock versions, stale-worker recovery and message delivery. |
 | [Resumable upload planning](../synctv-core/src/models/file_storage/upload_plan.rs) | The generated vector covers exactly the positive payload with consecutive one-based numbers and adjacent, nonoverlapping parts from zero to EOF. A submitted manifest passes exactly when its parts have the required widths, numbering and offsets and end at EOF. An accepted upload range matches the planned part and the actual payload length. S3 completion uses the same layout for the persisted width. | Allocation, integrity of the stored session, checksums, transactions and S3 I/O. |
 | [Stored file reads](../synctv-core/src/service/file_storage/read_bounds.rs) | Each clipped part starts at the current cursor and advances it within the requested interval. Buffered reads fit the remaining object and chunk size. Copies fit the output buffer and advance by exactly the bytes copied. | Ordered database rows, final coverage check, decompression, object metadata and backend I/O. |
+| [Pagination arithmetic](../synctv-core/src/models/pagination.rs) | The offset equals the zero-based page index times the page size for every page number from one, without overflow. The constructor holds the page number and page size to their documented ranges. An offset is allowed exactly when it is at most `MAX_OFFSET`. | Callers that fill the public fields directly have to keep the page number at one or above. The SQL bindings, the item query and the total count come from the caller. |
 
 ## Maintaining a proof
 

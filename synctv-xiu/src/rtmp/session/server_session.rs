@@ -121,6 +121,8 @@ impl ServerSession {
         per_stream_max_bytes: Option<usize>,
         callbacks: Arc<StreamEventCallbacks>,
     ) -> Self {
+        let _ = stream.set_nodelay(true);
+
         let remote_addr = match stream.peer_addr() {
             Ok(addr) => {
                 tracing::info!("server session peer: {addr}");

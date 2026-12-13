@@ -28,11 +28,14 @@ impl Amf0Writer {
         match *value {
             Amf0ValueType::Boolean(ref val) => self.write_bool(val),
             Amf0ValueType::Null => self.write_null(),
+            Amf0ValueType::Undefined => self.write_undefined(),
             Amf0ValueType::Number(ref val) => self.write_number(val),
             Amf0ValueType::UTF8String(ref val) => self.write_string(val),
+            Amf0ValueType::LongUTF8String(ref val) => self.write_long_string(val),
             Amf0ValueType::Object(ref val) => self.write_object(val),
             Amf0ValueType::EcmaArray(ref val) => self.write_eacm_array(val),
-            _ => Ok(()),
+            Amf0ValueType::StrictArray(ref val) => self.write_strict_array(val),
+            Amf0ValueType::END => Ok(()),
         }
     }
 
@@ -65,6 +68,35 @@ impl Amf0Writer {
 
     pub fn write_null(&mut self) -> Result<(), Amf0WriteError> {
         self.writer.write_u8(amf0_markers::NULL)?;
+        Ok(())
+    }
+
+    pub fn write_undefined(&mut self) -> Result<(), Amf0WriteError> {
+        self.writer.write_u8(amf0_markers::UNDEFINED)?;
+        Ok(())
+    }
+
+    pub fn write_long_string(&mut self, value: &String) -> Result<(), Amf0WriteError> {
+        self.writer.write_u8(amf0_markers::LONG_STRING)?;
+        self.writer
+            .write_u32::<BigEndian>(u32::try_from(value.len()).map_err(|_| Amf0WriteError {
+                value: Amf0WriteErrorValue::NormalStringTooLong,
+            })?)?;
+        self.writer.write(value.as_bytes())?;
+
+        Ok(())
+    }
+
+    pub fn write_strict_array(&mut self, values: &[Amf0ValueType]) -> Result<(), Amf0WriteError> {
+        self.writer.write_u8(amf0_markers::STRICT_ARRAY)?;
+        self.writer
+            .write_u32::<BigEndian>(u32::try_from(values.len()).map_err(|_| Amf0WriteError {
+                value: Amf0WriteErrorValue::NormalStringTooLong,
+            })?)?;
+        for value in values {
+            self.write_any(value)?;
+        }
+
         Ok(())
     }
 

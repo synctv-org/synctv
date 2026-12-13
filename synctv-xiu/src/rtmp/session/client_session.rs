@@ -117,6 +117,8 @@ impl ClientSession {
             media_mode,
         } = config;
 
+        let _ = stream.set_nodelay(true);
+
         let remote_addr = match stream.peer_addr() {
             Ok(addr) => {
                 tracing::info!("client session peer: {addr}");
@@ -278,6 +280,8 @@ impl ClientSession {
         const MAX_HANDSHAKE_BUFFER: usize = 8192;
 
         let handshake_start = tokio::time::Instant::now();
+        // S0 carries one version byte; S1 and S2 are RTMP_HANDSHAKE_SIZE each.
+        let handshake_len = 1 + handshake::define::RTMP_HANDSHAKE_SIZE * 2;
 
         loop {
             self.handshaker.handshake().await?;
@@ -287,7 +291,7 @@ impl ClientSession {
             }
 
             let mut bytes_len = 0;
-            while bytes_len < handshake::define::RTMP_HANDSHAKE_SIZE * 2 {
+            while bytes_len < handshake_len {
                 // Check remaining time before each read
                 let remaining = HANDSHAKE_TIMEOUT
                     .checked_sub(handshake_start.elapsed())
@@ -316,6 +320,13 @@ impl ClientSession {
                 }
                 self.handshaker.extend_data(&data[..])?;
             }
+        }
+
+        // Servers may send chunked messages right after S2 without waiting for
+        // C2, so those bytes can arrive in the same reads as the handshake.
+        let left_bytes = self.handshaker.get_remaining_bytes();
+        if !left_bytes.is_empty() {
+            self.unpacketizer.extend_data(&left_bytes)?;
         }
 
         self.state = ClientSessionState::Connect;
@@ -659,7 +670,69 @@ impl ClientSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientSessionType, RtmpStreamMode, should_forward_media};
+    use super::{
+        ClientSession, ClientSessionConfig, ClientSessionType, RtmpStreamMode, should_forward_media,
+    };
+    use crate::rtmp::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
+    use crate::rtmp::handshake::define::RTMP_HANDSHAKE_SIZE;
+    use crate::rtmp::messages::{define::RtmpMessageData, parser::MessageParser};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// `Set Chunk Size` (4096) on chunk stream 2, a message servers send right
+    /// after S2 without waiting for C2.
+    const SET_CHUNK_SIZE: [u8; 16] = [
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+        0x00,
+    ];
+
+    /// Connects a pull session to a peer that stands in for the server.
+    async fn connected_session() -> (ClientSession, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_stream = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let (event_producer, _event_receiver) = tokio::sync::mpsc::channel(1);
+
+        let session = ClientSession::new(
+            client_stream,
+            ClientSessionConfig {
+                client_type: ClientSessionType::Pull,
+                raw_domain_name: addr.to_string(),
+                app_name: "live".to_string(),
+                raw_stream_name: "stream".to_string(),
+                event_producer,
+                gop_num: 1,
+                per_stream_max_bytes: None,
+                media_mode: RtmpStreamMode::Default,
+            },
+        );
+
+        (session, server_stream)
+    }
+
+    async fn read_c0c1(server: &mut TcpStream) {
+        let mut c0c1 = [0u8; 1 + RTMP_HANDSHAKE_SIZE];
+        server.read_exact(&mut c0c1).await.unwrap();
+    }
+
+    /// The server greeting: version 3 followed by `len - 1` zero bytes.
+    fn s0s1s2(len: usize) -> Vec<u8> {
+        let mut greeting = vec![0u8; len];
+        greeting[0] = 3;
+        greeting
+    }
+
+    fn parsed_messages(unpacketizer: &mut ChunkUnpacketizer) -> Vec<RtmpMessageData> {
+        let Ok(UnpackResult::Chunks(chunks)) = unpacketizer.read_chunks() else {
+            return Vec::new();
+        };
+        chunks
+            .into_iter()
+            .filter_map(|chunk| MessageParser::new(chunk).parse().ok().flatten())
+            .collect()
+    }
 
     #[test]
     fn pull_mode_filters_only_the_selected_media_type() {
@@ -705,5 +778,76 @@ mod tests {
             assert!(should_forward_media(&ClientSessionType::Push, mode, true));
             assert!(should_forward_media(&ClientSessionType::Push, mode, false));
         }
+    }
+
+    #[tokio::test]
+    async fn handshake_passes_the_bytes_after_s2_to_the_chunk_parser() {
+        let (mut session, mut server) = connected_session().await;
+
+        let (handshake, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session.handshake(), async {
+                read_c0c1(&mut server).await;
+
+                // S0S1S2 and the first chunk message leave in one write, so
+                // they can reach the client in a single read.
+                let mut greeting = s0s1s2(1 + RTMP_HANDSHAKE_SIZE * 2);
+                greeting.extend_from_slice(&SET_CHUNK_SIZE);
+                server.write_all(&greeting).await.unwrap();
+
+                let mut c2 = [0u8; RTMP_HANDSHAKE_SIZE];
+                server.read_exact(&mut c2).await.unwrap();
+            })
+        })
+        .await
+        .expect("the handshake completes");
+        handshake.unwrap();
+        assert!(
+            session.handshaker.get_remaining_bytes().is_empty(),
+            "bytes read together with the handshake must not stay in the handshaker"
+        );
+
+        // Loopback may still deliver the handshake and the message separately.
+        if session.unpacketizer.reader.is_empty() {
+            let data = session.io.lock().await.read().await.unwrap();
+            session.unpacketizer.extend_data(&data).unwrap();
+        }
+
+        let messages = parsed_messages(&mut session.unpacketizer);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [RtmpMessageData::SetChunkSize { chunk_size: 4096 }]
+            ),
+            "the message sent after S2 must be parsed, got {messages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_waits_for_the_whole_of_s0s1s2() {
+        let (mut session, mut server) = connected_session().await;
+
+        let (handshake, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(session.handshake(), async {
+                read_c0c1(&mut server).await;
+
+                // Everything except the last byte of S2. A byte short of the
+                // handshake must not be taken as complete.
+                server
+                    .write_all(&s0s1s2(RTMP_HANDSHAKE_SIZE * 2))
+                    .await
+                    .unwrap();
+
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                server.write_all(&[0]).await.unwrap();
+
+                let mut c2 = [0u8; RTMP_HANDSHAKE_SIZE];
+                server.read_exact(&mut c2).await.unwrap();
+            })
+        })
+        .await
+        .expect("the handshake waits for the last byte of S2");
+
+        handshake.unwrap();
+        assert!(session.handshaker.get_remaining_bytes().is_empty());
     }
 }

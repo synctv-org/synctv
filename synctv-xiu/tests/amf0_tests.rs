@@ -156,3 +156,55 @@ fn test_amf0_strict_array_read_support() {
         ])
     );
 }
+
+#[test]
+fn test_amf0_undefined_marker_is_read() {
+    // Encoders that follow the AMF0 spec write `undefined` for absent optional
+    // values. The marker carries no payload.
+    let reader = BytesReader::new(bytes::BytesMut::from(&[0x06_u8][..]));
+    let mut amf_reader = Amf0Reader::new(reader);
+
+    let result = amf_reader.read_any().unwrap();
+    assert_eq!(result, Amf0ValueType::Undefined);
+}
+
+#[test]
+fn test_amf0_undefined_roundtrip() {
+    let original = Amf0ValueType::Undefined;
+    let result = roundtrip(&original);
+    assert_eq!(result, original);
+}
+
+#[test]
+fn test_amf0_strict_array_and_long_string_roundtrip() {
+    let long = "x".repeat(usize::from(u16::MAX) + 1);
+    let original = Amf0ValueType::StrictArray(vec![
+        Amf0ValueType::LongUTF8String(long),
+        Amf0ValueType::Undefined,
+        Amf0ValueType::StrictArray(vec![Amf0ValueType::Number(1.0)]),
+    ]);
+    let result = roundtrip(&original);
+    assert_eq!(result, original);
+}
+
+#[test]
+fn test_amf0_object_keeps_the_values_of_every_type() {
+    // A value the writer cannot encode leaves its key without a value and
+    // corrupts everything that follows in the object.
+    use indexmap::IndexMap;
+
+    let mut properties = IndexMap::new();
+    properties.insert("a".to_string(), Amf0ValueType::Undefined);
+    properties.insert(
+        "b".to_string(),
+        Amf0ValueType::StrictArray(vec![Amf0ValueType::Boolean(true)]),
+    );
+    properties.insert(
+        "c".to_string(),
+        Amf0ValueType::LongUTF8String("long".repeat(20_000)),
+    );
+    properties.insert("d".to_string(), Amf0ValueType::Number(7.0));
+
+    let result = roundtrip(&Amf0ValueType::Object(properties.clone()));
+    assert_eq!(result, Amf0ValueType::Object(properties));
+}

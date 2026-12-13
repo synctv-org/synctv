@@ -36,6 +36,12 @@ impl SimpleHandshakeClient {
         self.reader.extend_from_slice(data)?;
         Ok(())
     }
+
+    /// Bytes that arrived together with S0S1S2 and belong to the chunk stream.
+    pub fn get_remaining_bytes(&mut self) -> BytesMut {
+        self.reader.extract_remaining_bytes()
+    }
+
     pub async fn flush(&mut self) -> Result<(), HandshakeError> {
         self.writer.flush().await?;
         Ok(())

@@ -80,6 +80,8 @@ pub enum MpegErrorValue {
     NotSupportedSamplingFrequency,
     #[error("SPS/PPS count {count} exceeds maximum allowed {max}")]
     SpsPpsCountExceeded { count: u8, max: u8 },
+    #[error("AAC frame of {0} bytes does not fit in an ADTS header")]
+    AacFrameTooLargeForAdts(u32),
 }
 #[derive(Debug, thiserror::Error)]
 #[error("{value}")]

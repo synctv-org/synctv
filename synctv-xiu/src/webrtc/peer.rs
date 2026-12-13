@@ -366,28 +366,59 @@ fn fmtp_parameter<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn h264_fmtp_is_bridge_compatible(fmtp: &str) -> bool {
-    if fmtp_parameter(fmtp, "packetization-mode") != Some("1") {
-        return false;
+/// An H.264 format of an offer: the two `fmtp` parameters both sides have to state alike.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct H264Format {
+    packetization_mode: u8,
+    /// The six hexadecimal digits of `profile-level-id`.
+    profile_level_id: String,
+}
+
+impl H264Format {
+    /// The `fmtp` line that states this format.
+    fn fmtp_line(&self) -> String {
+        format!(
+            "level-asymmetry-allowed=1;packetization-mode={};profile-level-id={}",
+            self.packetization_mode, self.profile_level_id
+        )
     }
-    let Some(profile_level_id) = fmtp_parameter(fmtp, "profile-level-id") else {
-        return false;
+}
+
+/// The H.264 format an `fmtp` line describes. The video bitstream is forwarded unchanged,
+/// so every profile is accepted, in packetization mode 0 or 1. A parameter the line leaves
+/// out has the default of RFC 6184.
+fn h264_fmtp_format(fmtp: &str) -> Option<H264Format> {
+    let packetization_mode = match fmtp_parameter(fmtp, "packetization-mode") {
+        Some("0") | None => 0,
+        Some("1") => 1,
+        Some(_) => return None,
     };
-    profile_level_id.len() == 6
+    let profile_level_id = fmtp_parameter(fmtp, "profile-level-id").unwrap_or("420010");
+    (profile_level_id.len() == 6
         && profile_level_id
-            .as_bytes()
-            .iter()
-            .all(u8::is_ascii_hexdigit)
-        && profile_level_id[..4].eq_ignore_ascii_case("42e0")
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()))
+    .then(|| H264Format {
+        packetization_mode,
+        profile_level_id: profile_level_id.to_ascii_lowercase(),
+    })
+}
+
+/// A WHIP offer the bridge can publish with.
+struct ValidatedWhipOffer {
+    session: SessionDescription,
+    /// The H.264 formats the offer asks for, registered before the offer is answered.
+    h264_formats: Vec<H264Format>,
 }
 
 fn validate_whip_offer(
     offer_sdp: &str,
     config: &WebRtcConfig,
     media_mode: RtmpStreamMode,
-) -> Result<SessionDescription, WebRtcError> {
+) -> Result<ValidatedWhipOffer, WebRtcError> {
     let session = validate_offer(offer_sdp, config)?;
     let mut has_compatible_media = false;
+    let mut h264_formats = Vec::new();
     for media in session
         .media_descriptions
         .iter()
@@ -419,8 +450,14 @@ fn validate_whip_offer(
                 .map_err(|error| WebRtcError::InvalidSdp(error.to_string()))?;
             if codec.name.eq_ignore_ascii_case("H264") {
                 offered_h264 = true;
-                compatible_h264 |=
-                    codec.clock_rate == 90_000 && h264_fmtp_is_bridge_compatible(&codec.fmtp);
+                if codec.clock_rate == 90_000
+                    && let Some(format) = h264_fmtp_format(&codec.fmtp)
+                {
+                    compatible_h264 = true;
+                    if !h264_formats.contains(&format) {
+                        h264_formats.push(format);
+                    }
+                }
             } else if codec.name.eq_ignore_ascii_case("opus") {
                 let channels = codec.encoding_parameters.parse::<u16>().unwrap_or(0);
                 compatible_opus |= codec.clock_rate == 48_000 && matches!(channels, 1 | 2);
@@ -438,7 +475,10 @@ fn validate_whip_offer(
     if !has_compatible_media {
         return Err(WebRtcError::NoCompatibleWhipMedia);
     }
-    Ok(session)
+    Ok(ValidatedWhipOffer {
+        session,
+        h264_formats,
+    })
 }
 
 fn peer_configuration(config: &WebRtcConfig) -> RTCConfiguration {
@@ -456,15 +496,56 @@ fn peer_configuration(config: &WebRtcConfig) -> RTCConfiguration {
         .build()
 }
 
+/// What a peer connection negotiates.
+#[derive(Default)]
+struct PeerOptions {
+    remote_track_handler: Option<RemoteTrackHandler>,
+    answering_dtls_role: RTCDtlsRole,
+    /// H.264 formats of the remote offer that the answer has to accept.
+    offered_h264_formats: Vec<H264Format>,
+}
+
+/// Registers every H.264 format of the remote offer, so that the negotiation keeps the
+/// payload type the remote asked for, whatever the profile.
+fn register_offered_h264_formats(
+    media_engine: &mut MediaEngine,
+    formats: &[H264Format],
+) -> Result<(), WebRtcError> {
+    let bridge_format = h264_fmtp_format(H264_BRIDGE_FMTP);
+    // Payload types 35 to 63 are unassigned. This side only answers with them.
+    let offered = formats
+        .iter()
+        .filter(|format| Some(*format) != bridge_format.as_ref());
+    for (payload_type, format) in (35_u8..).zip(offered) {
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: RTCRtpCodec {
+                        mime_type: MIME_TYPE_H264.to_string(),
+                        clock_rate: 90_000,
+                        channels: 0,
+                        sdp_fmtp_line: format.fmtp_line(),
+                        rtcp_feedback: streaming_codec_capability(RtpCodecKind::Video)
+                            .rtcp_feedback,
+                    },
+                    payload_type,
+                },
+                RtpCodecKind::Video,
+            )
+            .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn create_peer_connection(
     config: &WebRtcConfig,
     cancel_token: CancellationToken,
-    remote_track_handler: Option<RemoteTrackHandler>,
-    answering_dtls_role: RTCDtlsRole,
+    options: PeerOptions,
 ) -> Result<ManagedPeer, WebRtcError> {
     synctv_common::install_process_crypto_provider();
     let mut media_engine = MediaEngine::default();
     register_streaming_codecs(&mut media_engine)?;
+    register_offered_h264_formats(&mut media_engine, &options.offered_h264_formats)?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
     let (gathering_complete_tx, gathering_complete) = watch::channel(false);
@@ -473,7 +554,7 @@ async fn create_peer_connection(
         cancel_token: cancel_token.clone(),
         gathering_complete: gathering_complete_tx,
         connection_state: connection_state_tx,
-        remote_track_handler,
+        remote_track_handler: options.remote_track_handler,
     });
     let mut builder = PeerConnectionBuilder::new()
         .with_configuration(peer_configuration(config))
@@ -481,10 +562,10 @@ async fn create_peer_connection(
         .with_interceptor_registry(registry)
         .with_handler(handler)
         .with_udp_addrs(vec!["0.0.0.0:0".to_string()]);
-    if answering_dtls_role != RTCDtlsRole::Unspecified {
+    if options.answering_dtls_role != RTCDtlsRole::Unspecified {
         builder = builder.with_setting_engine(
             SettingEngineBuilder::new()
-                .with_answering_dtls_role(answering_dtls_role)
+                .with_answering_dtls_role(options.answering_dtls_role)
                 .build(),
         );
     }
@@ -624,8 +705,10 @@ pub async fn create_whep_client_session(
     let peer = Box::pin(create_peer_connection(
         config,
         cancel_token.clone(),
-        Some(remote_track_handler),
-        RTCDtlsRole::Unspecified,
+        PeerOptions {
+            remote_track_handler: Some(remote_track_handler),
+            ..PeerOptions::default()
+        },
     ))
     .await?;
     frame_sender
@@ -853,7 +936,10 @@ pub async fn create_whip_session(
     media_mode: RtmpStreamMode,
     config: &WebRtcConfig,
 ) -> Result<PeerSession, WebRtcError> {
-    let offer = validate_whip_offer(offer_sdp, config, media_mode)?;
+    let ValidatedWhipOffer {
+        session: offer,
+        h264_formats,
+    } = validate_whip_offer(offer_sdp, config, media_mode)?;
     let offer_sdp = offer.to_string();
     let cancel_token = CancellationToken::new();
     let remote_track_handler = bridge_remote_track_handler(
@@ -865,8 +951,11 @@ pub async fn create_whip_session(
     let peer = Box::pin(create_peer_connection(
         config,
         cancel_token.clone(),
-        Some(remote_track_handler),
-        whip_answering_dtls_role(&offer),
+        PeerOptions {
+            remote_track_handler: Some(remote_track_handler),
+            answering_dtls_role: whip_answering_dtls_role(&offer),
+            offered_h264_formats: h264_formats,
+        },
     ))
     .await?;
     frame_sender
@@ -1002,8 +1091,7 @@ pub async fn create_whep_session(
     let peer = Box::pin(create_peer_connection(
         config,
         cancel_token.clone(),
-        None,
-        RTCDtlsRole::Unspecified,
+        PeerOptions::default(),
     ))
     .await?;
 
@@ -1055,7 +1143,7 @@ pub async fn create_whep_session(
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Result, anyhow};
+    use anyhow::{Context as _, Result, anyhow};
     use rtc::media::Sample;
     use std::time::Instant;
     use tokio::sync::mpsc;
@@ -1234,47 +1322,122 @@ a=candidate:too-short\r\n";
         ));
     }
 
-    #[test]
-    fn whip_offer_rejects_h264_that_cannot_be_relayed_as_the_bridge_profile() {
-        const HIGH_PROFILE_OFFER: &str = "v=0\r\n\
-o=- 1 1 IN IP4 127.0.0.1\r\n\
-s=-\r\n\
-t=0 0\r\n\
-m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
-a=sendonly\r\n\
-a=rtpmap:96 H264/90000\r\n\
-a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f\r\n";
-
-        assert!(matches!(
-            validate_whip_offer(
-                HIGH_PROFILE_OFFER,
-                &WebRtcConfig::default(),
-                RtmpStreamMode::Default,
-            ),
-            Err(WebRtcError::IncompatibleWhipVideoCodec)
-        ));
-        assert!(matches!(
-            validate_whip_offer(
-                HIGH_PROFILE_OFFER,
-                &WebRtcConfig::default(),
-                RtmpStreamMode::AudioOnly,
-            ),
-            Err(WebRtcError::NoCompatibleWhipMedia)
-        ));
+    /// A send-only video offer of H.264 with the given `fmtp` parameters.
+    fn whip_video_offer(fmtp: &str) -> String {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 {fmtp}\r\n"
+        )
     }
 
     #[test]
-    fn bridge_h264_compatibility_requires_an_exact_profile_and_packetization_match() {
-        assert!(h264_fmtp_is_bridge_compatible(
-            "packetization-mode=1;profile-level-id=42e029"
-        ));
-        assert!(!h264_fmtp_is_bridge_compatible(
-            "packetization-mode=1;profile-level-id=640c1f"
-        ));
-        assert!(!h264_fmtp_is_bridge_compatible(
-            "packetization-mode=0;profile-level-id=42e01f"
-        ));
-        assert!(!h264_fmtp_is_bridge_compatible("packetization-mode=1"));
+    fn whip_offer_rejects_h264_that_has_no_usable_format() {
+        for fmtp in [
+            // Packetization mode 2 interleaves the slices of several pictures.
+            "level-asymmetry-allowed=1;packetization-mode=2;profile-level-id=42e01f",
+            // A profile-level-id has six hexadecimal digits.
+            "packetization-mode=1;profile-level-id=42e0",
+            "packetization-mode=1;profile-level-id=42e0zz",
+        ] {
+            let offer = whip_video_offer(fmtp);
+            assert!(
+                matches!(
+                    validate_whip_offer(&offer, &WebRtcConfig::default(), RtmpStreamMode::Default),
+                    Err(WebRtcError::IncompatibleWhipVideoCodec)
+                ),
+                "{fmtp}"
+            );
+            assert!(
+                matches!(
+                    validate_whip_offer(
+                        &offer,
+                        &WebRtcConfig::default(),
+                        RtmpStreamMode::AudioOnly
+                    ),
+                    Err(WebRtcError::NoCompatibleWhipMedia)
+                ),
+                "{fmtp}"
+            );
+        }
+    }
+
+    #[test]
+    fn whip_offer_accepts_every_h264_profile() {
+        for fmtp in [
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
+            "packetization-mode=1;profile-level-id=4d001f",
+            "packetization-mode=0;profile-level-id=640028",
+        ] {
+            let offer = whip_video_offer(fmtp);
+            let validated =
+                validate_whip_offer(&offer, &WebRtcConfig::default(), RtmpStreamMode::Default)
+                    .expect("every H.264 profile can be published");
+            assert_eq!(
+                validated.h264_formats,
+                [h264_fmtp_format(fmtp).expect("a usable format")],
+                "{fmtp}"
+            );
+        }
+    }
+
+    #[test]
+    fn h264_formats_accept_every_profile_in_both_packetization_modes() {
+        let constrained_baseline = H264Format {
+            packetization_mode: 1,
+            profile_level_id: String::from("42e01f"),
+        };
+        for (fmtp, expected) in [
+            (
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+                constrained_baseline.clone(),
+            ),
+            (
+                "packetization-mode=1;profile-level-id=42E01F",
+                constrained_baseline.clone(),
+            ),
+            (
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f",
+                H264Format {
+                    packetization_mode: 1,
+                    profile_level_id: String::from("640c1f"),
+                },
+            ),
+            (
+                "packetization-mode=0;profile-level-id=640028",
+                H264Format {
+                    packetization_mode: 0,
+                    profile_level_id: String::from("640028"),
+                },
+            ),
+            // RFC 6184: a parameter left out has its default.
+            (
+                "packetization-mode=1",
+                H264Format {
+                    packetization_mode: 1,
+                    profile_level_id: String::from("420010"),
+                },
+            ),
+            (
+                "profile-level-id=4d001f",
+                H264Format {
+                    packetization_mode: 0,
+                    profile_level_id: String::from("4d001f"),
+                },
+            ),
+        ] {
+            assert_eq!(h264_fmtp_format(fmtp), Some(expected), "{fmtp}");
+        }
+        for fmtp in [
+            "packetization-mode=2;profile-level-id=42e01f",
+            "packetization-mode=1;profile-level-id=42e0",
+            "packetization-mode=1;profile-level-id=42e0zz",
+        ] {
+            assert_eq!(h264_fmtp_format(fmtp), None, "{fmtp}");
+        }
+        assert_eq!(
+            constrained_baseline.fmtp_line(),
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+        );
     }
 
     #[test]
@@ -1408,19 +1571,17 @@ a=rtpmap:111 opus/48000/2\r\n";
     #[tokio::test]
     async fn peer_factory_delivers_h264_track() -> Result<()> {
         let config = WebRtcConfig::default();
-        let sender = create_peer_connection(
-            &config,
-            CancellationToken::new(),
-            None,
-            RTCDtlsRole::Unspecified,
-        )
-        .await?;
+        let sender =
+            create_peer_connection(&config, CancellationToken::new(), PeerOptions::default())
+                .await?;
         let (packet_sender, mut packet_receiver) = mpsc::channel(1);
         let receiver = create_peer_connection(
             &config,
             CancellationToken::new(),
-            Some(packet_collector(packet_sender, None)),
-            RTCDtlsRole::Unspecified,
+            PeerOptions {
+                remote_track_handler: Some(packet_collector(packet_sender, None)),
+                ..PeerOptions::default()
+            },
         )
         .await?;
         let (track, ssrc, payload_type) = sample_track(RtpCodecKind::Video)?;
@@ -1491,13 +1652,9 @@ a=rtpmap:111 opus/48000/2\r\n";
             }
         });
 
-        let publisher = create_peer_connection(
-            &config,
-            CancellationToken::new(),
-            None,
-            RTCDtlsRole::Unspecified,
-        )
-        .await?;
+        let publisher =
+            create_peer_connection(&config, CancellationToken::new(), PeerOptions::default())
+                .await?;
         let (publisher_track, publisher_ssrc, publisher_payload_type) =
             sample_track(RtpCodecKind::Video)?;
         let (publisher_audio_track, _, _) = sample_track(RtpCodecKind::Audio)?;
@@ -1541,11 +1698,13 @@ a=rtpmap:111 opus/48000/2\r\n";
         let viewer = create_peer_connection(
             &config,
             CancellationToken::new(),
-            Some(packet_collector(
-                viewer_packet_sender,
-                Some(RtpCodecKind::Video),
-            )),
-            RTCDtlsRole::Unspecified,
+            PeerOptions {
+                remote_track_handler: Some(packet_collector(
+                    viewer_packet_sender,
+                    Some(RtpCodecKind::Video),
+                )),
+                ..PeerOptions::default()
+            },
         )
         .await?;
         for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
@@ -1628,13 +1787,9 @@ a=rtpmap:111 opus/48000/2\r\n";
     async fn video_publisher_offer(
         config: &WebRtcConfig,
     ) -> Result<(ManagedPeer, Arc<TrackLocalStaticSample>, u32, u8, String)> {
-        let publisher = create_peer_connection(
-            config,
-            CancellationToken::new(),
-            None,
-            RTCDtlsRole::Unspecified,
-        )
-        .await?;
+        let publisher =
+            create_peer_connection(config, CancellationToken::new(), PeerOptions::default())
+                .await?;
         let (track, ssrc, payload_type) = sample_track(RtpCodecKind::Video)?;
         publisher
             .connection
@@ -1685,6 +1840,67 @@ a=rtpmap:111 opus/48000/2\r\n";
             whip.close().await?;
         }
 
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whip_answer_keeps_the_h264_payload_type_of_a_high_profile_offer() -> Result<()> {
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (publisher, _, _, _, offer) = video_publisher_offer(&config).await?;
+
+        // A publisher that offers Constrained High Profile only.
+        let payload_type = offer
+            .lines()
+            .find_map(|line| line.strip_prefix("a=rtpmap:")?.strip_suffix(" H264/90000"))
+            .context("the offer has an H.264 format")?;
+        let high_profile_fmtp = format!(
+            "a=fmtp:{payload_type} level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"
+        );
+        let fmtp_prefix = format!("a=fmtp:{payload_type} ");
+        let offer = offer
+            .lines()
+            .map(|line| {
+                if line.starts_with(&fmtp_prefix) {
+                    high_profile_fmtp.as_str()
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+
+        let (frame_sender, _frame_receiver) = mpsc::channel(16);
+        let (packet_sender, _packet_receiver) = mpsc::channel(16);
+        let whip = create_whip_session(
+            &offer,
+            FrameDataSender::bounded(frame_sender),
+            packet_sender,
+            RtmpStreamMode::Default,
+            &config,
+        )
+        .await?;
+        let answer = whip.answer_sdp.lines().collect::<Vec<_>>();
+        assert!(
+            answer.contains(&format!("a=rtpmap:{payload_type} H264/90000").as_str()),
+            "{answer:#?}"
+        );
+        assert!(answer.contains(&high_profile_fmtp.as_str()), "{answer:#?}");
+        let video = answer
+            .iter()
+            .find(|line| line.starts_with("m=video "))
+            .context("the answer has a video section")?;
+        assert_ne!(
+            video.split_whitespace().nth(1),
+            Some("0"),
+            "the video section stays open: {answer:#?}"
+        );
+
+        whip.close().await?;
         publisher.connection.close().await?;
         Ok(())
     }

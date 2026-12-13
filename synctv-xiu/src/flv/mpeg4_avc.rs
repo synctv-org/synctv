@@ -207,6 +207,16 @@ impl Mpeg4AvcProcessor {
             let size = self.read_nalu_size(bytes_reader)?;
             let nalu_type = bytes_reader.advance_u8()? & 0x1f;
 
+            // The transport stream muxer starts every access unit with its own
+            // access unit delimiter. One from the encoder, and filler data, is dropped.
+            if matches!(
+                nalu_type,
+                h264_nal_type::H264_NAL_AUD | h264_nal_type::H264_NAL_FILLER
+            ) {
+                bytes_reader.read_bytes(size as usize)?;
+                continue;
+            }
+
             match nalu_type {
                 h264_nal_type::H264_NAL_PPS | h264_nal_type::H264_NAL_SPS => {
                     sps_pps_flag = true;
@@ -310,5 +320,42 @@ mod tests {
         );
         // The parameter set is still handed to the Annex-B conversion.
         assert_eq!(processor.mpeg4_avc.nb_sps, 1);
+    }
+
+    #[test]
+    fn h264_mp4toannexb_drops_the_delimiter_and_filler_of_the_encoder() {
+        // 4-byte lengths: access unit delimiter, filler data, then an IDR slice.
+        let access_unit: &[u8] = &[
+            0x00, 0x00, 0x00, 0x02, 0x09, 0xF0, // access unit delimiter
+            0x00, 0x00, 0x00, 0x02, 0x0C, 0x80, // filler data
+            0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21, // IDR slice
+        ];
+        let mut processor = Mpeg4AvcProcessor::new();
+        processor.mpeg4_avc.nalu_length = 4;
+        processor
+            .mpeg4_avc
+            .sps_annexb_data
+            .write(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F])
+            .unwrap();
+        processor
+            .mpeg4_avc
+            .pps_annexb_data
+            .write(&[0x00, 0x00, 0x00, 0x01, 0x68, 0xCE])
+            .unwrap();
+
+        let annexb = processor
+            .h264_mp4toannexb(&mut BytesReader::new(BytesMut::from(access_unit)))
+            .expect("delimiter and filler are dropped without an error");
+
+        // The parameter sets lead the access unit, where the transport stream
+        // muxer puts its own delimiter in front of them.
+        assert_eq!(
+            &annexb[..],
+            &[
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, // SPS
+                0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, // PPS
+                0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR slice
+            ]
+        );
     }
 }

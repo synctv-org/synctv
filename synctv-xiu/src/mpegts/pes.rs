@@ -155,10 +155,15 @@ impl PesMuxer {
             self.bytes_writer.write_u8(b18)?;
         }
 
-        if define::epsi_stream_type::PSI_STREAM_H264 == stream_data.codec_id && !h264_h265_with_aud
-        {
-            let header: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
-            self.bytes_writer.write(&header)?;
+        if !h264_h265_with_aud {
+            if define::epsi_stream_type::PSI_STREAM_H264 == stream_data.codec_id {
+                let header: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
+                self.bytes_writer.write(&header)?;
+            } else if define::epsi_stream_type::PSI_STREAM_HEVC == stream_data.codec_id {
+                // Access unit delimiter, nal_unit_type 35, pic_type 2.
+                let header: [u8; 7] = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+                self.bytes_writer.write(&header)?;
+            }
         }
 
         let pes_payload_length = self
@@ -267,5 +272,51 @@ mod tests {
 
         assert_eq!(bytes[4], ((expected_length >> 8) & 0xFF) as u8);
         assert_eq!(bytes[5], (expected_length & 0xFF) as u8);
+    }
+
+    #[test]
+    fn write_pes_header_opens_video_access_units_with_a_delimiter() {
+        let header_len = usize::from(define::PES_HEADER_LEN) + 3;
+        let delimiters = [
+            (
+                define::epsi_stream_type::PSI_STREAM_H264,
+                &[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0][..],
+            ),
+            (
+                define::epsi_stream_type::PSI_STREAM_HEVC,
+                &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50][..],
+            ),
+        ];
+        for (codec_id, delimiter) in delimiters {
+            let mut pes = Pes::new();
+            pes.stream_id = 0xE0;
+            pes.codec_id = codec_id;
+
+            let mut muxer = PesMuxer::new();
+            muxer
+                .write_pes_header(0, &pes, false)
+                .expect("video PES header should encode");
+            let bytes = muxer.bytes_writer.extract_current_bytes();
+            assert!(
+                bytes[header_len..].starts_with(delimiter),
+                "codec {codec_id}: {bytes:02X?}"
+            );
+
+            let mut muxer = PesMuxer::new();
+            muxer
+                .write_pes_header(0, &pes, true)
+                .expect("video PES header should encode");
+            assert_eq!(muxer.bytes_writer.extract_current_bytes().len(), header_len);
+        }
+
+        // Audio access units carry no delimiter.
+        let mut pes = Pes::new();
+        pes.stream_id = 0xC0;
+        pes.codec_id = define::epsi_stream_type::PSI_STREAM_AAC;
+        let mut muxer = PesMuxer::new();
+        muxer
+            .write_pes_header(0, &pes, false)
+            .expect("audio PES header should encode");
+        assert_eq!(muxer.bytes_writer.extract_current_bytes().len(), header_len);
     }
 }

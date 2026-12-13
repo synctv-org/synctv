@@ -220,11 +220,26 @@ impl Mpeg4HevcProcessor {
 
         while !bytes_reader.is_empty() {
             let size = self.read_nalu_size(bytes_reader)?;
+            if size == 0 {
+                return Err(Mpeg4AvcHevcError {
+                    value: MpegErrorValue::EmptyNalu,
+                });
+            }
 
             // Peek at the first byte to determine NAL type
             // Note: advance_u8() does NOT consume the byte, it just peeks
             let nal_first_byte = bytes_reader.advance_u8()?;
             let nal_type = Self::get_hevc_nal_type(nal_first_byte);
+
+            // The transport stream muxer starts every access unit with its own
+            // access unit delimiter. One from the encoder, and filler data, is dropped.
+            if matches!(
+                nal_type,
+                hevc_nal_type::HEVC_NAL_AUD | hevc_nal_type::HEVC_NAL_FILLER
+            ) {
+                bytes_reader.read_bytes(size as usize)?;
+                continue;
+            }
 
             match nal_type {
                 hevc_nal_type::HEVC_NAL_VPS
@@ -245,16 +260,9 @@ impl Mpeg4HevcProcessor {
                 _ => {}
             }
 
-            // Write start code
+            // Write the start code, then the whole NAL unit. The size includes
+            // the first byte that was only peeked at.
             bytes_writer.write(&HEVC_START_CODE)?;
-
-            // Read the entire NAL unit (including the first byte we peeked at)
-            // The size field includes the first byte
-            if size == 0 {
-                return Err(Mpeg4AvcHevcError {
-                    value: MpegErrorValue::EmptyNalu,
-                });
-            }
             let data = bytes_reader.read_bytes(size as usize)?;
             bytes_writer.write(&data[..])?;
         }
@@ -278,6 +286,25 @@ mod tests {
         assert_eq!(Mpeg4HevcProcessor::get_hevc_nal_type(0x26), 19); // IDR_W_RADL
         assert_eq!(Mpeg4HevcProcessor::get_hevc_nal_type(0x28), 20); // IDR_N_LP
         assert_eq!(Mpeg4HevcProcessor::get_hevc_nal_type(0x2A), 21); // CRA
+    }
+
+    #[test]
+    fn test_hevc_mp4toannexb_drops_the_delimiter_and_filler_of_the_encoder() {
+        let mut processor = Mpeg4HevcProcessor::default();
+        processor.mpeg4_hevc.nalu_length = 4;
+
+        // 4-byte lengths: access unit delimiter, filler data, then an IDR slice.
+        let mut data = BytesMut::new();
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, 0x46, 0x01, 0x50]);
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x03, 0x4C, 0x01, 0x80]);
+        data.extend_from_slice(&[0x00, 0x00, 0x00, 0x02, 0x26, 0xFF]);
+
+        let mut reader = BytesReader::new(data);
+        let annexb = processor
+            .hevc_mp4toannexb(&mut reader)
+            .expect("delimiter and filler are dropped without an error");
+
+        assert_eq!(&annexb[..], &[0x00, 0x00, 0x00, 0x01, 0x26, 0xFF]);
     }
 
     #[test]

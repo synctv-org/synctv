@@ -50,6 +50,10 @@ pub mod h264_nal_type {
     pub const H264_NAL_IDR: u8 = 5;
     pub const H264_NAL_SPS: u8 = 7;
     pub const H264_NAL_PPS: u8 = 8;
+    /// Access unit delimiter
+    pub const H264_NAL_AUD: u8 = 9;
+    /// Filler data
+    pub const H264_NAL_FILLER: u8 = 12;
 }
 
 /// HEVC (H.265) NAL unit types according to ITU-T H.265
@@ -67,6 +71,10 @@ pub mod hevc_nal_type {
     pub const HEVC_NAL_SPS: u8 = 33;
     /// Picture Parameter Set (PPS)
     pub const HEVC_NAL_PPS: u8 = 34;
+    /// Access unit delimiter
+    pub const HEVC_NAL_AUD: u8 = 35;
+    /// Filler data
+    pub const HEVC_NAL_FILLER: u8 = 38;
 }
 #[derive(Debug, Clone, Serialize, Default)]
 pub enum AacProfile {

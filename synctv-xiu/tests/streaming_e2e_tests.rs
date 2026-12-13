@@ -3716,11 +3716,22 @@ async fn real_hevc_rtsp_rtp_pipeline_is_decodable_through_flv_and_hls() -> Resul
         assert_ts_tracks(&inspection, &[(0x101, 0x24, 0xe0)]);
         hls_video.extend_from_slice(&extract_ts_elementary_stream(segment, 0x101)?);
     }
+    // The transport stream muxer opens every access unit with its own delimiter,
+    // ahead of the parameter sets that lead a random access point.
+    let delimiter = [0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+    let mut expected_hls_video = Vec::new();
+    for access_unit in &fixture.access_units {
+        expected_hls_video.extend_from_slice(&delimiter);
+        if access_unit.keyframe {
+            expected_hls_video.extend_from_slice(&fixture.decoder_config_annex_b);
+        }
+        expected_hls_video.extend_from_slice(&access_unit.annex_b);
+    }
     anyhow::ensure!(
-        hls_video == rtsp_video,
+        hls_video == expected_hls_video,
         "HLS changed Retina HEVC bytes\nactual={}\nexpected={}",
         hex::encode(&hls_video),
-        hex::encode(&rtsp_video)
+        hex::encode(&expected_hls_video)
     );
     assert_decodable_hevc(&hls_video, 2)
         .map_err(|error| anyhow::anyhow!("RTSP HLS HEVC output is invalid: {error:#}"))?;

@@ -621,17 +621,6 @@ impl BilibiliProvider {
         })
     }
 
-    /// Create a new `BilibiliProvider` with `RemoteProviderManager`
-    pub fn new(
-        provider_instance_manager: Arc<RemoteProviderManager>,
-    ) -> Result<Self, ProviderError> {
-        Ok(Self {
-            provider_instance_manager,
-            client_manager: Arc::new(ProviderClientManager::new()?),
-            credential_repo: None,
-        })
-    }
-
     #[must_use]
     pub fn with_client_manager(
         provider_instance_manager: Arc<RemoteProviderManager>,

@@ -18,44 +18,9 @@ pub struct Sps {
     pub data: BytesMut,
 }
 
-impl Sps {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            data: BytesMut::new(),
-        }
-    }
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct Pps {
     pub data: BytesMut,
-}
-
-impl Pps {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            data: BytesMut::new(),
-        }
-    }
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 #[derive(Default)]

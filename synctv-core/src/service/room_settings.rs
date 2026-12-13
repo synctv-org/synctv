@@ -324,11 +324,6 @@ impl RoomSettingsService {
         Ok(snapshot)
     }
 
-    /// Get room settings without cache (force refresh)
-    pub async fn get_refresh(&self, room_id: &RoomId) -> Result<RoomSettings> {
-        Ok(self.get_refresh_with_version(room_id).await?.settings)
-    }
-
     /// Get room settings and version without cache (force refresh).
     pub async fn get_refresh_with_version(&self, room_id: &RoomId) -> Result<RoomSettingsSnapshot> {
         // Invalidate cache
@@ -436,13 +431,6 @@ impl RoomSettingsService {
             },
         )
         .await
-    }
-
-    /// Reset room settings to default
-    pub async fn reset(&self, room_id: &RoomId) -> Result<RoomSettings> {
-        let default_settings = RoomSettings::default();
-        self.set(room_id, &default_settings).await?;
-        Ok(default_settings)
     }
 
     /// Delete all settings for a room
@@ -638,46 +626,6 @@ impl RoomSettingsService {
                 "Room settings updated event had no local subscribers"
             );
         }
-    }
-
-    /// Preload settings for multiple rooms (bulk loading)
-    ///
-    /// Uses a single `get_batch` query instead of N sequential queries.
-    pub async fn preload(&self, room_ids: &[RoomId]) -> Result<()> {
-        if room_ids.is_empty() {
-            return Ok(());
-        }
-
-        let ids: Vec<RoomId> = room_ids.to_vec();
-        let versioned_batch = self.repo.get_batch_with_version(&ids).await?;
-
-        // Bulk insert into cache
-        for room_id in room_ids {
-            let snapshot = versioned_batch.get(room_id).map_or(
-                RoomSettingsSnapshot {
-                    settings: RoomSettings::default(),
-                    version: 0,
-                },
-                |(settings, version)| RoomSettingsSnapshot {
-                    settings: settings.clone(),
-                    version: *version,
-                },
-            );
-            if let Err(error) = self.cache.set_if_version_at_least(room_id, snapshot).await {
-                tracing::warn!(
-                    room_id = %room_id,
-                    error = %error,
-                    "Failed to preload room settings cache"
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Clear all cache
-    pub async fn clear_cache(&self) {
-        self.cache.clear().await;
     }
 }
 

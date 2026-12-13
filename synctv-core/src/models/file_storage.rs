@@ -65,17 +65,6 @@ pub enum FileBlobCompression {
     Lz4 = 2,
 }
 
-impl FileBlobCompression {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Zstd => "zstd",
-            Self::Lz4 => "lz4",
-        }
-    }
-}
-
 impl From<FileBlobCompression> for i16 {
     fn from(value: FileBlobCompression) -> Self {
         match value {
@@ -648,13 +637,6 @@ pub struct FileUploadRange {
     pub start: i64,
     pub end_inclusive: i64,
     pub total_size: i64,
-}
-
-impl FileUploadRange {
-    #[must_use]
-    pub const fn size_bytes(self) -> i64 {
-        self.end_inclusive - self.start + 1
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

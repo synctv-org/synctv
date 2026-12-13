@@ -32,12 +32,6 @@ pub struct NextcloudClient {
 }
 
 impl NextcloudClient {
-    pub fn new(endpoint: &str) -> Result<Self, ProviderClientError> {
-        let client =
-            crate::build_provider_http_client(synctv_common::ssrf::SsrfGuard::strict_policy())?;
-        Self::with_http_client(endpoint, client)
-    }
-
     pub fn with_http_client(endpoint: &str, client: Client) -> Result<Self, ProviderClientError> {
         let mut url = Url::parse(endpoint)
             .map_err(|error| ProviderClientError::InvalidConfig(error.to_string()))?;
@@ -52,11 +46,6 @@ impl NextcloudClient {
             origin: url.as_str().trim_end_matches('/').to_string(),
             client,
         })
-    }
-
-    #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.origin
     }
 
     fn endpoint(&self, path: &str) -> String {
@@ -320,24 +309,6 @@ impl NextcloudClient {
             .ok_or_else(|| {
                 ProviderClientError::Parse("Nextcloud DAV metadata is empty".to_string())
             })
-    }
-
-    pub async fn file(
-        &self,
-        username: &str,
-        app_password: &str,
-        path: &str,
-    ) -> Result<Response, ProviderClientError> {
-        let response = self
-            .authenticated(
-                Method::GET,
-                &Self::dav_file_path(username, path),
-                username,
-                app_password,
-            )
-            .send()
-            .await?;
-        check_response(response).await
     }
 
     pub fn file_url(&self, username: &str, path: &str) -> String {

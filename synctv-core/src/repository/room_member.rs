@@ -180,11 +180,6 @@ impl RoomMemberRepository {
         self.pools.primary()
     }
 
-    #[must_use]
-    pub fn eventually_consistent_pool(&self) -> &PgPool {
-        self.pools.read()
-    }
-
     pub async fn lifecycle_version(&self, room_id: &RoomId, user_id: &UserId) -> Result<i64> {
         self.lifecycle_version_with_executor(room_id, user_id, self.pools.primary())
             .await
@@ -700,19 +695,6 @@ impl RoomMemberRepository {
                     .await
             }
         }
-    }
-
-    /// Delete a user's current memberships from all rooms.
-    ///
-    /// Used during irreversible account cleanup and explicit membership removal.
-    /// Returns the number of memberships removed.
-    pub async fn remove_all_for_user(&self, user_id: &UserId) -> Result<u64> {
-        let mut tx = self.pools.primary().begin().await?;
-        let removed = self
-            .remove_all_for_user_with_executor(user_id, &mut tx)
-            .await?;
-        tx.commit().await?;
-        Ok(removed.len() as u64)
     }
 
     /// Remove a user from all rooms using a provided executor (pool or transaction).

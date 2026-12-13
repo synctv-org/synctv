@@ -30,11 +30,6 @@ pub struct PreparedPlaylistDeletedFanout {
 
 impl PreparedPlaylistDeletedFanout {
     #[must_use]
-    pub fn event(&self) -> &RealtimeEvent {
-        self.plan.event()
-    }
-
-    #[must_use]
     pub fn cloned_outbox_event(&self) -> NewRealtimeOutboxEvent {
         self.plan.cloned_outbox_event()
     }

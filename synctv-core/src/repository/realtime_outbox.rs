@@ -135,16 +135,6 @@ impl RealtimeOutboxStatus {
             Self::Dead => 4,
         }
     }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Processing => "processing",
-            Self::Sent => "sent",
-            Self::Dead => "dead",
-        }
-    }
 }
 
 impl TryFrom<i16> for RealtimeOutboxStatus {

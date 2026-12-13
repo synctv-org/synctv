@@ -40,52 +40,6 @@ fn is_known_dev_hex_secret(value: &str, known_values: &[&str]) -> bool {
         .any(|known| value.eq_ignore_ascii_case(known))
 }
 
-fn trim_ipv6_host_brackets(host: &str) -> &str {
-    host.trim()
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or_else(|| host.trim())
-}
-
-fn build_url_from_split_parts(
-    scheme: &str,
-    host: &str,
-    port: u16,
-    username: Option<&str>,
-    password: Option<&str>,
-    path_segment: Option<&str>,
-) -> String {
-    let Ok(mut url) = url::Url::parse(&format!("{scheme}://localhost/")) else {
-        return String::new();
-    };
-
-    if url.set_host(Some(trim_ipv6_host_brackets(host))).is_err()
-        || url.set_port(Some(port)).is_err()
-    {
-        return String::new();
-    }
-
-    if let Some(username) = username
-        && url.set_username(username).is_err()
-    {
-        return String::new();
-    }
-    if let Some(password) = password
-        && url.set_password(Some(password)).is_err()
-    {
-        return String::new();
-    }
-    if let Some(path_segment) = path_segment {
-        let Ok(mut segments) = url.path_segments_mut() else {
-            return String::new();
-        };
-        segments.clear().push(path_segment);
-        drop(segments);
-    }
-
-    url.to_string()
-}
-
 /// Public API TLS configuration: one certificate shared by every transport
 /// that terminates TLS on the API, following the nginx/Caddy model where the
 /// site-level certificate covers both the HTTPS listener and HTTP/3.
@@ -1240,23 +1194,6 @@ pub enum FileStorageBackendConfig {
 
 impl FileStorageBackendConfig {
     #[must_use]
-    pub const fn kind(&self) -> &'static str {
-        match self {
-            Self::Disabled => "disabled",
-            Self::Database(_) => "database",
-            Self::S3(_) => "s3",
-        }
-    }
-
-    #[must_use]
-    pub const fn s3(&self) -> Option<&FileStorageS3Config> {
-        match self {
-            Self::S3(config) => Some(config),
-            _ => None,
-        }
-    }
-
-    #[must_use]
     pub const fn s3_mut(&mut self) -> Option<&mut FileStorageS3Config> {
         match self {
             Self::S3(config) => Some(config),
@@ -1822,13 +1759,6 @@ pub enum RateLimitScopeStrategy {
     #[default]
     FixedWindow,
     Disabled,
-}
-
-impl RateLimitScopeStrategy {
-    #[must_use]
-    pub const fn enabled(self) -> bool {
-        matches!(self, Self::FixedWindow)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

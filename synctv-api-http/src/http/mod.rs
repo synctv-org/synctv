@@ -267,11 +267,6 @@ pub use synctv_api_common::app_state::{
     AppState, ProxyCacheLifecycleRuntime, RouterOptions, build_app_state,
 };
 
-pub fn create_router_from_options(options: RouterOptions) -> anyhow::Result<axum::Router> {
-    let state = build_app_state(options)?;
-    create_router_from_shared_state(&state)
-}
-
 pub fn create_router_from_shared_state(state: &AppState) -> anyhow::Result<axum::Router> {
     let state = state.clone();
     let router = register_all_routes();

@@ -182,12 +182,6 @@ impl DatabaseMaintenanceService {
         )
     }
 
-    /// Create a new maintenance service.
-    #[must_use]
-    pub fn new(pool: PgPool, leader_check: Arc<dyn LeaderCheck>) -> Self {
-        Self::new_with_options(pool, leader_check, DatabaseMaintenanceOptions::default())
-    }
-
     /// Create a new maintenance service with explicit runtime dependencies.
     #[must_use]
     pub fn new_with_options(

@@ -448,12 +448,6 @@ impl BruteForceProtection {
         Self::new_with_config(key_prefix, username_tracker, ip_tracker, config)
     }
 
-    /// Get a reference to the current config.
-    #[must_use]
-    pub const fn config(&self) -> &BruteForceConfig {
-        &self.config
-    }
-
     /// Determine lockout duration based on failure count using the stored config.
     ///
     /// Returns `Some(seconds)` if locked out, `None` if allowed.

@@ -1,8 +1,8 @@
 use crate::PublicIdCodec;
 use synctv_core::models::{
-    ChatAttachment, ChatAttachmentKind, ChatEventKind, ChatMessagePin, ChatMessageStatus,
-    ChatMessageType, ChatMessageWithAttachments, ChatMetadata, ChatPinEventKind, FileMetadata,
-    FileObjectAccess, FileObjectKind, FileObjectVariant, ProviderTarget,
+    ChatAttachment, ChatAttachmentKind, ChatMessagePin, ChatMessageStatus, ChatMessageType,
+    ChatMessageWithAttachments, ChatMetadata, FileMetadata, FileObjectAccess, FileObjectKind,
+    FileObjectVariant, ProviderTarget,
 };
 use synctv_proto::client as client_proto;
 
@@ -53,16 +53,6 @@ fn encode_user_id_for_proto(
 }
 
 #[must_use]
-pub fn chat_event_kind_to_proto(kind: ChatEventKind) -> client_proto::ChatMessageEventKind {
-    match kind {
-        ChatEventKind::Created => client_proto::ChatMessageEventKind::Created,
-        ChatEventKind::Edited => client_proto::ChatMessageEventKind::Edited,
-        ChatEventKind::Deleted => client_proto::ChatMessageEventKind::Deleted,
-        ChatEventKind::ReactionsChanged => client_proto::ChatMessageEventKind::ReactionsChanged,
-    }
-}
-
-#[must_use]
 pub fn chat_message_type_to_proto(message_type: ChatMessageType) -> client_proto::ChatMessageType {
     match message_type {
         ChatMessageType::User => client_proto::ChatMessageType::User,
@@ -70,16 +60,6 @@ pub fn chat_message_type_to_proto(message_type: ChatMessageType) -> client_proto
         ChatMessageType::SystemPlaybackChanged => {
             client_proto::ChatMessageType::SystemPlaybackChanged
         }
-    }
-}
-
-#[must_use]
-pub fn chat_pin_event_kind_to_proto(kind: ChatPinEventKind) -> client_proto::ChatPinEventKind {
-    match kind {
-        ChatPinEventKind::Pinned => client_proto::ChatPinEventKind::Pinned,
-        ChatPinEventKind::Unpinned => client_proto::ChatPinEventKind::Unpinned,
-        ChatPinEventKind::MessageUpdated => client_proto::ChatPinEventKind::MessageUpdated,
-        ChatPinEventKind::MessageDeleted => client_proto::ChatPinEventKind::MessageDeleted,
     }
 }
 

@@ -604,17 +604,6 @@ impl ClientApiImpl {
         Ok(synctv_proto::client::DeletePlaylistResponse { success: true })
     }
 
-    /// Get a single playlist by ID
-    pub async fn get_playlist(
-        &self,
-        user_id: &UserId,
-        room_id: &str,
-        playlist_id: &str,
-    ) -> Result<synctv_proto::client::GetPlaylistResponse, ApiError> {
-        let actor = self.room_actor_for_user(user_id, room_id).await?;
-        self.get_playlist_for_actor(&actor, playlist_id).await
-    }
-
     pub async fn get_playlist_for_actor(
         &self,
         actor: &RoomActor,

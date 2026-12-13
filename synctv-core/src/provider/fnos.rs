@@ -365,16 +365,6 @@ impl FnosProvider {
         Ok((client.libraries(&token).await?, instance_name))
     }
 
-    pub async fn media_items(
-        &self,
-        user_id: UserId,
-        server_id: &str,
-        request: &FnosMediaListRequest,
-    ) -> Result<(synctv_media_providers::fnos::FnosMediaList, Option<String>), ProviderError> {
-        let (client, token, instance_name) = self.media_credential(user_id, server_id).await?;
-        Ok((client.items(&token, request).await?, instance_name))
-    }
-
     pub async fn all_media_items(
         &self,
         user_id: UserId,

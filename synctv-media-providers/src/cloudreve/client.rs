@@ -61,12 +61,6 @@ pub struct CloudreveClient {
 }
 
 impl CloudreveClient {
-    pub fn new(host: &str) -> Result<Self, ProviderClientError> {
-        let client =
-            crate::build_provider_http_client(synctv_common::ssrf::SsrfGuard::strict_policy())?;
-        Self::with_http_client(host, client)
-    }
-
     pub fn with_http_client(host: &str, client: Client) -> Result<Self, ProviderClientError> {
         Ok(Self {
             host: normalize_host(host)?,

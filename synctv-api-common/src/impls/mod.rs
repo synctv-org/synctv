@@ -152,37 +152,6 @@ pub fn validate_room_description_input(description: &str) -> Result<String, ApiE
         .map_err(|error| ApiError::InvalidInput(error.to_string()))
 }
 
-pub fn validate_media_name_input(name: &str) -> Result<String, ApiError> {
-    synctv_core::validation::validate_media_name_input(name)
-        .map_err(|error| ApiError::InvalidInput(error.to_string()))
-}
-
-pub fn add_media_request_from_client_proto(
-    request: synctv_proto::client::AddMediaRequest,
-    public_id_codec: &synctv_adapter::PublicIdCodec,
-) -> Result<synctv_core::service::AddMediaRequest, ApiError> {
-    synctv_adapter::client::add_media_request_from_client_proto(request, public_id_codec)
-        .map_err(|error| ApiError::InvalidInput(error.to_string()))
-}
-
-pub fn search_chat_messages_query_from_client_proto(
-    room_id: synctv_core::models::RoomId,
-    request: &synctv_proto::client::SearchChatMessagesRequest,
-    public_id_codec: &synctv_adapter::PublicIdCodec,
-) -> Result<synctv_core::models::ChatSearchMessagesQuery, ApiError> {
-    client::build_search_chat_messages_query(room_id, request, public_id_codec)
-}
-
-pub fn chat_history_cursor_to_client_proto(
-    cursor: synctv_core::models::ChatHistoryCursor,
-) -> String {
-    format!(
-        "{}|{}",
-        synctv_common::time::format_datetime_rfc3339(cursor.created_at),
-        cursor.id
-    )
-}
-
 pub fn proto_page_params(
     page: i32,
     page_size: i32,

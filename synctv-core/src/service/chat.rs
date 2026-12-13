@@ -9,7 +9,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use synctv_common::ExecutionControl;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     Clock, Error, Result,
@@ -1246,22 +1246,6 @@ impl ChatService {
         })
     }
 
-    pub async fn delete_message_event_outcome_for_author(
-        &self,
-        request: DeleteChatMessage,
-        expected_author_id: &UserId,
-    ) -> Result<ChatMessageEventOutcome> {
-        self.delete_message_event_outcome_for_author_with_permission(
-            request,
-            expected_author_id,
-            true,
-            DeletionSource::User,
-            None,
-            None,
-        )
-        .await
-    }
-
     pub async fn delete_message_event_outcome_for_author_as_admin(
         &self,
         request: DeleteChatMessage,
@@ -1963,68 +1947,6 @@ impl ChatService {
         }
 
         Ok(deleted)
-    }
-
-    /// Start a background task to periodically cleanup old messages
-    ///
-    /// This task runs every minute and only processes rooms with recent activity (last 3 minutes),
-    /// providing near real-time message limit enforcement without scanning inactive rooms.
-    ///
-    /// # Arguments
-    /// * `runtime_settings_store` - Runtime settings store to get `max_chat_messages` setting
-    /// * `interval_seconds` - Cleanup interval in seconds (default: 60 seconds)
-    /// * `activity_window_minutes` - Only cleanup rooms with messages in the last N minutes (default: 3 minutes)
-    ///
-    /// # Returns
-    /// `JoinHandle` for the background task
-    #[must_use]
-    pub fn start_cleanup_task(
-        self,
-        runtime_settings_store: Arc<crate::service::RuntimeSettingsStore>,
-        interval_seconds: u64,
-        activity_window_minutes: i32,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
-        crate::spawn::spawn_monitored("chat_cleanup", async move {
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(interval_seconds));
-
-            loop {
-                tokio::select! {
-                    () = cancel.cancelled() => {
-                        info!("Chat cleanup task shutting down");
-                        return;
-                    }
-                    _ = interval.tick() => {}
-                }
-
-                // Get current max_chat_messages_per_room setting
-                let max_messages = runtime_settings_store
-                    .chat
-                    .max_messages_per_room
-                    .get()
-                    .unwrap_or(500);
-
-                match self
-                    .cleanup_all_rooms(max_messages, activity_window_minutes)
-                    .await
-                {
-                    Ok(deleted) => {
-                        if deleted > 0 {
-                            info!(
-                                deleted = deleted,
-                                max_messages = max_messages,
-                                activity_window_minutes = activity_window_minutes,
-                                "Periodic chat cleanup completed"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        error!(error = %e, "Failed to run periodic chat cleanup");
-                    }
-                }
-            }
-        })
     }
 
     async fn username_for_user(&self, user_id: &UserId) -> Result<String> {

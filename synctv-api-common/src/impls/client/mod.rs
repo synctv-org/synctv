@@ -1202,24 +1202,6 @@ impl ClientApiImpl {
         }
     }
 
-    /// Resolve a fresh Redis `ConnectionManager` clone from the shared `RwLock`.
-    ///
-    /// Returns `None` when Redis is not configured. The returned clone is cheap
-    /// (internally Arc-backed) and always points to the current Redis master,
-    /// even after a Sentinel failover.
-    pub async fn resolve_redis_conn(&self) -> Option<redis::aio::ConnectionManager> {
-        match &self.redis_runtime {
-            Some(runtime) => match runtime.snapshot().await {
-                Ok(conn) => Some(conn),
-                Err(error) => {
-                    tracing::warn!(error = %error, "Redis connection snapshot failed");
-                    None
-                }
-            },
-            None => None,
-        }
-    }
-
     fn request_executor(&self) -> &Arc<RequestExecutor> {
         &self.request_executor
     }

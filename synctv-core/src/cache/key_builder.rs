@@ -90,15 +90,6 @@ impl KeyBuilder {
         self.prefixed_key(&format!("room:{room_id}:state"))
     }
 
-    /// Room member list
-    ///
-    /// Type: Set
-    /// Members: `user_id`
-    #[must_use]
-    pub fn room_members(&self, room_id: &str) -> String {
-        self.prefixed_key(&format!("room:{room_id}:members"))
-    }
-
     /// Short-lived auth/session workflow key.
     ///
     /// Namespaces are fixed by the owning service (for example OPAQUE, MFA, or

@@ -96,22 +96,10 @@ impl CachedUser {
         }
     }
 
-    /// Get the user's role
-    #[must_use]
-    pub const fn role(&self) -> UserRole {
-        self.role
-    }
-
     /// Get the user's status
     #[must_use]
     pub const fn status(&self) -> UserStatus {
         self.status
-    }
-
-    /// Get the `updated_at` timestamp
-    #[must_use]
-    pub const fn updated_at(&self) -> chrono::DateTime<chrono::Utc> {
-        self.updated_at
     }
 
     /// Check if the user has been soft-deleted
@@ -188,14 +176,6 @@ impl UserCache {
     /// Updates both L1 and L2 caches.
     pub async fn set(&self, user_id: &UserId, user: CachedUser) -> Result<()> {
         self.inner.set(user_id, user).await
-    }
-
-    /// Set user data in cache only if it's newer than existing data
-    ///
-    /// Compares `updated_at` timestamps and only updates if the new data is newer.
-    /// This prevents race conditions where stale data overwrites fresh data.
-    pub async fn set_if_newer(&self, user_id: &UserId, user: CachedUser) -> Result<bool> {
-        self.inner.set_if_newer(user_id, user).await
     }
 
     /// Invalidate user data from cache

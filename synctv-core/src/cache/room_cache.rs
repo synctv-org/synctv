@@ -81,52 +81,10 @@ impl CachedRoom {
         }
     }
 
-    /// Get the room ID
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
     /// Get the room name
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    /// Whether the room is publicly listed
-    #[must_use]
-    pub const fn is_public(&self) -> bool {
-        self.is_public
-    }
-
-    /// Get the room lifecycle status
-    #[must_use]
-    pub const fn status(&self) -> RoomStatus {
-        self.status
-    }
-
-    /// Whether the room is banned
-    #[must_use]
-    pub const fn is_banned(&self) -> bool {
-        self.is_banned
-    }
-
-    /// Get the `created_at` timestamp
-    #[must_use]
-    pub const fn created_at(&self) -> chrono::DateTime<chrono::Utc> {
-        self.created_at
-    }
-
-    /// Get the `updated_at` timestamp
-    #[must_use]
-    pub const fn updated_at(&self) -> chrono::DateTime<chrono::Utc> {
-        self.updated_at
-    }
-
-    /// Check if room is usable (active status, not banned, not deleted)
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.status == RoomStatus::Active && !self.is_banned && self.deleted_at.is_none()
     }
 }
 
@@ -192,14 +150,6 @@ impl RoomCache {
     /// Updates both L1 and L2 caches.
     pub async fn set(&self, room_id: &RoomId, room: CachedRoom) -> Result<()> {
         self.inner.set(room_id, room).await
-    }
-
-    /// Set room data in cache only if it's newer than existing data
-    ///
-    /// Compares `updated_at` timestamps and only updates if the new data is newer.
-    /// This prevents race conditions where stale data overwrites fresh data.
-    pub async fn set_if_newer(&self, room_id: &RoomId, room: CachedRoom) -> Result<bool> {
-        self.inner.set_if_newer(room_id, room).await
     }
 
     /// Invalidate room data from cache

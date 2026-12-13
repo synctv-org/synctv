@@ -64,13 +64,6 @@ pub mod timeout {
             self.db_query = timeout;
             self
         }
-
-        /// Set Redis timeout
-        #[must_use]
-        pub const fn with_redis_timeout(mut self, timeout: Duration) -> Self {
-            self.redis = timeout;
-            self
-        }
     }
 }
 

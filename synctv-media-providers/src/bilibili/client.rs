@@ -3414,7 +3414,6 @@ impl BilibiliClient {
             Ok(LiveDanmakuConnection {
                 write: AsyncMutex::new(write),
                 read: AsyncMutex::new(read),
-                room_id,
                 heartbeat_handle: AsyncMutex::new(None),
                 heartbeat_stop: Arc::new(AtomicBool::new(false)),
             })
@@ -3540,7 +3539,6 @@ pub struct LiveDanmakuConnection {
             >,
         >,
     >,
-    room_id: u64,
     /// Handle for the automatic heartbeat task
     heartbeat_handle: AsyncMutex<Option<JoinHandle<()>>>,
     /// Flag to signal the heartbeat task to stop
@@ -3580,11 +3578,6 @@ impl LiveDanmakuConnection {
             .send(Message::Binary(heartbeat_packet.into()))
             .await
             .map_err(|e| BilibiliError::Network(format!("Failed to send heartbeat: {e}")))
-    }
-
-    /// Get room ID
-    pub const fn room_id(&self) -> u64 {
-        self.room_id
     }
 
     /// Stop the automatic heartbeat loop.
@@ -3909,11 +3902,6 @@ impl ReconnectableLiveDanmakuConnection {
             "Failed to reconnect after {} attempts",
             self.config.max_retries
         )))
-    }
-
-    /// Get the room ID
-    pub const fn room_id(&self) -> u64 {
-        self.room_id
     }
 
     /// Stop the connection and prevent further reconnection attempts

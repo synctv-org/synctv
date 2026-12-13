@@ -66,11 +66,6 @@ impl FfmpegWorker {
             slots: Arc::new(Semaphore::new(config.max_concurrent)),
         })
     }
-
-    #[must_use]
-    pub fn binary(&self) -> &std::path::Path {
-        &self.binary
-    }
 }
 
 fn resolve_binary(name: &str) -> Option<PathBuf> {

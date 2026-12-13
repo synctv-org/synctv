@@ -66,13 +66,6 @@ pub struct FlvDemuxerVideoData {
     pub data: BytesMut,
 }
 
-impl FlvDemuxerVideoData {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 #[derive(Default)]
 pub struct FlvVideoTagDemuxer {
     avc_processor: Mpeg4AvcProcessor,

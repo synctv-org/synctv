@@ -166,22 +166,6 @@ impl EmailBindRepository {
         Ok(exists)
     }
 
-    pub async fn consume(
-        &self,
-        user_id: &UserId,
-        email: &str,
-        token: &str,
-    ) -> Result<(String, chrono::DateTime<Utc>)> {
-        let mut tx = self.pool.begin().await?;
-        let now = crate::SystemClock.now();
-        let (email, now) = self
-            .consume_with_executor(user_id, email, token, now, &mut *tx)
-            .await?;
-        tx.commit().await?;
-
-        Ok((email, now))
-    }
-
     pub async fn consume_with_executor<'e, E>(
         &self,
         user_id: &UserId,

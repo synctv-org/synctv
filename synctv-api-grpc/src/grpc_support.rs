@@ -23,27 +23,6 @@ pub fn map_api_error(err: impl Into<synctv_api_common::impls::ApiError>) -> toni
     map_api_error_ref(&err)
 }
 
-#[must_use]
-pub fn map_auth_authorization_error(err: &synctv_core::Error) -> tonic::Status {
-    let api_error = match err {
-        synctv_core::Error::Authorization(message) => {
-            synctv_api_common::impls::ApiError::Authorization(message.clone())
-        }
-        synctv_core::Error::KickCooldownDenied => {
-            synctv_api_common::impls::ApiError::Authorization(
-                synctv_core::Error::kick_cooldown_denied_message().to_string(),
-            )
-        }
-        other => {
-            tracing::error!(error = %other, "Unexpected authorization-classified auth error");
-            synctv_api_common::impls::ApiError::Authorization(
-                "You do not have permission to perform this action".to_string(),
-            )
-        }
-    };
-    map_api_error_ref(&api_error)
-}
-
 /// Extract the effective client IP for gRPC requests.
 ///
 /// Matches HTTP semantics: only trust forwarded headers when the direct peer is

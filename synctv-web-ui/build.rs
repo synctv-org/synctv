@@ -9,7 +9,6 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use sha2::{Digest, Sha256};
 use std::env;
-use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -492,16 +491,4 @@ fn command_failure(description: &str, output: &Output) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let details = if stderr.is_empty() { stdout } else { stderr };
     format!("failed to {description} ({}): {details}", output.status)
-}
-
-#[allow(dead_code)]
-fn _display_command(program: &OsStr, arguments: &[OsString]) -> String {
-    std::iter::once(program.to_string_lossy().into_owned())
-        .chain(
-            arguments
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned()),
-        )
-        .collect::<Vec<_>>()
-        .join(" ")
 }

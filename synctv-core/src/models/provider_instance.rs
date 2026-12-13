@@ -297,11 +297,6 @@ impl UserProviderCredential {
     pub fn is_valid(&self) -> bool {
         !self.is_expired()
     }
-
-    #[must_use]
-    pub fn credential(&self) -> &ProviderCredential {
-        &self.credential_data
-    }
 }
 
 /// Media Provider Credential Types

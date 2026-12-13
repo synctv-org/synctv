@@ -17,13 +17,6 @@ pub struct ReviewService {
 
 impl ReviewService {
     #[must_use]
-    pub const fn new(pool: PgPool) -> Self {
-        Self {
-            repository: ReviewRepository::new(pool),
-        }
-    }
-
-    #[must_use]
     pub const fn new_with_read_pool(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             repository: ReviewRepository::new_with_read_pool(pool, read_pool),

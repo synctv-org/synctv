@@ -4,9 +4,9 @@ pub(crate) mod providers;
 
 pub use grpc::{
     AdminServiceImpl, ClientServiceImpl, ClientServiceOptions, ClusterAuthInterceptor,
-    GrpcServerOptions, build_axum_router, serve,
+    GrpcServerOptions, build_axum_router,
 };
 pub use grpc_support::{
     extract_client_ip, grpc_unary_request_timeout, map_api_error, map_api_error_ref,
-    map_auth_authorization_error, request_metadata, request_user_agent,
+    request_metadata, request_user_agent,
 };

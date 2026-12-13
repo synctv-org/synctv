@@ -46,38 +46,6 @@ impl OAuth2Service {
         Ok(())
     }
 
-    pub fn new(
-        repository: UserOAuthProviderRepository,
-        state_store: Arc<dyn OAuthStateStore>,
-        provider_registry: crate::oauth2::ProviderRegistry,
-        cluster_mode: bool,
-    ) -> Result<Self> {
-        Self::new_with_ssrf_guard(
-            repository,
-            state_store,
-            provider_registry,
-            synctv_common::ssrf::SsrfGuard::strict_policy(),
-            cluster_mode,
-        )
-    }
-
-    pub fn new_with_ssrf_guard(
-        repository: UserOAuthProviderRepository,
-        state_store: Arc<dyn OAuthStateStore>,
-        provider_registry: crate::oauth2::ProviderRegistry,
-        ssrf_guard: synctv_common::ssrf::SsrfGuard,
-        cluster_mode: bool,
-    ) -> Result<Self> {
-        Self::new_with_runtime(
-            repository,
-            state_store,
-            provider_registry,
-            ssrf_guard,
-            cluster_mode,
-            OAuth2ServiceRuntime::default(),
-        )
-    }
-
     pub fn new_with_runtime(
         repository: UserOAuthProviderRepository,
         state_store: Arc<dyn OAuthStateStore>,
@@ -125,11 +93,6 @@ impl OAuth2Service {
             user_service: runtime.user_service,
             providers_fingerprint: Arc::new(RwLock::new(None)),
         })
-    }
-
-    #[must_use]
-    pub const fn provider_registry(&self) -> &crate::oauth2::ProviderRegistry {
-        &self.provider_registry
     }
 
     #[cfg(test)]

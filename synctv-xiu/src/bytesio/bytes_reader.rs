@@ -5,7 +5,7 @@ use {
     },
     byteorder::ByteOrder,
     bytes::{Buf, BufMut, BytesMut},
-    std::{io::Cursor, sync::Arc, time::Duration},
+    std::{sync::Arc, time::Duration},
     tokio::sync::Mutex,
 };
 
@@ -63,12 +63,6 @@ impl BytesReader {
         Ok(self.buffer.split_to(bytes_num))
     }
 
-    pub fn advance_bytes(&mut self, bytes_num: usize) -> Result<BytesMut, BytesReadError> {
-        self.ensure_available(bytes_num)?;
-
-        Ok(BytesMut::from(&self.buffer[..bytes_num]))
-    }
-
     fn ensure_available(&self, bytes_num: usize) -> Result<(), BytesReadError> {
         if self.buffer.len() < bytes_num {
             return Err(BytesReadError {
@@ -76,24 +70,6 @@ impl BytesReader {
             });
         }
         Ok(())
-    }
-
-    pub fn read_bytes_cursor(
-        &mut self,
-        bytes_num: usize,
-    ) -> Result<Cursor<BytesMut>, BytesReadError> {
-        let tmp_bytes = self.read_bytes(bytes_num)?;
-        let tmp_cursor = Cursor::new(tmp_bytes);
-        Ok(tmp_cursor)
-    }
-
-    pub fn advance_bytes_cursor(
-        &mut self,
-        bytes_num: usize,
-    ) -> Result<Cursor<BytesMut>, BytesReadError> {
-        let tmp_bytes = self.advance_bytes(bytes_num)?;
-        let tmp_cursor = Cursor::new(tmp_bytes);
-        Ok(tmp_cursor)
     }
 
     pub fn read_u8(&mut self) -> Result<u8, BytesReadError> {
@@ -142,13 +118,6 @@ impl BytesReader {
     pub fn read_f64<T: ByteOrder>(&mut self) -> Result<f64, BytesReadError> {
         self.ensure_available(8)?;
         let value = T::read_f64(&self.buffer[..8]);
-        self.buffer.advance(8);
-        Ok(value)
-    }
-
-    pub fn read_u64<T: ByteOrder>(&mut self) -> Result<u64, BytesReadError> {
-        self.ensure_available(8)?;
-        let value = T::read_u64(&self.buffer[..8]);
         self.buffer.advance(8);
         Ok(value)
     }
@@ -220,12 +189,6 @@ where
         self.timeout
     }
 
-    pub async fn read(&mut self) -> Result<(), BytesReadError> {
-        let data = self.io.lock().await.read().await?;
-        self.bytes_reader.extend_from_slice(&data[..])?;
-        Ok(())
-    }
-
     /// Checks that at least `bytes_num` bytes are available in the buffer.
     /// If not, reads from the underlying IO with a timeout to prevent infinite loops.
     async fn check(&mut self, bytes_num: usize) -> Result<(), BytesReadError> {
@@ -265,62 +228,6 @@ where
     pub async fn read_bytes(&mut self, bytes_num: usize) -> Result<BytesMut, BytesReadError> {
         self.check(bytes_num).await?;
         self.bytes_reader.read_bytes(bytes_num)
-    }
-
-    pub async fn advance_bytes(&mut self, bytes_num: usize) -> Result<BytesMut, BytesReadError> {
-        self.check(bytes_num).await?;
-        self.bytes_reader.advance_bytes(bytes_num)
-    }
-
-    pub async fn read_bytes_cursor(
-        &mut self,
-        bytes_num: usize,
-    ) -> Result<Cursor<BytesMut>, BytesReadError> {
-        self.check(bytes_num).await?;
-        self.bytes_reader.read_bytes_cursor(bytes_num)
-    }
-
-    pub async fn advance_bytes_cursor(
-        &mut self,
-        bytes_num: usize,
-    ) -> Result<Cursor<BytesMut>, BytesReadError> {
-        self.check(bytes_num).await?;
-        self.bytes_reader.advance_bytes_cursor(bytes_num)
-    }
-
-    pub async fn read_u8(&mut self) -> Result<u8, BytesReadError> {
-        self.check(1).await?;
-        self.bytes_reader.read_u8()
-    }
-
-    pub async fn advance_u8(&mut self) -> Result<u8, BytesReadError> {
-        self.check(1).await?;
-        self.bytes_reader.advance_u8()
-    }
-
-    pub async fn read_u16<T: ByteOrder>(&mut self) -> Result<u16, BytesReadError> {
-        self.check(2).await?;
-        self.bytes_reader.read_u16::<T>()
-    }
-
-    pub async fn read_u24<T: ByteOrder>(&mut self) -> Result<u32, BytesReadError> {
-        self.check(3).await?;
-        self.bytes_reader.read_u24::<T>()
-    }
-
-    pub async fn advance_u24<T: ByteOrder>(&mut self) -> Result<u32, BytesReadError> {
-        self.check(3).await?;
-        self.bytes_reader.advance_u24::<T>()
-    }
-
-    pub async fn read_u32<T: ByteOrder>(&mut self) -> Result<u32, BytesReadError> {
-        self.check(4).await?;
-        self.bytes_reader.read_u32::<T>()
-    }
-
-    pub async fn read_f64<T: ByteOrder>(&mut self) -> Result<f64, BytesReadError> {
-        self.check(8).await?;
-        self.bytes_reader.read_f64::<T>()
     }
 }
 

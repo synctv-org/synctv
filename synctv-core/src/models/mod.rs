@@ -202,7 +202,7 @@ pub use opaque_password::{
     OPAQUE_CIPHERSUITE_RISTRETTO255_SHA512_ARGON2ID, OPAQUE_SERVER_SETUP_VERSION,
     OpaquePasswordRecord,
 };
-pub use pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, Page, PageParams};
+pub use pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, PageParams};
 pub use permission::{
     Role as RoomRole, RoomAdminPermissionBits, RoomGuestPermissionBits, RoomMemberPermissionBits,
     RoomPermission, RoomPermissionSet,

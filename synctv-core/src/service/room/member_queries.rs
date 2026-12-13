@@ -23,11 +23,6 @@ impl RoomService {
         }
     }
 
-    /// Get room members with user info.
-    pub async fn get_room_members(&self, room_id: &RoomId) -> Result<Vec<RoomMemberWithUser>> {
-        self.member_service.list_members(room_id).await
-    }
-
     pub async fn get_room_members_query(
         &self,
         room_id: &RoomId,

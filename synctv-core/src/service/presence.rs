@@ -199,11 +199,6 @@ impl OnlinePresenceService {
         }
     }
 
-    #[must_use]
-    pub fn subscribe(&self) -> broadcast::Receiver<PresenceEvent> {
-        self.event_tx.subscribe()
-    }
-
     pub async fn register_connection(
         &self,
         connection_id: String,
@@ -402,19 +397,6 @@ impl OnlinePresenceService {
             self.publish_user_stats(user_id).await;
         }
         Ok(())
-    }
-
-    pub async fn touch(&self, connection_id: &str) -> Result<()> {
-        let connection = {
-            let mut state = self.state.lock();
-            let Some(connection) = state.connections.get_mut(connection_id) else {
-                return Ok(());
-            };
-            connection.last_seen_at_ms = now_ms();
-            connection.last_renewed_at_ms = connection.last_seen_at_ms;
-            connection.clone()
-        };
-        self.persist_connection(&connection).await
     }
 
     #[must_use]

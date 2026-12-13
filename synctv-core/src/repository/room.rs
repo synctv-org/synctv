@@ -210,11 +210,6 @@ impl RoomRepository {
         self.pools.primary()
     }
 
-    #[must_use]
-    pub fn eventually_consistent_pool(&self) -> &PgPool {
-        self.pools.read()
-    }
-
     /// Create a new room.
     ///
     /// Product policies such as duplicate-name handling belong in the service

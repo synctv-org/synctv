@@ -141,15 +141,6 @@ impl DouyuClient {
         self.metadata_by_id(&room_id, session).await
     }
 
-    pub async fn playback(
-        &self,
-        resource: &DouyuResource,
-        session: Option<&DouyuSession>,
-    ) -> Result<DouyuPlayback, ProviderClientError> {
-        let media = self.resolve(resource, session).await?;
-        Ok(media.playback)
-    }
-
     pub async fn variant(
         &self,
         room_id: &str,

@@ -132,17 +132,6 @@ impl QnapTranscodeResolution {
             Self::P1080 => "mp4_1080",
         }
     }
-
-    #[must_use]
-    pub const fn mask(self) -> u32 {
-        match self {
-            Self::P240 => 1,
-            Self::P360 => 2,
-            Self::P720 => 4,
-            Self::P480 => 8,
-            Self::P1080 => 16,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

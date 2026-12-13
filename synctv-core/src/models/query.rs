@@ -10,16 +10,6 @@ pub enum SortDirection {
     Desc,
 }
 
-impl SortDirection {
-    #[must_use]
-    pub const fn as_sql(self) -> &'static str {
-        match self {
-            Self::Asc => "ASC",
-            Self::Desc => "DESC",
-        }
-    }
-}
-
 impl FromStr for SortDirection {
     type Err = String;
 

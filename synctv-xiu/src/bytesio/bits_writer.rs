@@ -19,11 +19,6 @@ impl BitsWriter {
         }
     }
 
-    pub fn write_bytes(&mut self, data: &BytesMut) -> Result<(), BitError> {
-        self.writer.write(&data[..])?;
-        Ok(())
-    }
-
     pub fn write_bit(&mut self, b: u8) -> Result<(), BitError> {
         self.cur_byte |= b << (7 - self.cur_bit_num);
         self.cur_bit_num += 1;
@@ -58,15 +53,6 @@ impl BitsWriter {
     #[must_use]
     pub fn get_current_bytes(&self) -> BytesMut {
         self.writer.get_current_bytes()
-    }
-
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.writer.len() * 8 + self.cur_bit_num as usize
-    }
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

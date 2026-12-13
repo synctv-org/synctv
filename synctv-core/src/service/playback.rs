@@ -358,23 +358,6 @@ impl PlaybackService {
         Ok(())
     }
 
-    /// Create a new playback service
-    #[must_use]
-    pub fn new(
-        playback_repo: RoomPlaybackStateRepository,
-        permission_service: PermissionService,
-        media_service: MediaService,
-        user_service: UserService,
-    ) -> Self {
-        Self::new_with_runtime(
-            playback_repo,
-            permission_service,
-            media_service,
-            user_service,
-            PlaybackServiceRuntime::local_only(),
-        )
-    }
-
     /// Create a playback service with optional cache runtime dependencies wired
     /// at construction time.
     #[must_use]

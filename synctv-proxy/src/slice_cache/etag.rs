@@ -32,8 +32,8 @@ pub struct CachedResourceMeta {
     pub content_encoding: Option<String>,
     /// When this metadata was last validated against upstream.
     pub validated_at: SystemTime,
-    /// When this metadata was last accessed. Used by `cleanup_stale_meta`
-    /// to evict least-recently-accessed entries first.
+    /// When this metadata was last accessed. The metadata cap evicts
+    /// least-recently-accessed entries first.
     pub last_accessed: SystemTime,
 }
 

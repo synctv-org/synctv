@@ -562,18 +562,6 @@ impl PasskeyService {
         })
     }
 
-    pub async fn finish_registration(
-        &self,
-        session_id: &str,
-        credential: RegisterPublicKeyCredential,
-        authenticated_user_id: &UserId,
-    ) -> Result<WebAuthnCredential> {
-        let prepared = self
-            .prepare_registration(session_id, credential, authenticated_user_id)
-            .await?;
-        self.commit_prepared_registration(prepared).await
-    }
-
     pub async fn prepare_registration(
         &self,
         session_id: &str,

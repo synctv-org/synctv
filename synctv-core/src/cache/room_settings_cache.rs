@@ -85,22 +85,9 @@ impl RoomSettingsCache {
         self.inner.invalidate(room_id).await
     }
 
-    pub async fn invalidate_by_id(&self, room_id: &str) -> Result<()> {
-        self.inner.invalidate_by_id(room_id).await
-    }
-
-    pub fn clear_l1(&self) {
-        self.inner.clear_l1();
-    }
-
     #[must_use]
     pub fn entry_count(&self) -> u64 {
         self.inner.entry_count()
-    }
-
-    #[must_use]
-    pub fn weighted_size(&self) -> u64 {
-        self.inner.weighted_size()
     }
 
     pub async fn clear(&self) {

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use reqwest::{Client, Method, RequestBuilder, Response};
+use reqwest::{Client, Method, RequestBuilder};
 use url::Url;
 
 use super::types::{
@@ -17,12 +17,6 @@ pub struct SeafileClient {
 }
 
 impl SeafileClient {
-    pub fn new(endpoint: &str) -> Result<Self, ProviderClientError> {
-        let client =
-            crate::build_provider_http_client(synctv_common::ssrf::SsrfGuard::strict_policy())?;
-        Self::with_http_client(endpoint, client)
-    }
-
     pub fn with_http_client(endpoint: &str, client: Client) -> Result<Self, ProviderClientError> {
         let mut url = Url::parse(endpoint)
             .map_err(|error| ProviderClientError::InvalidConfig(error.to_string()))?;
@@ -37,11 +31,6 @@ impl SeafileClient {
             origin: url.as_str().trim_end_matches('/').to_string(),
             client,
         })
-    }
-
-    #[must_use]
-    pub fn origin(&self) -> &str {
-        &self.origin
     }
 
     pub fn auth_headers(token: &str) -> HashMap<String, String> {
@@ -295,43 +284,6 @@ impl SeafileClient {
             .query(&[("p", normalize_path(path))]),
         )
         .await
-    }
-
-    pub async fn file(
-        &self,
-        url: Url,
-        range: Option<&str>,
-    ) -> Result<Response, ProviderClientError> {
-        let mut request = self
-            .client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, PROVIDER_USER_AGENT);
-        if let Some(range) = range {
-            request = request.header(reqwest::header::RANGE, range);
-        }
-        check_response(request.send().await?).await
-    }
-
-    pub async fn thumbnail(
-        &self,
-        token: &str,
-        repository_id: &str,
-        path: &str,
-        size: u32,
-    ) -> Result<Response, ProviderClientError> {
-        let response = self
-            .authenticated(
-                Method::GET,
-                &format!("/api2/repos/{repository_id}/thumbnail/"),
-                token,
-            )
-            .query(&[
-                ("p", normalize_path(path)),
-                ("size", Cow::Owned(size.to_string())),
-            ])
-            .send()
-            .await?;
-        check_response(response).await
     }
 
     pub fn thumbnail_url(

@@ -99,11 +99,6 @@ struct UserDeletionCleanup {
 }
 
 impl UserService {
-    /// Close the currently authenticated user's own account.
-    pub async fn close_account(&self, user_id: &UserId) -> Result<()> {
-        self.delete_user(user_id).await
-    }
-
     /// Soft-delete a user and clean up all related resources.
     ///
     /// Performs the following cleanup in order:

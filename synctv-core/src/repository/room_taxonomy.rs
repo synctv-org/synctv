@@ -152,16 +152,6 @@ impl RoomTaxonomyRepository {
         }
     }
 
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        self.pools.primary()
-    }
-
-    #[must_use]
-    pub fn eventually_consistent_pool(&self) -> &PgPool {
-        self.pools.read()
-    }
-
     pub async fn list_categories(&self, enabled_only: bool) -> Result<Vec<RoomCategory>> {
         self.list_categories_from_pool(enabled_only, self.pools.primary())
             .await

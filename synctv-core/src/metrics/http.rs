@@ -94,12 +94,6 @@ pub fn track_websocket_connection() -> GaugeGuard {
     GaugeGuard::increment(&WEBSOCKET_CONNECTIONS_ACTIVE)
 }
 
-pub fn record_websocket_error(error_type: &'static str) {
-    WEBSOCKET_ERRORS_TOTAL
-        .with_label_values(&[error_type])
-        .inc();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

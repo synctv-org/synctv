@@ -1,7 +1,6 @@
 use {
     super::bits_errors::{BitError, BitErrorValue},
     super::bytes_reader::BytesReader,
-    bytes::BytesMut,
 };
 
 pub struct BitsReader {
@@ -18,21 +17,6 @@ impl BitsReader {
             cur_byte: 0,
             cur_bit_left: 0,
         }
-    }
-
-    pub fn extend_data(&mut self, bytes: &BytesMut) -> Result<(), BitError> {
-        self.reader.extend_from_slice(&bytes[..])?;
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.reader.len() * 8 + self.cur_bit_left as usize
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub fn read_byte(&mut self) -> Result<u8, BitError> {

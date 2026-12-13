@@ -73,20 +73,8 @@ impl PlaybackStateCache {
         self.inner.get(room_id).await
     }
 
-    pub async fn get_l1(&self, room_id: &RoomId) -> Option<RoomPlaybackState> {
-        self.inner.get_l1(room_id).await
-    }
-
     pub async fn get_l2(&self, room_id: &RoomId) -> Result<Option<RoomPlaybackState>> {
         self.inner.get_l2(room_id).await
-    }
-
-    pub async fn get_by_fence_key(
-        &self,
-        room_id: &RoomId,
-        fence_key: &str,
-    ) -> Result<FenceReadResult<RoomPlaybackState>> {
-        self.inner.get_by_fence_key(room_id, fence_key).await
     }
 
     pub async fn get_by_fence_key_with_l1_value(
@@ -130,14 +118,6 @@ impl PlaybackStateCache {
     /// Removes from both L1 and L2 caches.
     pub async fn invalidate(&self, room_id: &RoomId) -> Result<()> {
         self.inner.invalidate(room_id).await
-    }
-
-    /// Invalidate a specific room's playback cache entry by ID string (both L1 and L2)
-    ///
-    /// Used by the cross-replica invalidation listener to remove a single
-    /// entry from the local in-memory cache and L2 Redis cache.
-    pub async fn invalidate_by_id(&self, room_id: &str) -> Result<()> {
-        self.inner.invalidate_by_id(room_id).await
     }
 
     /// Clear L1 cache (memory only)

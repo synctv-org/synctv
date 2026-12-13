@@ -285,15 +285,6 @@ impl Room {
         self.closed_at.is_none() && self.deleted_at.is_none()
     }
 
-    #[must_use]
-    pub const fn status(&self) -> RoomStatus {
-        if self.closed_at.is_some() {
-            RoomStatus::Closed
-        } else {
-            RoomStatus::Active
-        }
-    }
-
     pub fn close(&mut self) {
         self.closed_at = Some(crate::SystemClock.now());
         self.status = RoomStatus::Closed;

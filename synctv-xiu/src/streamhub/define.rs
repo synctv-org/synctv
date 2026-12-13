@@ -240,11 +240,6 @@ impl FrameDataSender {
         )
     }
 
-    #[must_use]
-    pub const fn unbounded(sender: mpsc::UnboundedSender<FrameData>) -> Self {
-        Self::Unbounded(sender)
-    }
-
     pub fn try_send(&self, value: FrameData) -> Result<(), FrameTrySendError<FrameData>> {
         match self {
             Self::Bounded(sender) => match sender.try_send(value) {
@@ -326,11 +321,6 @@ impl FrameDataReceiver {
     #[must_use]
     pub const fn bounded(receiver: mpsc::Receiver<FrameData>) -> Self {
         Self::Bounded(receiver)
-    }
-
-    #[must_use]
-    pub const fn unbounded(receiver: mpsc::UnboundedReceiver<FrameData>) -> Self {
-        Self::Unbounded(receiver)
     }
 
     pub async fn recv(&mut self) -> Option<FrameData> {

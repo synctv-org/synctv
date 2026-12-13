@@ -2826,17 +2826,6 @@ impl ClientApiImpl {
         })
     }
 
-    /// Get a single media record from database
-    pub async fn get_media(
-        &self,
-        user_id: &UserId,
-        room_id: &str,
-        media_id: &str,
-    ) -> Result<synctv_proto::client::Media, ApiError> {
-        let actor = self.room_actor_for_user(user_id, room_id).await?;
-        self.get_media_for_actor(&actor, media_id).await
-    }
-
     pub async fn get_media_for_actor(
         &self,
         actor: &RoomActor,

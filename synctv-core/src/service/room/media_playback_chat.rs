@@ -1,24 +1,12 @@
 use crate::{
     Result,
-    models::{
-        ChatMessage, Media, MediaId, PageParams, RoomId, RoomPermission, RoomPlaybackState, UserId,
-    },
+    models::{ChatMessage, Media, MediaId, RoomId, RoomPermission, RoomPlaybackState, UserId},
     service::RoomService,
 };
 
 impl RoomService {
     pub async fn get_room_root_media(&self, room_id: &RoomId) -> Result<Vec<Media>> {
         self.media_service.get_room_root_media(room_id).await
-    }
-
-    pub async fn get_room_root_media_paginated(
-        &self,
-        room_id: &RoomId,
-        pagination: PageParams,
-    ) -> Result<(Vec<Media>, i64)> {
-        self.media_service
-            .get_room_root_media_paginated(room_id, pagination)
-            .await
     }
 
     pub async fn get_playing_media(&self, room_id: &RoomId) -> Result<Option<Media>> {
@@ -54,17 +42,6 @@ impl RoomService {
         };
         self.media_service
             .edit_media(room_id, user_id, request)
-            .await
-    }
-
-    pub async fn move_media(
-        &self,
-        room_id: RoomId,
-        user_id: UserId,
-        request: crate::service::MoveMediaRequest,
-    ) -> Result<Vec<Media>> {
-        self.media_service
-            .move_media(room_id, user_id, request)
             .await
     }
 

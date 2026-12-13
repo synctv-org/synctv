@@ -138,7 +138,16 @@ impl Mpeg4AvcProcessor {
                 });
             }
             let mut sps_parser = SpsParser::new(sps_reader);
-            (self.mpeg4_avc.width, self.mpeg4_avc.height) = sps_parser.parse()?;
+            // The dimensions only describe the stream. A sequence parameter set
+            // the parser cannot read must not stop the frames from being demuxed.
+            (self.mpeg4_avc.width, self.mpeg4_avc.height) =
+                sps_parser.parse().unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %error,
+                        "failed to read the dimensions of an H.264 sequence parameter set"
+                    );
+                    (0, 0)
+                });
 
             tracing::info!("mpeg4 avc profile: {}", self.mpeg4_avc.profile);
             tracing::info!("mpeg4 avc compatibility: {}", self.mpeg4_avc.compatibility);
@@ -283,5 +292,23 @@ mod tests {
             .expect_err("NALU without an AVC decoder configuration must fail");
 
         assert!(matches!(err.value, MpegErrorValue::InvalidNaluLength(0)));
+    }
+
+    #[test]
+    fn sequence_parameter_set_dimensions_are_not_required_to_load_the_configuration() {
+        // High profile SPS with chroma_format_idc = 4, a value no stream has.
+        let configuration: &[u8] = &[
+            0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x05, 0x67, 0x64, 0x00, 0x1f, 0xa4, 0x00,
+        ];
+        let mut processor = Mpeg4AvcProcessor::new();
+        processor
+            .decoder_configuration_record_load(&mut BytesReader::new(BytesMut::from(configuration)))
+            .expect("an unreadable sequence parameter set must not reject the configuration");
+        assert_eq!(
+            (processor.mpeg4_avc.width, processor.mpeg4_avc.height),
+            (0, 0)
+        );
+        // The parameter set is still handed to the Annex-B conversion.
+        assert_eq!(processor.mpeg4_avc.nb_sps, 1);
     }
 }

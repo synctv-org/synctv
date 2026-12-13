@@ -14,6 +14,8 @@ const ADTS_SYNCWORD_LOW_MASK: u8 = 0xF0;
 const ADTS_PROTECTION_ABSENT: u8 = 0x01;
 const ADTS_BUFFER_FULLNESS_PARTIAL: u8 = 0x1F;
 const ADTS_FRAME_COUNT_ONE: u8 = 0xFC;
+/// The ADTS header stores the frame length in 13 bits.
+const ADTS_MAX_FRAME_LENGTH: u32 = 0x1FFF;
 
 fn usize_to_u32(value: usize) -> Result<u32, MpegAacError> {
     u32::try_from(value).map_err(|_| MpegAacError {
@@ -107,6 +109,11 @@ impl Mpeg4AacProcessor {
     pub(crate) fn adts_save(&mut self) -> Result<(), MpegAacError> {
         let mpeg_version_id = 0u8;
         let len = usize_to_u32(self.bytes_reader.len() + ADTS_HEADER_LEN)?;
+        if len > ADTS_MAX_FRAME_LENGTH {
+            return Err(MpegAacError {
+                value: MpegErrorValue::AacFrameTooLargeForAdts(len),
+            });
+        }
         let syncword_and_flags =
             ADTS_SYNCWORD_LOW_MASK | (mpeg_version_id << 3) | ADTS_PROTECTION_ABSENT;
 
@@ -131,7 +138,7 @@ impl Mpeg4AacProcessor {
         };
         let channels_and_frame_length =
             ((channel_configuration & 0x03) << 6) | (u32_to_u8(len >> 11)? & 0x03);
-        let frame_length_middle = u32_to_u8(len >> 3)?;
+        let frame_length_middle = u32_to_u8((len >> 3) & 0xFF)?;
         let frame_length_and_fullness = ((len & 0x07) as u8) << 5 | ADTS_BUFFER_FULLNESS_PARTIAL;
 
         self.bytes_writer.write_u8(profile_frequency_channels)?;
@@ -199,5 +206,38 @@ mod tests {
         assert_eq!(out[0], 0xFF);
         // profile bits: (2 - 1) << 6 | (4 << 2) | (2 >> 2 & 1) = 0x50
         assert_eq!(out[2], 0x50);
+    }
+
+    /// AAC-LC sequence header (44.1 kHz, stereo) followed by a frame of `payload` bytes.
+    fn frame_of(payload: usize) -> Mpeg4AacProcessor {
+        let mut processor = Mpeg4AacProcessor::new();
+        processor
+            .extend_data(&BytesMut::from(&[0x12, 0x10][..]))
+            .unwrap();
+        processor.audio_specific_config_load().unwrap();
+        processor.extend_data(&BytesMut::zeroed(payload)).unwrap();
+        processor
+    }
+
+    #[test]
+    fn adts_save_writes_the_length_of_a_large_frame() {
+        // 3000 + 7 bytes. Frames of 2048 bytes and more used to be rejected
+        // instead of getting their middle length byte.
+        let mut processor = frame_of(3000);
+        processor.adts_save().unwrap();
+        let out = processor.bytes_writer.extract_current_bytes();
+        let frame_length =
+            u16::from(out[3] & 0x03) << 11 | u16::from(out[4]) << 3 | u16::from(out[5] >> 5);
+        assert_eq!(frame_length, 3007);
+        assert_eq!(out.len(), 3007);
+    }
+
+    #[test]
+    fn adts_save_rejects_a_frame_the_header_cannot_describe() {
+        let error = frame_of(8192).adts_save().err().unwrap();
+        assert!(
+            error.value.to_string().contains("ADTS"),
+            "unexpected error: {error}"
+        );
     }
 }

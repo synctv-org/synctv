@@ -21,7 +21,7 @@ pub use livestream::transcode::{
     WorkerConfig, WorkerEngine, rung_stream_name, split_rung_stream_name,
 };
 pub use livestream::webrtc_session_manager::{
-    WebRtcAnswer, WebRtcSessionConfig, WebRtcSessionManager,
+    IceCandidateOutcome, WebRtcAnswer, WebRtcSessionConfig, WebRtcSessionManager,
 };
 pub use relay::{
     ActiveStreamGeneration, LeaseRefreshOutcome, PUBLISHER_TTL_SECS, PublisherControlHandle,

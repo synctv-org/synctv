@@ -22,6 +22,10 @@ service StreamRelayService {
 
     // Delete a WHIP/WHEP resource on the node that owns its peer connection.
     rpc DeleteWebRtcSession(DeleteWebRtcSessionRequest) returns (DeleteWebRtcSessionResponse);
+
+    // Add the ICE candidates a WHIP/WHEP client trickles (RFC 8840) to the session on
+    // the node that owns its peer connection.
+    rpc AddWebRtcIceCandidates(AddWebRtcIceCandidatesRequest) returns (AddWebRtcIceCandidatesResponse);
 }
 
 enum WebRtcSessionKind {
@@ -41,6 +45,24 @@ message DeleteWebRtcSessionRequest {
 
 message DeleteWebRtcSessionResponse {
     bool deleted = 1;
+}
+
+message AddWebRtcIceCandidatesRequest {
+    string session_id = 1;
+    string room_id = 2;
+    string media_id = 3;
+    WebRtcSessionKind kind = 4;
+    // Required only for WHIP resources; the owner validates it in constant time.
+    string publish_token = 5;
+    // A trickle ICE SDP fragment.
+    string sdp_fragment = 6;
+}
+
+message AddWebRtcIceCandidatesResponse {
+    // False when no session of the caller exists on the owner.
+    bool added = 1;
+    // True when the fragment restarts ICE, which the owner does not support.
+    bool restart_requested = 2;
 }
 
 // Pull RTMP stream from publisher node

@@ -1,7 +1,7 @@
 // Live streaming API helpers used by synctv-api HTTP endpoints.
 
 use crate::livestream::server::HlsStorageBackend;
-use crate::livestream::webrtc_session_manager::WebRtcSessionManager;
+use crate::livestream::webrtc_session_manager::{IceCandidateOutcome, WebRtcSessionManager};
 use crate::{
     error::StreamError,
     grpc::{HlsProxyClient, StreamRelayServiceImpl, WebRtcSessionRouter},
@@ -325,6 +325,91 @@ impl LiveStreamingInfrastructure {
             None,
         )
         .await
+    }
+
+    /// Adds the ICE candidates a WHIP client trickles to its session.
+    pub async fn add_whip_ice_candidates(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        token: &str,
+        fragment: &str,
+    ) -> crate::error::StreamResult<IceCandidateOutcome> {
+        let outcome = self
+            .webrtc_session_manager
+            .add_whip_ice_candidates(session_id, room_id, media_id, token, fragment)
+            .await?;
+        if outcome != IceCandidateOutcome::UnknownSession {
+            return Ok(outcome);
+        }
+        self.add_remote_webrtc_ice_candidates(
+            session_id,
+            room_id,
+            media_id,
+            WebRtcSessionKind::Whip,
+            Some(token),
+            fragment,
+        )
+        .await
+    }
+
+    /// Adds the ICE candidates a WHEP client trickles to its session.
+    pub async fn add_whep_ice_candidates(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        fragment: &str,
+    ) -> crate::error::StreamResult<IceCandidateOutcome> {
+        let outcome = self
+            .webrtc_session_manager
+            .add_whep_ice_candidates(session_id, room_id, media_id, fragment)
+            .await?;
+        if outcome != IceCandidateOutcome::UnknownSession {
+            return Ok(outcome);
+        }
+        self.add_remote_webrtc_ice_candidates(
+            session_id,
+            room_id,
+            media_id,
+            WebRtcSessionKind::Whep,
+            None,
+            fragment,
+        )
+        .await
+    }
+
+    async fn add_remote_webrtc_ice_candidates(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        expected_kind: WebRtcSessionKind,
+        publish_token: Option<&str>,
+        fragment: &str,
+    ) -> crate::error::StreamResult<IceCandidateOutcome> {
+        let Some(owner) = self
+            .remote_webrtc_session_owner(session_id, room_id, media_id, expected_kind)
+            .await?
+        else {
+            return Ok(IceCandidateOutcome::UnknownSession);
+        };
+        let router = self.webrtc_session_router.as_ref().ok_or_else(|| {
+            StreamError::InvalidState(
+                "WebRTC cluster session routing is not configured".to_string(),
+            )
+        })?;
+        let outcome = router
+            .add_ice_candidates(session_id, &owner, publish_token, fragment)
+            .await?;
+        if outcome == IceCandidateOutcome::UnknownSession {
+            let _ = self
+                .registry
+                .unregister_webrtc_session(session_id, &owner.node_id)
+                .await;
+        }
+        Ok(outcome)
     }
 
     /// Enqueue a local `UnPublish` event for an RTMP publisher.

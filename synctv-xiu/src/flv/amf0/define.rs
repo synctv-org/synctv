@@ -8,6 +8,7 @@ pub enum Amf0ValueType {
     Object(IndexMap<String, Self>),
     StrictArray(Vec<Self>),
     Null,
+    Undefined,
     EcmaArray(IndexMap<String, Self>),
     LongUTF8String(String),
     END,

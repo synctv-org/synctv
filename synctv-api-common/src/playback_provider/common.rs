@@ -162,21 +162,6 @@ pub struct PlaybackProviderApiRuntime<'a> {
     pub proxy_slice_cache: &'a synctv_proxy::slice_cache::SliceCache,
 }
 
-impl PlaybackProviderApiRuntime<'_> {
-    pub async fn validate_fresh_access(
-        &self,
-        room_id: &RoomId,
-        user_id: &UserId,
-    ) -> Result<(), ApiError> {
-        PlaybackProviderAccessValidator {
-            user_service: self.user_service,
-            playback_transport_services: self.playback_transport_services,
-        }
-        .validate_fresh_access(room_id, user_id)
-        .await
-    }
-}
-
 pub struct PlaybackProviderAccessRequest<'a> {
     pub version: &'a str,
     pub resource: String,

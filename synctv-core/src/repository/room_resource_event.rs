@@ -507,19 +507,6 @@ impl RoomResourceEventRepository {
             sequence: row.sequence,
         }))
     }
-
-    pub async fn delete_older_than(&self, retention_seconds: i64) -> Result<u64> {
-        let result = sqlx::query!(
-            r"
-            DELETE FROM room_resource_events
-            WHERE created_at < NOW() - ($1::bigint::text || ' seconds')::interval
-            ",
-            retention_seconds.max(1)
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
-    }
 }
 
 fn validate_required_text(value: &str, field: &str, max_chars: usize) -> Result<()> {

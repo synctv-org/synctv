@@ -91,24 +91,6 @@ impl PlaylistService {
         Ok(())
     }
 
-    /// Create a new playlist service
-    #[must_use]
-    pub fn new(
-        playlist_repo: PlaylistRepository,
-        permission_service: PermissionService,
-        providers_manager: Arc<ProvidersManager>,
-    ) -> Self {
-        Self {
-            playlist_repo,
-            permission_service,
-            providers_manager,
-            credential_encryption: None,
-            credential_repo: None,
-            realtime_outbox: None,
-            file_storage_service: None,
-        }
-    }
-
     #[must_use]
     pub fn new_with_runtime(
         playlist_repo: PlaylistRepository,
@@ -137,12 +119,6 @@ impl PlaylistService {
     #[must_use]
     pub fn file_storage_service(&self) -> Option<&Arc<dyn FileStorageService>> {
         self.file_storage_service.as_ref()
-    }
-
-    /// Get a reference to the providers manager.
-    #[must_use]
-    pub const fn providers_manager(&self) -> &Arc<ProvidersManager> {
-        &self.providers_manager
     }
 }
 

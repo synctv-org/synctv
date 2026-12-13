@@ -509,63 +509,6 @@ impl PlaylistRepository {
         row.map(TryInto::try_into).transpose()
     }
 
-    /// Get playlists by IDs using a provided executor (for transaction support)
-    pub async fn get_by_ids_with_executor<'e, E>(
-        &self,
-        playlist_ids: &[PlaylistId],
-        executor: E,
-    ) -> Result<Vec<Playlist>>
-    where
-        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-    {
-        if playlist_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let id_strs: Vec<i64> = playlist_ids.iter().map(PlaylistId::as_i64).collect();
-        let rows = sqlx::query_as!(
-            PlaylistRow,
-            r#"
-            SELECT id as "id!: PlaylistId",
-                   room_id as "room_id!: RoomId",
-                   creator_id as "creator_id: crate::models::UserId",
-                   name as "name!",
-                   description as "description!",
-                   cover_file_reference_id,
-                   parent_id as "parent_id: PlaylistId",
-                   position as "position!",
-                   browse_access_mode as "browse_access_mode!",
-                   source_provider,
-                   source_config as "source_config: crate::models::PlaylistSourceConfig",
-                   NULLIF(provider_instance_name, '') AS "provider_instance_name?",
-                   created_at as "created_at!",
-                   updated_at as "updated_at!",
-                   version as "version!"
-            FROM playlists p
-            WHERE p.id = ANY($1)
-              AND p.deleted_at IS NULL
-              AND EXISTS (SELECT 1 FROM rooms r WHERE r.id = p.room_id AND r.deleted_at IS NULL)
-              AND (p.creator_id IS NULL OR EXISTS (
-                  SELECT 1 FROM users u WHERE u.id = p.creator_id AND u.deleted_at IS NULL
-              ))
-              AND (p.parent_id IS NULL OR EXISTS (
-                  SELECT 1
-                  FROM playlists parent
-                  WHERE parent.id = p.parent_id
-                    AND parent.deleted_at IS NULL
-                    AND (parent.creator_id IS NULL OR EXISTS (
-                        SELECT 1 FROM users u WHERE u.id = parent.creator_id AND u.deleted_at IS NULL
-                    ))
-              ))
-            "#,
-            &id_strs,
-        )
-        .fetch_all(executor)
-        .await?;
-
-        rows.into_iter().map(TryInto::try_into).collect()
-    }
-
     /// Get playlists by IDs, scoped to a room.
     pub async fn get_by_room_and_ids_with_executor<'e, E>(
         &self,

@@ -1314,18 +1314,6 @@ impl MediaService {
         self.media_repo.get_room_root(room_id).await
     }
 
-    /// Get paginated media directly under the room root.
-    pub async fn get_room_root_media_paginated(
-        &self,
-        room_id: &RoomId,
-        pagination: crate::models::PageParams,
-    ) -> Result<(Vec<Media>, i64)> {
-        pagination.validate()?;
-        self.media_repo
-            .get_room_root_paginated(room_id, pagination)
-            .await
-    }
-
     pub async fn move_media(
         &self,
         room_id: RoomId,
@@ -1658,14 +1646,6 @@ impl MediaService {
         playlist_ids: &[PlaylistId],
     ) -> Result<std::collections::HashMap<PlaylistId, i64>> {
         self.media_repo.count_by_playlists_batch(playlist_ids).await
-    }
-
-    /// Get playlist metadata needed by playback/media orchestration.
-    pub async fn get_playlist(
-        &self,
-        playlist_id: &PlaylistId,
-    ) -> Result<Option<crate::models::Playlist>> {
-        self.playlist_repo.get_by_id(playlist_id).await
     }
 
     /// Get playlist metadata scoped to a room.

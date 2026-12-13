@@ -76,30 +76,4 @@ impl RoomService {
 
         Ok(updated_room)
     }
-
-    pub async fn batch_ban_rooms(
-        &self,
-        room_ids: &[RoomId],
-        admin_user_id: &UserId,
-    ) -> crate::Result<Vec<(RoomId, crate::Result<()>)>> {
-        if room_ids.is_empty() {
-            return Err(Error::InvalidInput("room_ids cannot be empty".to_string()));
-        }
-        if room_ids.len() > Self::BATCH_SIZE_LIMIT {
-            return Err(Error::InvalidInput(format!(
-                "Batch size {} exceeds limit of {}",
-                room_ids.len(),
-                Self::BATCH_SIZE_LIMIT
-            )));
-        }
-
-        let mut results = Vec::with_capacity(room_ids.len());
-
-        for room_id in room_ids {
-            let result = self.ban_room(room_id, admin_user_id).await.map(|_| ());
-            results.push((*room_id, result));
-        }
-
-        Ok(results)
-    }
 }

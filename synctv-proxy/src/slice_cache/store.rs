@@ -535,8 +535,8 @@ impl SliceCache {
     // Metadata access
 
     /// Retrieve the stored metadata for a resource, if any.
-    /// Updates `last_accessed` on read so that LRU eviction in
-    /// `cleanup_stale_meta` works correctly.
+    /// Updates `last_accessed` on read so that the metadata cap evicts
+    /// least-recently-accessed entries first.
     #[must_use]
     pub fn get_resource_meta(
         &self,
@@ -1069,14 +1069,6 @@ impl SliceCache {
 
     pub(super) fn cleanup_stale_meta_with_limit(&self, max_meta_entries: usize) {
         cleanup_stale_resource_meta(&self.meta, max_meta_entries);
-    }
-
-    /// Remove stale metadata entries to prevent unbounded growth of the
-    /// `meta` `DashMap`. Uses a simple size cap: when the map exceeds
-    /// `MAX_META_ENTRIES`, evicts the least recently accessed entries until
-    /// the map is at half capacity.
-    pub fn cleanup_stale_meta(&self) {
-        self.cleanup_stale_meta_with_limit(MAX_META_ENTRIES);
     }
 
     /// Return the current number of per-key locks (for diagnostics/testing).

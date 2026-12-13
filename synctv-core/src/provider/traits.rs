@@ -285,14 +285,6 @@ impl<'a> SourceConfig<'a> {
     pub const fn dynamic_playlist(value: &'a crate::models::PlaylistSourceConfig) -> Self {
         Self::DynamicPlaylist(value)
     }
-
-    #[must_use]
-    pub const fn kind(self) -> SourceConfigKind {
-        match self {
-            Self::Media(_) => SourceConfigKind::Media,
-            Self::DynamicPlaylist(_) => SourceConfigKind::DynamicPlaylist,
-        }
-    }
 }
 
 impl From<SourceConfig<'_>> for PreparedSourceConfig {

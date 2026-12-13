@@ -270,48 +270,6 @@ impl ClientApiImpl {
             .map_err(ApiError::from)
     }
 
-    /// Get the currently playing media for a room.
-    ///
-    /// Requires the caller to be a member of the room.
-    pub async fn get_playing_media(
-        &self,
-        user_id: &UserId,
-        room_id: &str,
-    ) -> Result<Option<synctv_proto::client::Media>, ApiError> {
-        let uid = *user_id;
-        let rid = self.parse_room_id(room_id)?;
-
-        // Check membership before returning playing media
-        self.room_service
-            .check_membership(&rid, &uid)
-            .await
-            .map_err(Self::map_room_access_error)?;
-
-        let media = self
-            .room_service
-            .get_playing_media(&rid)
-            .await
-            .map_err(ApiError::from)?;
-        match media {
-            Some(media) => {
-                let availability = self
-                    .room_service
-                    .media_availability(&media)
-                    .await
-                    .map_err(ApiError::from)?;
-                Ok(Some(
-                    self.media_to_proto_for_viewer_with_loaded_cover(
-                        &media,
-                        availability.is_available(),
-                        Some(uid),
-                    )
-                    .await?,
-                ))
-            }
-            None => Ok(None),
-        }
-    }
-
     async fn rooms_to_discovery_projections(
         &self,
         rooms: Vec<synctv_core::models::Room>,
@@ -1956,18 +1914,6 @@ impl ClientApiImpl {
         Ok(synctv_proto::client::SetRoomPasswordResponse { success: true })
     }
 
-    /// Get room settings
-    ///
-    /// Requires the caller to be a member of the room.
-    pub async fn get_room_settings(
-        &self,
-        user_id: &UserId,
-        room_id: &str,
-    ) -> Result<synctv_proto::client::GetRoomSettingsResponse, ApiError> {
-        let actor = self.room_actor_for_user(user_id, room_id).await?;
-        self.get_room_settings_for_actor(&actor).await
-    }
-
     pub async fn get_room_settings_for_actor(
         &self,
         actor: &RoomActor,
@@ -2137,16 +2083,6 @@ impl ClientApiImpl {
         req: synctv_proto::client::GetServerTimeRequest,
     ) -> synctv_proto::client::GetServerTimeResponse {
         build_server_time_response(req, self.clock.as_ref())
-    }
-
-    pub async fn get_chat_history(
-        &self,
-        user_id: &UserId,
-        room_id: &str,
-        req: synctv_proto::client::GetChatHistoryRequest,
-    ) -> Result<synctv_proto::client::GetChatHistoryResponse, ApiError> {
-        let actor = self.room_actor_for_user(user_id, room_id).await?;
-        self.get_chat_history_for_actor(&actor, req).await
     }
 
     async fn chat_messages_to_proto(

@@ -162,10 +162,6 @@ impl ClientSession {
         }
     }
 
-    pub const fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = Some(timeout);
-    }
-
     pub async fn run(&mut self) -> Result<(), SessionError> {
         let result = self.run_inner().await;
 
@@ -658,11 +654,6 @@ impl ClientSession {
         }
         tracing::trace!("{}", obj.len());
         Ok(())
-    }
-
-    pub fn subscribe(&mut self, app_name: String, stream_name: String) {
-        self.sub_app_name = Some(app_name);
-        self.sub_stream_name = Some(stream_name);
     }
 }
 

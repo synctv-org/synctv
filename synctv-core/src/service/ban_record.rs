@@ -13,13 +13,6 @@ pub struct BanRecordService {
 
 impl BanRecordService {
     #[must_use]
-    pub const fn new(pool: PgPool) -> Self {
-        Self {
-            repository: BanRecordRepository::new(pool),
-        }
-    }
-
-    #[must_use]
     pub const fn new_with_read_pool(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             repository: BanRecordRepository::new_with_read_pool(pool, read_pool),

@@ -91,11 +91,6 @@ impl UserStatus {
         self.is_active()
     }
 
-    #[must_use]
-    #[cfg_attr(verus_only, verus_spec(ok => ensures ok == (self is Active)))]
-    pub const fn can_join_room(&self) -> bool {
-        self.is_active()
-    }
     #[cfg_attr(verus_only, verus_spec(ok => ensures ok == (self is Active && !banned && !deleted)))]
     pub(crate) const fn permits_session(self, banned: bool, deleted: bool) -> bool {
         self.is_active() && !banned && !deleted

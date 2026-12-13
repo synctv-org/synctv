@@ -665,11 +665,6 @@ where
         self.l1_cache.entry_count()
     }
 
-    #[must_use]
-    pub fn weighted_size(&self) -> u64 {
-        self.l1_cache.weighted_size()
-    }
-
     /// Prevent unbounded growth of the per-key epoch map.
     ///
     /// When the map exceeds `max_epoch_entries`, we clear the entire map.

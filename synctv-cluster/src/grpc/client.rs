@@ -50,11 +50,6 @@ impl ClusterClient {
             .filter(|node| node.node_id != self.config.self_node_id)
             .collect())
     }
-
-    #[must_use]
-    pub const fn config(&self) -> &ClusterClientConfig {
-        &self.config
-    }
 }
 
 #[cfg(test)]

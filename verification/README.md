@@ -19,7 +19,7 @@ The article also uses lock invariants to reason about custom synchronization. Sy
 
 ## Coverage
 
-The verification root includes 40 production Rust files across 15 of the 16 backend implementation and facade crates. In those files, 120 executable functions carry an explicit `verus_spec` contract. The sixteenth crate, `synctv-api`, re-exports the HTTP, gRPC and shared API implementations. The crate count excludes protocol-generation crates, the web UI and test support. Each row names the property and where its guarantee ends. [Verification root](lib.rs)
+The verification root includes 40 production Rust files across 15 of the 16 backend implementation and facade crates. In those files, 119 executable functions carry an explicit `verus_spec` contract. The sixteenth crate, `synctv-api`, re-exports the HTTP, gRPC and shared API implementations. The crate count excludes protocol-generation crates, the web UI and test support. Each row names the property and where its guarantee ends. [Verification root](lib.rs)
 
 | Production code | Machine-checked property | Boundary at its caller |
 | --- | --- | --- |

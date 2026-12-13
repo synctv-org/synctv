@@ -44,11 +44,6 @@ impl SharedStateProfile {
     }
 
     #[must_use]
-    pub fn local_only(key_prefix: impl Into<String>) -> Self {
-        Self::new(SharedStateMode::LocalOnly, None, key_prefix)
-    }
-
-    #[must_use]
     pub fn best_effort(
         shared_runtime: Option<Arc<dyn RedisConnectionRuntime>>,
         key_prefix: impl Into<String>,

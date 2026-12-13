@@ -960,28 +960,6 @@ impl StreamMessageHandler {
         }))
     }
 
-    /// Register the connection and join the room, enforcing connection limits.
-    ///
-    /// Call this **before** returning the gRPC response stream so that limit
-    /// violations surface as a proper gRPC error instead of silently failing
-    /// inside a background task.  After a successful `pre_join`, call
-    /// [`run_after_join`] to enter the message loop.
-    pub async fn pre_join(&self) -> Result<(), RealtimeJoinError> {
-        let actor = self.realtime_actor().map_err(RealtimeJoinError::from)?;
-        if let Err(e) = self
-            .connection_service
-            .register_actor(self.connection_id.clone().into_string(), actor)
-            .await
-        {
-            tracing::warn!("Failed to register connection: {}", e);
-            return Err(RealtimeJoinError::from(
-                crate::runtime::RealtimeAdmissionError::from_runtime_message(e),
-            ));
-        }
-
-        self.pre_join_after_registration().await
-    }
-
     /// Continue admission after the connection was already registered.
     ///
     /// This is used by transports that need an early registration/backpressure
@@ -1097,29 +1075,6 @@ impl StreamMessageHandler {
             .await
             .map(|(event_rx, _connection_id)| event_rx)
             .map_err(|e| format!("Failed to subscribe to realtime events: {e}"))
-    }
-
-    /// Run the complete message loop using unified IO abstraction.
-    ///
-    /// This is the recommended method that handles both sending and receiving
-    /// in a single unified loop using the `StreamMessage` trait.
-    ///
-    /// This method:
-    /// 1. Registers the connection and joins the room (enforcing limits)
-    /// 2. Subscribes to realtime events and forwards them to the client
-    /// 3. Receives client messages via the `StreamMessage` trait
-    /// 4. Handles rate limiting, content filtering, and permissions
-    /// 5. Broadcasts events to the cluster
-    /// 6. Monitors for disconnect signals (user ban, kick, etc.)
-    /// 7. Handles cleanup on disconnect
-    ///
-    /// The caller only needs to provide a `StreamMessage` implementation (WebSocket or gRPC).
-    ///
-    /// If you need to check connection limits *before* returning a response stream
-    /// (e.g. in gRPC), call [`pre_join`] first and then [`run_after_join`].
-    pub async fn run<S: StreamMessage>(&self, stream: &mut S) -> Result<(), String> {
-        self.pre_join().await.map_err(String::from)?;
-        self.run_after_join(stream).await
     }
 
     /// Continue the message loop after a successful [`pre_join`].

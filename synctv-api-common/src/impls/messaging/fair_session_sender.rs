@@ -584,11 +584,6 @@ impl FairSessionSender {
         popped
     }
 
-    /// Waits until a message might be available (lane push or failure).
-    pub async fn notified(&self) {
-        self.shared.notify.notified().await;
-    }
-
     /// True once the escalation policy has tripped; transports should treat
     /// this as a connection failure.
     #[must_use]

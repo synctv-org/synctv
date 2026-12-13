@@ -12,9 +12,8 @@ use tracing::{error, info};
 use super::LeaderCheck;
 use crate::repository::query_builder::trusted_dynamic_sql;
 use crate::service::partitioning::{
-    PartitionNameRow, PartitionSizeRow, STARTUP_RUNS_RETENTION_CLEANUP,
-    acquire_unbounded_ddl_connection, add_months, current_database_date, len_to_i32, len_to_i64,
-    quote_ident, size_centi_mib, start_of_month, table_exists, wait_for_initial_leader,
+    PartitionNameRow, STARTUP_RUNS_RETENTION_CLEANUP, acquire_unbounded_ddl_connection, add_months,
+    current_database_date, len_to_i64, quote_ident, start_of_month, wait_for_initial_leader,
 };
 use crate::{Error, Result};
 
@@ -147,59 +146,6 @@ impl NotificationPartitionManager {
         }
 
         Ok(dropped_count)
-    }
-
-    /// Check partition health status.
-    pub async fn check_health(&self, months_ahead: i32) -> Result<NotificationPartitionHealth> {
-        if months_ahead < 0 {
-            return Err(Error::InvalidInput(
-                "months_ahead must be greater than or equal to 0".to_string(),
-            ));
-        }
-
-        let current_month = start_of_month(current_database_date(&self.pool).await?)?;
-        let mut missing_partitions = Vec::new();
-        for offset in 0..=months_ahead {
-            let partition_name = format!(
-                "notifications_{}",
-                add_months(current_month, offset)?.format("%Y_%m")
-            );
-            if !table_exists(&self.pool, &partition_name).await? {
-                missing_partitions.push(partition_name);
-            }
-        }
-
-        let rows = sqlx::query_as!(
-            PartitionSizeRow,
-            r#"
-            SELECT pg_total_relation_size(format('%I.%I', schemaname, tablename))::BIGINT AS "size_bytes!"
-             FROM pg_tables
-             WHERE schemaname = 'public'
-               AND tablename LIKE 'notifications_%'
-               AND tablename ~ '^notifications_[0-9]{4}_[0-9]{2}$'
-             "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| Error::Internal(format!("Failed to check notification partitions: {e}")))?;
-
-        let total_partitions = len_to_i32(rows.len(), "notification partition count")?;
-        let total_size_bytes = rows.iter().map(|row| row.size_bytes).sum::<i64>();
-        let missing_count = len_to_i32(
-            missing_partitions.len(),
-            "missing notification partition count",
-        )?;
-        Ok(NotificationPartitionHealth {
-            total_partitions,
-            total_size_centi_mib: size_centi_mib(total_size_bytes),
-            missing_partitions,
-            missing_count,
-            health_status: if missing_count == 0 {
-                "healthy".to_string()
-            } else {
-                "warning".to_string()
-            },
-        })
     }
 
     /// Start background task for automatic partition management and retention cleanup.

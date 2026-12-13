@@ -22,16 +22,6 @@ impl PlaylistService {
             .await
     }
 
-    /// Get children playlists
-    pub async fn get_children(&self, parent_id: &PlaylistId) -> Result<Vec<Playlist>> {
-        self.playlist_repo.get_children(parent_id).await
-    }
-
-    /// Get count of children playlists for a parent.
-    pub async fn count_children(&self, parent_id: &PlaylistId) -> Result<i64> {
-        self.playlist_repo.count_children(parent_id).await
-    }
-
     /// Get count of children playlists for a parent, scoped to a room.
     pub async fn count_room_children(
         &self,
@@ -40,18 +30,6 @@ impl PlaylistService {
     ) -> Result<i64> {
         self.playlist_repo
             .count_children_in_room(room_id, parent_id)
-            .await
-    }
-
-    /// Get paginated children playlists for a parent.
-    pub async fn get_children_paginated(
-        &self,
-        parent_id: &PlaylistId,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Playlist>> {
-        self.playlist_repo
-            .get_children_paginated(parent_id, limit, offset)
             .await
     }
 

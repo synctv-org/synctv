@@ -788,27 +788,6 @@ impl OAuth2ApiImpl {
         Ok(ListAvailableProvidersResponse { providers })
     }
 
-    /// Unlink `OAuth2` provider from user account
-    ///
-    /// If `provider_user_id` is provided, only unlinks that specific binding.
-    /// If `provider_user_id` is None, unlinks all bindings for the provider type.
-    ///
-    /// Safety: users registered through `OAuth2` must keep at least one
-    /// `OAuth2` identity linked. Other signup methods may unlink `OAuth2`
-    /// identities freely because `OAuth2` is not their registration resource.
-    pub async fn unlink_provider(
-        &self,
-        user_id: &UserId,
-        provider: &str,
-        provider_instance_name: Option<&str>,
-        provider_user_id: Option<&str>,
-    ) -> Result<UnlinkResult, ApiError> {
-        let plan = self
-            .plan_unlink_provider(user_id, provider, provider_instance_name, provider_user_id)
-            .await?;
-        self.execute_unlink_provider(user_id, plan).await
-    }
-
     pub async fn unlink_provider_response(
         &self,
         user_id: &UserId,

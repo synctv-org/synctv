@@ -25,17 +25,6 @@ pub struct ContentReportService {
 
 impl ContentReportService {
     #[must_use]
-    pub fn new(pool: PgPool) -> Self {
-        Self {
-            reports: ContentReportRepository::new(pool.clone()),
-            rooms: RoomRepository::new(pool.clone()),
-            users: UserRepository::new(pool.clone()),
-            members: RoomMemberRepository::new(pool.clone()),
-            chat: ChatRepository::new(pool),
-        }
-    }
-
-    #[must_use]
     pub fn new_with_read_pool(pool: PgPool, read_pool: PgPool) -> Self {
         Self {
             reports: ContentReportRepository::new_with_read_pool(pool.clone(), read_pool.clone()),

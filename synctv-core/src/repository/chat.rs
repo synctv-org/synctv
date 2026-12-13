@@ -3594,21 +3594,6 @@ impl ChatRepository {
         Ok(())
     }
 
-    pub async fn delete(&self, message_id: i64, created_at: DateTime<Utc>) -> Result<bool> {
-        let result = sqlx::query!(
-            r"
-            DELETE FROM chat_messages
-            WHERE id = $1 AND created_at = $2
-            ",
-            message_id,
-            created_at
-        )
-        .execute(self.pool())
-        .await?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
     pub async fn count_by_room(&self, room_id: &RoomId) -> Result<i64> {
         let count = sqlx::query_scalar!(
             r#"

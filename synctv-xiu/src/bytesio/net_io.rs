@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,37 +32,6 @@ pub struct UdpIO {
 }
 
 impl UdpIO {
-    pub async fn new(
-        remote_domain: String,
-        remote_port: u16,
-        local_port: u16,
-    ) -> Result<Self, BytesIOError> {
-        let remote_address = if remote_domain == "localhost" {
-            format!("127.0.0.1:{remote_port}")
-        } else {
-            format!("{remote_domain}:{remote_port}")
-        };
-        tracing::info!("remote address: {remote_address}");
-        let local_address = format!("0.0.0.0:{local_port}");
-
-        let local_socket = UdpSocket::bind(local_address).await?;
-        let remote_socket_addr =
-            remote_address
-                .parse::<SocketAddr>()
-                .map_err(|source| BytesIOError {
-                    value: BytesIOErrorValue::InvalidSocketAddress {
-                        address: remote_address,
-                        source,
-                    },
-                })?;
-
-        local_socket.connect(remote_socket_addr).await?;
-
-        Ok(Self {
-            socket: local_socket,
-        })
-    }
-
     pub async fn new_with_local_port(local_port: u16) -> Result<Self, BytesIOError> {
         let local_address = format!("0.0.0.0:{local_port}");
 

@@ -45,14 +45,6 @@ impl UserService {
             .await
     }
 
-    pub async fn list_users(
-        &self,
-        query: &crate::models::UserListQuery,
-    ) -> Result<(Vec<User>, i64)> {
-        query.pagination.validate()?;
-        self.repository.list(query).await
-    }
-
     pub async fn list_users_eventually_consistent(
         &self,
         query: &crate::models::UserListQuery,

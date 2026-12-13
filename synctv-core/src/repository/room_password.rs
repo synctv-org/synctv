@@ -73,16 +73,6 @@ impl RoomPasswordRepository {
         }
     }
 
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        self.pools.primary()
-    }
-
-    #[must_use]
-    pub fn eventually_consistent_pool(&self) -> &PgPool {
-        self.pools.read()
-    }
-
     pub async fn get_opaque_credential(
         &self,
         room_id: &RoomId,

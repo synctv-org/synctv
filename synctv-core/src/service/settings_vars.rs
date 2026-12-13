@@ -640,11 +640,6 @@ where
         Ok(())
     }
 
-    /// Get the setting key
-    pub const fn key(&self) -> &str {
-        self.key
-    }
-
     /// Serialize and validate a typed setting value for batch persistence.
     pub fn update_entry(&self, value: &T) -> Result<(String, String)> {
         if let Some(validator) = self.validator.read().as_ref() {

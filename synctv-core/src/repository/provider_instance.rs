@@ -1063,12 +1063,6 @@ impl ProviderInstanceRepository {
         }
     }
 
-    pub async fn list(&self, query: &ProviderInstanceListQuery) -> Result<Vec<ProviderInstance>> {
-        self.list_with_total(query)
-            .await
-            .map(|(instances, _)| instances)
-    }
-
     pub async fn list_with_total(
         &self,
         query: &ProviderInstanceListQuery,

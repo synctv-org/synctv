@@ -22,11 +22,6 @@ impl RuntimeSettingKey {
     pub fn new(key: impl Into<String>) -> Self {
         Self(key.into())
     }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl fmt::Display for RuntimeSettingKey {
@@ -106,10 +101,6 @@ impl RuntimeSettingsCache {
 
     pub async fn invalidate(&self, key: &RuntimeSettingKey) -> Result<()> {
         self.inner.invalidate(key).await
-    }
-
-    pub async fn clear(&self) {
-        self.inner.clear().await;
     }
 }
 

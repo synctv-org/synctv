@@ -183,12 +183,6 @@ impl PgTokenBlacklistStore {
         Self { pool }
     }
 
-    /// Get a reference to the underlying connection pool.
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     /// Clean up expired token blacklist entries.
     ///
     /// Delete expired token blacklist entries directly in PostgreSQL.

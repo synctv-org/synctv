@@ -60,11 +60,6 @@ impl SettingsRepository {
         Ok(row)
     }
 
-    /// Read the current optimistic-lock version for a setting.
-    pub async fn current_version(&self, key: &str) -> Result<i32> {
-        Ok(self.current_version_optional(key).await?.unwrap_or(0))
-    }
-
     /// Read the current optimistic-lock version while preserving a missing row.
     pub async fn current_version_optional(&self, key: &str) -> Result<Option<i32>> {
         let version = sqlx::query_scalar!("SELECT version FROM settings WHERE key = $1", key,)
@@ -96,31 +91,6 @@ impl SettingsRepository {
         // Notification is handled by the database trigger (settings_change_trigger)
         // which fires pg_notify('settings_changed', key) on INSERT/UPDATE/DELETE.
         debug!("Updated setting '{}'", key);
-        Ok(row)
-    }
-
-    /// Insert or update a setting value by key.
-    pub async fn upsert(&self, key: &str, group_name: &str, value: &str) -> Result<RuntimeSetting> {
-        let row = sqlx::query_as!(
-            RuntimeSetting,
-            r"
-            INSERT INTO settings (key, group_name, value, version)
-            VALUES ($1, $2, $3, 0)
-            ON CONFLICT (key) DO UPDATE
-            SET group_name = EXCLUDED.group_name,
-                value = EXCLUDED.value,
-                version = settings.version + 1,
-                updated_at = NOW()
-            RETURNING key, group_name, value, version, created_at, updated_at
-            ",
-            key,
-            group_name,
-            value,
-        )
-        .fetch_one(&self.pool)
-        .await?;
-
-        debug!("Upserted setting '{}'", key);
         Ok(row)
     }
 

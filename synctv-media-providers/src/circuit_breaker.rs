@@ -121,10 +121,6 @@ impl CircuitBreaker {
         state.admit(now)
     }
 
-    pub fn record_success(&self) {
-        self.inner().state.succeed();
-    }
-
     pub fn record_failure(&self, service: &str) {
         self.inner().fail(service);
     }

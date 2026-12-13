@@ -1,6 +1,4 @@
-use crate::models::{
-    RoomMember, RoomMemberWithUser, RoomPermission, RoomPermissionSet, RoomRole, RoomSettings,
-};
+use crate::models::{RoomMember, RoomMemberWithUser, RoomPermissionSet, RoomRole, RoomSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimePermissionDefaults {
@@ -61,20 +59,5 @@ impl EffectivePermissionCalculator {
         room_settings: &RoomSettings,
     ) -> RoomPermissionSet {
         member.effective_permissions(self.role_default(&member.role, room_settings))
-    }
-
-    #[must_use]
-    pub const fn has_permission(
-        &self,
-        member: &RoomMember,
-        room_settings: &RoomSettings,
-        permission: RoomPermission,
-    ) -> bool {
-        if !member.has_permission(permission, RoomPermissionSet::all()) {
-            return false;
-        }
-
-        self.effective_for_member(member, room_settings)
-            .has(permission)
     }
 }

@@ -183,11 +183,6 @@ impl ChatModerationJobRepository {
         Self { pool }
     }
 
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     pub async fn insert(&self, job: &NewChatModerationJob) -> Result<ChatModerationJob> {
         validate_new_chat_moderation_job(job)?;
         let row = sqlx::query_as!(

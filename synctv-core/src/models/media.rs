@@ -1338,14 +1338,6 @@ pub struct PlaybackSubtitle {
     pub provider: PlaybackSubtitleProvider,
 }
 
-impl PlaybackSubtitle {
-    #[must_use]
-    pub fn with_p2p_swarm_id(mut self, swarm_id: String) -> Self {
-        self.p2p_swarm_id = Some(swarm_id);
-        self
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "provider",
@@ -1650,14 +1642,6 @@ pub struct PlaybackDanmaku {
 pub enum PlaybackDanmakuDelivery {
     Document,
     EventStream,
-}
-
-impl PlaybackDanmaku {
-    #[must_use]
-    pub fn with_p2p_swarm_id(mut self, swarm_id: String) -> Self {
-        self.p2p_swarm_id = Some(swarm_id);
-        self
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3206,19 +3190,6 @@ impl PlaybackDanmaku {
             | PlaybackDanmakuProvider::AcFun(
                 PlaybackAcFunDanmaku::FileRefresh { .. } | PlaybackAcFunDanmaku::FileProxy { .. },
             ) => PlaybackDanmakuDelivery::Document,
-        }
-    }
-}
-
-impl PlaybackMediaMetadata {
-    /// Create metadata with resolution and codec
-    #[must_use]
-    pub fn new(resolution: String, codec: String) -> Self {
-        Self {
-            resolution: Some(resolution),
-            codec: Some(codec),
-            bitrate: None,
-            fps: None,
         }
     }
 }

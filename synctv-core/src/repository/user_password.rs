@@ -82,11 +82,6 @@ impl UserPasswordRepository {
         Self { pool }
     }
 
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     pub async fn create_for_user_with_executor<'e, E>(
         &self,
         user: &User,

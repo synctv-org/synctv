@@ -174,11 +174,6 @@ impl WebRtcSessionManager {
     }
 
     #[must_use]
-    pub fn active_session_count(&self) -> usize {
-        self.sessions.len()
-    }
-
-    #[must_use]
     pub const fn enabled(&self) -> bool {
         self.config.enabled
     }

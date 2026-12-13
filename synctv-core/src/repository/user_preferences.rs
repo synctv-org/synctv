@@ -74,14 +74,6 @@ impl UserPreferencesRepository {
         ))
     }
 
-    pub async fn update(
-        &self,
-        user_id: &UserId,
-        update: &UserPreferencesUpdate,
-    ) -> Result<UserPreferences> {
-        self.update_with_executor(user_id, update, &self.pool).await
-    }
-
     pub async fn update_with_executor<'e, E>(
         &self,
         user_id: &UserId,

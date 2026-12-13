@@ -15,25 +15,6 @@ pub struct HevcNal {
     pub data: BytesMut,
 }
 
-impl HevcNal {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            data: BytesMut::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 #[derive(Default)]
 pub struct Mpeg4Hevc {
     configuration_version: u8, // 1-only

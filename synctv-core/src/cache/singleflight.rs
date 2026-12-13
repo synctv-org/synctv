@@ -81,13 +81,6 @@ pub enum CloneableError {
     Timeout(String),
 }
 
-impl CloneableError {
-    #[must_use]
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::Internal(message.into())
-    }
-}
-
 impl From<Error> for CloneableError {
     fn from(error: Error) -> Self {
         match error {

@@ -2199,61 +2199,6 @@ async fn wait_for_grpc_shutdown(
     set_registered_grpc_services_not_serving(&health_reporter, health_state).await;
 }
 
-/// Build and start the gRPC server
-pub async fn serve(mut grpc_options: GrpcServerOptions<'_>) -> anyhow::Result<()> {
-    let shutdown_rx = grpc_options.shutdown_rx.clone();
-    let grpc_listener = grpc_options.grpc_listener.take();
-    let addr = if grpc_listener.is_some() {
-        None
-    } else {
-        Some(
-            grpc_options
-                .runtime_settings
-                .api_address()
-                .parse::<std::net::SocketAddr>()?,
-        )
-    };
-    let built = build_axum_router_with_health(grpc_options).await?;
-
-    if let Some(listener) = grpc_listener {
-        let shutdown = wait_for_grpc_shutdown(
-            shutdown_rx,
-            built.health_reporter.clone(),
-            built.health_state,
-        );
-        axum::serve(
-            listener,
-            built
-                .router
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| anyhow::anyhow!("gRPC server error: {e}"))?;
-    } else {
-        let addr = addr.expect("gRPC bind address is parsed when no listener is supplied");
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to bind API address {addr}: {e}"))?;
-        let shutdown = wait_for_grpc_shutdown(
-            shutdown_rx,
-            built.health_reporter.clone(),
-            built.health_state,
-        );
-        axum::serve(
-            listener,
-            built
-                .router
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| anyhow::anyhow!("gRPC server error: {e}"))?;
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{

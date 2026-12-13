@@ -33,11 +33,6 @@ impl RoomSettingsRepository {
         self.pools.primary()
     }
 
-    #[must_use]
-    pub fn eventually_consistent_pool(&self) -> &PgPool {
-        self.pools.read()
-    }
-
     pub async fn get(&self, room_id: &RoomId) -> Result<RoomSettings> {
         let (settings, _version) = self.get_with_version(room_id).await?;
         Ok(settings)

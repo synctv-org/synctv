@@ -274,29 +274,8 @@ impl ApiRequestContext {
         self.control.remaining_timeout()
     }
 
-    #[must_use]
-    pub fn cancellation_token(&self) -> tokio_util::sync::CancellationToken {
-        self.control.cancellation_token()
-    }
-
-    #[must_use]
-    pub fn child_token(&self) -> tokio_util::sync::CancellationToken {
-        self.control().child().cancellation_token()
-    }
-
     pub fn cancel(&self) {
         self.control.cancel();
-    }
-
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.control.is_cancelled()
-    }
-
-    pub fn check_deadline(&self) -> Result<(), ApiError> {
-        self.control
-            .check_deadline()
-            .map_err(|err| ApiError::Timeout(err.to_string()))
     }
 
     pub fn check_active(&self) -> Result<(), ApiError> {

@@ -1479,17 +1479,6 @@ impl ConsistencyCoordinator {
         result
     }
 
-    pub async fn bump_version(&self, domain: &CacheDomain) -> Result<i64> {
-        if !self.is_authoritative() {
-            Self::record_success(domain, "bump_bypass");
-            return Ok(0);
-        }
-
-        let result = self.fence_store.bump_version(domain).await;
-        Self::record_result(domain, "bump", &result);
-        result
-    }
-
     pub fn record_db_fallback(domain: &CacheDomain, reason: &'static str) {
         crate::metrics::cache::CACHE_DB_FALLBACK_TOTAL
             .with_label_values(&[cache_domain_metric_label(domain), reason])

@@ -13,16 +13,6 @@ pub struct MovePlaylistRequest {
 }
 
 impl PlaylistService {
-    pub async fn move_playlist(
-        &self,
-        room_id: RoomId,
-        user_id: UserId,
-        request: MovePlaylistRequest,
-    ) -> Result<Playlist> {
-        self.move_playlist_with_outbox(room_id, user_id, request, None)
-            .await
-    }
-
     pub async fn move_playlist_with_outbox(
         &self,
         room_id: RoomId,

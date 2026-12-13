@@ -79,14 +79,6 @@ impl BufferPressureState {
     pub(crate) fn set_critical_size(&self, size: usize) {
         self.critical_buffer_size.store(size, Ordering::Relaxed);
     }
-
-    fn retry_buffer_size(&self) -> usize {
-        self.retry_buffer_size.load(Ordering::Relaxed)
-    }
-
-    fn critical_buffer_size(&self) -> usize {
-        self.critical_buffer_size.load(Ordering::Relaxed)
-    }
 }
 
 /// Handle for checking publish buffer backpressure.
@@ -110,18 +102,6 @@ impl PublishBackpressure {
     #[must_use]
     pub fn can_send_non_critical(&self) -> bool {
         self.state.pressure().allows_non_critical()
-    }
-
-    /// Get the current retry buffer size.
-    #[must_use]
-    pub fn retry_buffer_size(&self) -> usize {
-        self.state.retry_buffer_size()
-    }
-
-    /// Get the current critical buffer size.
-    #[must_use]
-    pub fn critical_buffer_size(&self) -> usize {
-        self.state.critical_buffer_size()
     }
 }
 

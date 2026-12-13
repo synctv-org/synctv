@@ -728,11 +728,6 @@ impl LeaderElector {
         }
     }
 
-    /// Returns this node's identity string.
-    pub fn identity(&self) -> &str {
-        &self.identity
-    }
-
     /// Start the leader election loop.
     ///
     /// This spawns a background task that continuously tries to acquire or
@@ -1078,12 +1073,6 @@ impl LeaderElector {
                 "Leader vacancy persists"
             );
         }
-    }
-
-    /// Returns the number of consecutive election failures.
-    /// Useful for health check endpoints.
-    pub fn consecutive_failures(&self) -> u64 {
-        self.consecutive_failures.load(Ordering::Relaxed)
     }
 
     /// Gracefully resign leadership by releasing the lock.

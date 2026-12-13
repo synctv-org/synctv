@@ -35,11 +35,6 @@ impl ProviderPlaybackSessionRepository {
         Self { pool }
     }
 
-    #[must_use]
-    pub const fn pool(&self) -> &PgPool {
-        &self.pool
-    }
-
     fn lease_expires_at(paused: bool) -> DateTime<Utc> {
         Utc::now()
             + chrono::Duration::seconds(if paused {

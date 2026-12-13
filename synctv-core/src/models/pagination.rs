@@ -2,23 +2,32 @@
 //!
 //! Provides type-safe pagination with configurable limits to prevent OOM and slow queries.
 
+#[cfg(verus_only)]
+use vstd::prelude::*;
+
+#[cfg(not(verus_only))]
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(verus_only))]
 use crate::{Error, Result};
 
 /// Default page size for list queries
+#[cfg_attr(verus_only, verus_verify)]
 pub const DEFAULT_PAGE_SIZE: u32 = 20;
 
 /// Maximum allowed page size to prevent OOM
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_PAGE_SIZE: u32 = 100;
 
 /// Minimum page number (1-indexed)
+#[cfg_attr(verus_only, verus_verify)]
 pub const MIN_PAGE: u32 = 1;
 
 /// Maximum allowed offset to prevent full-scan `DoS` attacks.
 ///
 /// Requests with `page * page_size > MAX_OFFSET` are rejected with an error.
 /// At `MAX_PAGE_SIZE = 100` items per page this allows up to 1000 pages (100k items).
+#[cfg_attr(verus_only, verus_verify)]
 pub const MAX_OFFSET: u64 = 100_000;
 
 fn page_count_to_u32_saturating(page_count: u64) -> u32 {
@@ -26,7 +35,9 @@ fn page_count_to_u32_saturating(page_count: u64) -> u32 {
 }
 
 /// Pagination parameters for list queries
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct PageParams {
     /// Page number (1-indexed)
     pub page: u32,
@@ -34,6 +45,7 @@ pub struct PageParams {
     pub page_size: u32,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PageParams {
     /// Create pagination parameters with validation
     ///
@@ -60,6 +72,18 @@ impl PageParams {
     /// assert_eq!(params.page_size, 100);
     /// ```
     #[must_use]
+    #[cfg_attr(verus_only, verus_spec(result => ensures
+        result.page as int == match page {
+            None => MIN_PAGE as int,
+            Some(requested) => vstd::math::max(MIN_PAGE as int, requested as int),
+        },
+        result.page_size as int == match page_size {
+            None => DEFAULT_PAGE_SIZE as int,
+            Some(requested) => vstd::math::max(1, vstd::math::min(MAX_PAGE_SIZE as int, requested as int)),
+        },
+        1 <= result.page,
+        1 <= result.page_size <= MAX_PAGE_SIZE,
+    ))]
     pub fn new(page: Option<u32>, page_size: Option<u32>) -> Self {
         let page = page.unwrap_or(MIN_PAGE).max(MIN_PAGE);
         let page_size = page_size
@@ -67,6 +91,26 @@ impl PageParams {
             .clamp(1, MAX_PAGE_SIZE);
 
         Self { page, page_size }
+    }
+
+    /// Whether the offset stays inside the range a list query may scan.
+    ///
+    /// # Examples
+    /// ```
+    /// use synctv_core::models::PageParams;
+    ///
+    /// // Page 1001 with page_size 100 -> offset 100_000 -- accepted (equals MAX_OFFSET)
+    /// assert!(PageParams::new(Some(1001), Some(100)).offset_allowed());
+    ///
+    /// // Page 1002 with page_size 100 -> offset 100_100 -- rejected
+    /// assert!(!PageParams::new(Some(1002), Some(100)).offset_allowed());
+    /// ```
+    #[must_use]
+    #[cfg_attr(verus_only, verus_spec(ok => requires self.page >= 1, ensures
+        ok == ((self.page as int - 1) * self.page_size as int <= MAX_OFFSET as int),
+    ))]
+    pub const fn offset_allowed(&self) -> bool {
+        self.offset() <= MAX_OFFSET
     }
 
     /// Validate that the computed offset is within the safe range.
@@ -86,8 +130,9 @@ impl PageParams {
     /// let params = PageParams::new(Some(1001), Some(100));
     /// assert!(params.validate().is_ok());
     /// ```
+    #[cfg(not(verus_only))]
     pub fn validate(&self) -> Result<()> {
-        if self.offset() > MAX_OFFSET {
+        if !self.offset_allowed() {
             return Err(Error::InvalidInput(format!(
                 "Requested offset {} exceeds the maximum allowed offset of {}. \
                  Use a smaller page number.",
@@ -114,23 +159,39 @@ impl PageParams {
     /// assert_eq!(params.offset(), 100);
     /// ```
     #[must_use]
+    #[cfg_attr(verus_only, verus_spec(result => requires self.page >= 1, ensures
+        result as int == (self.page as int - 1) * self.page_size as int,
+    ))]
     pub const fn offset(&self) -> u64 {
+        #[cfg(verus_only)]
+        proof! {
+            // Both factors come from u32 fields, so the product fits a u64.
+            let page = self.page as int;
+            let size = self.page_size as int;
+            assert(page <= u32::MAX as int && size <= u32::MAX as int);
+            assert((page - 1) * size <= u32::MAX as int * u32::MAX as int) by (nonlinear_arith)
+                requires 0 <= page - 1, page - 1 <= u32::MAX as int, 0 <= size, size <= u32::MAX as int;
+            assert(u64::MAX as int > u32::MAX as int * u32::MAX as int) by (compute_only);
+        }
         (self.page as u64 - 1) * self.page_size as u64
     }
 
     /// Get LIMIT for SQL query
     #[must_use]
+    #[cfg_attr(verus_only, verus_spec(result => ensures result as int == self.page_size as int))]
     pub const fn limit(&self) -> u64 {
         self.page_size as u64
     }
 
     /// Get LIMIT as i64 for SQLx query binding.
+    #[cfg(not(verus_only))]
     pub fn limit_i64(&self) -> Result<i64> {
         i64::try_from(self.limit())
             .map_err(|_| Error::Internal("pagination limit exceeds i64::MAX".to_string()))
     }
 
     /// Get OFFSET as i64 for SQLx query binding.
+    #[cfg(not(verus_only))]
     pub fn offset_i64(&self) -> Result<i64> {
         i64::try_from(self.offset())
             .map_err(|_| Error::Internal("pagination offset exceeds i64::MAX".to_string()))
@@ -144,7 +205,8 @@ impl Default for PageParams {
 }
 
 /// Paginated response containing items and metadata
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(verus_only), derive(Serialize, Deserialize))]
 pub struct Page<T> {
     /// Items in current page
     pub items: Vec<T>,
@@ -232,6 +294,7 @@ impl<T> Page<T> {
     /// Map the items to a different type
     ///
     /// Useful for converting between domain models and DTOs
+    #[cfg(not(verus_only))]
     pub fn map<U, F>(self, f: F) -> Page<U>
     where
         F: FnMut(T) -> U,

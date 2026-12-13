@@ -121,3 +121,6 @@ mod warmup;
 
 #[path = "../synctv-xiu/src/rtmp/chunk/basic_header.rs"]
 mod basic_header;
+
+#[path = "../synctv-core/src/models/pagination.rs"]
+mod pagination;

@@ -2230,12 +2230,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
-name = "downcast"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1435fa1053d8b2fbbe9be7e97eca7f33d37b28409959813daefc1446a14247f1"
-
-[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2668,15 +2662,6 @@ name = "four-cc"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "795cbfc56d419a7ce47ccbb7504dd9a5b7c484c083c356e797de08bd988d9629"
-
-[[package]]
-name = "fragile"
-version = "2.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8878864ba14bb86e818a412bfd6f18f9eabd4ec0f008a28e8f7eb61db532fcf9"
-dependencies = [
- "futures-core",
-]
 
 [[package]]
 name = "futures"
@@ -4396,32 +4381,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mockall"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a6ceddfe3ce334925e96bf420fdb2dcee5bed6c632a168ece622676dadeaf8a"
-dependencies = [
- "cfg-if",
- "downcast",
- "fragile",
- "mockall_derive",
- "predicates",
- "predicates-tree",
-]
-
-[[package]]
-name = "mockall_derive"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfe16fbe8a314aeec0b861ac24e60b1e123e97634bab045475b9d6a18416fd8"
-dependencies = [
- "cfg-if",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "moka"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5788,32 +5747,6 @@ name = "precomputed-hash"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
-
-[[package]]
-name = "predicates"
-version = "3.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ada8f2932f28a27ee7b70dd6c1c39ea0675c55a36879ab92f3a715eaa1e63cfe"
-dependencies = [
- "anstyle",
- "predicates-core",
-]
-
-[[package]]
-name = "predicates-core"
-version = "1.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cad38746f3166b4031b1a0d39ad9f954dd291e7854fcc0eed52ee41a0b50d144"
-
-[[package]]
-name = "predicates-tree"
-version = "1.0.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0de1b847b39c8131db0467e9df1ff60e6d0562ab8e9a16e568ad0fdb372e2f2"
-dependencies = [
- "predicates-core",
- "termtree",
-]
 
 [[package]]
 name = "prefix-trie"
@@ -8484,17 +8417,14 @@ dependencies = [
  "config",
  "dashmap 7.0.0-rc2",
  "dotenvy",
- "futures",
  "futures-util",
  "hostname",
  "humantime",
  "hyper",
  "hyper-util",
  "ipnet",
- "jsonwebtoken",
  "mimalloc",
  "opaque-ke",
- "parking_lot 0.13.0",
  "percent-encoding",
  "prost",
  "rand 0.10.5",
@@ -8536,7 +8466,6 @@ dependencies = [
  "tonic-health",
  "tower",
  "tracing",
- "tracing-subscriber",
  "url",
  "wtransport",
 ]
@@ -8569,7 +8498,6 @@ dependencies = [
  "prost",
  "rand 0.10.5",
  "redis",
- "reqwest",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -8578,7 +8506,6 @@ dependencies = [
  "synctv-api-common",
  "synctv-api-grpc",
  "synctv-api-http",
- "synctv-cluster",
  "synctv-common",
  "synctv-core",
  "synctv-core-testing",
@@ -8591,14 +8518,12 @@ dependencies = [
  "tonic",
  "tower",
  "uuid",
- "wiremock",
 ]
 
 [[package]]
 name = "synctv-api-common"
 version = "1.0.19"
 dependencies = [
- "aes-gcm",
  "ammonia",
  "anyhow",
  "async-trait",
@@ -8617,23 +8542,18 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "moka",
- "opaque-ke",
  "parking_lot 0.13.0",
  "pbjson-types",
  "percent-encoding",
  "prost",
  "prost-protovalidate",
  "prost-reflect",
- "prost-types",
  "rand 0.10.5",
  "rayon",
  "redis",
- "regex",
  "reqwest",
  "serde",
  "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
  "sha2 0.11.3",
  "sqlx",
  "subtle",
@@ -8651,19 +8571,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tonic",
- "tonic-health",
- "tonic-prost",
  "tonic-types",
  "tower",
  "tracing",
  "tracing-subscriber",
  "url",
  "urlencoding",
- "utoipa",
- "utoipa-swagger-ui",
  "uuid",
  "webauthn-rs",
  "webauthn-rs-proto",
@@ -8674,45 +8589,15 @@ dependencies = [
 name = "synctv-api-grpc"
 version = "1.0.19"
 dependencies = [
- "aes-gcm",
- "ammonia",
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.23.1",
  "bytes",
- "chrono",
- "dashmap 7.0.0-rc2",
  "futures",
- "hex",
- "hmac 0.13.0",
- "hostname",
- "http-body-util",
- "hyper",
- "ipnet",
- "k8s-openapi",
- "kube",
- "moka",
- "opaque-ke",
- "parking_lot 0.13.0",
- "pbjson-types",
- "percent-encoding",
  "prost",
- "prost-protovalidate",
- "prost-reflect",
- "prost-types",
- "rand 0.10.5",
- "rayon",
  "redis",
- "regex",
  "reqwest",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "sha2 0.11.3",
  "sqlx",
- "subtle",
  "synctv-adapter",
  "synctv-api-common",
  "synctv-cluster",
@@ -8720,113 +8605,63 @@ dependencies = [
  "synctv-core",
  "synctv-core-testing",
  "synctv-livestream",
- "synctv-media-providers",
  "synctv-proto",
  "synctv-proxy",
  "synctv-realtime",
- "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tonic",
  "tonic-health",
- "tonic-prost",
  "tonic-reflection",
  "tonic-types",
  "tower",
  "tracing",
- "tracing-subscriber",
  "url",
- "urlencoding",
- "utoipa",
- "utoipa-swagger-ui",
- "uuid",
- "webauthn-rs",
- "webauthn-rs-proto",
- "wiremock",
 ]
 
 [[package]]
 name = "synctv-api-http"
 version = "1.0.19"
 dependencies = [
- "aes-gcm",
- "ammonia",
  "anyhow",
  "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
- "chrono",
- "dashmap 7.0.0-rc2",
  "futures",
- "hex",
- "hmac 0.13.0",
- "hostname",
  "http-body-util",
- "hyper",
- "ipnet",
- "k8s-openapi",
- "kube",
- "moka",
- "opaque-ke",
- "parking_lot 0.13.0",
- "pbjson-types",
- "percent-encoding",
  "prost",
- "prost-protovalidate",
  "prost-reflect",
- "prost-types",
- "rand 0.10.5",
- "rayon",
  "redis",
- "regex",
- "reqwest",
  "serde",
  "serde_html_form",
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
- "sha2 0.10.9",
- "sha2 0.11.3",
  "sqlx",
- "subtle",
  "synctv-adapter",
  "synctv-api-common",
- "synctv-cluster",
  "synctv-common",
  "synctv-core",
  "synctv-core-testing",
  "synctv-livestream",
- "synctv-media-providers",
  "synctv-proto",
  "synctv-proxy",
  "synctv-quic",
  "synctv-realtime",
  "synctv-web-ui",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tonic",
- "tonic-health",
- "tonic-prost",
- "tonic-types",
  "tower",
  "tower-http 0.7.1",
  "tracing",
- "tracing-subscriber",
  "url",
- "urlencoding",
  "utoipa",
  "utoipa-swagger-ui",
- "uuid",
- "webauthn-rs",
- "webauthn-rs-proto",
- "wiremock",
 ]
 
 [[package]]
@@ -8836,14 +8671,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "criterion",
- "dashmap 7.0.0-rc2",
  "failsafe",
  "futures",
  "http",
  "k8s-openapi",
  "kube",
- "mockall",
  "moka",
  "parking_lot 0.13.0",
  "prost",
@@ -8852,10 +8684,8 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "synctv-common",
  "synctv-core",
  "synctv-core-testing",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -8987,29 +8817,23 @@ version = "1.0.19"
 dependencies = [
  "anyhow",
  "async-trait",
- "axum",
  "bytes",
  "chrono",
  "dashmap 7.0.0-rc2",
  "futures",
- "hostname",
  "indexmap 2.15.0",
- "jsonwebtoken",
  "moka",
  "parking_lot 0.13.0",
- "percent-encoding",
  "prost",
  "rand 0.10.5",
  "redis",
  "reqwest",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "subtle",
  "synctv-common",
  "synctv-core",
  "synctv-core-testing",
- "synctv-media-providers",
  "synctv-xiu",
  "tempfile",
  "thiserror 2.0.21",
@@ -9024,7 +8848,6 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "wiremock",
 ]
 
 [[package]]
@@ -9044,7 +8867,6 @@ dependencies = [
  "sha2 0.11.3",
  "subtle",
  "synctv-adapter",
- "synctv-cluster",
  "synctv-common",
  "synctv-core",
  "synctv-proto",
@@ -9246,7 +9068,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bytes",
- "futures",
  "h3",
  "h3-datagram",
  "h3-quinn",
@@ -9451,12 +9272,6 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "termtree"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
 
 [[package]]
 name = "testcontainers"

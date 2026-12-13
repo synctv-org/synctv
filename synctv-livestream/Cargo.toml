@@ -9,7 +9,6 @@ license.workspace = true
 default = ["tls-aws-lc", "tls-webpki-roots"]
 tls-aws-lc = [
     "synctv-core/tls-aws-lc",
-    "synctv-media-providers/tls-aws-lc",
     "synctv-common/tls-aws-lc",
     "synctv-xiu/tls-aws-lc",
     "tonic/tls-aws-lc",
@@ -17,7 +16,6 @@ tls-aws-lc = [
 ]
 tls-ring = [
     "synctv-core/tls-ring",
-    "synctv-media-providers/tls-ring",
     "synctv-common/tls-ring",
     "synctv-xiu/tls-ring",
     "tonic/tls-ring",
@@ -25,7 +23,6 @@ tls-ring = [
 ]
 tls-webpki-roots = [
     "synctv-core/tls-webpki-roots",
-    "synctv-media-providers/tls-webpki-roots",
     "synctv-common/tls-webpki-roots",
     "synctv-xiu/tls-webpki-roots",
     "tonic/tls-webpki-roots",
@@ -34,7 +31,6 @@ tls-webpki-roots = [
 ]
 tls-native-roots = [
     "synctv-core/tls-native-roots",
-    "synctv-media-providers/tls-native-roots",
     "synctv-common/tls-native-roots",
     "synctv-xiu/tls-native-roots",
     "tonic/tls-native-roots",
@@ -44,7 +40,6 @@ tls-native-roots = [
 [dependencies]
 # Internal
 synctv-core = { workspace = true, default-features = false }
-synctv-media-providers = { workspace = true, default-features = false }
 synctv-common = { workspace = true, default-features = false }
 
 # Async
@@ -54,7 +49,6 @@ async-trait.workspace = true
 futures.workspace = true
 
 # HTTP Framework
-axum.workspace = true
 
 # gRPC
 tonic.workspace = true
@@ -84,7 +78,6 @@ parking_lot.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-hostname.workspace = true
 uuid.workspace = true
 url.workspace = true
 
@@ -97,10 +90,8 @@ subtle.workspace = true
 rand.workspace = true
 
 # JWT
-jsonwebtoken.workspace = true
 
 # URL encoding
-percent-encoding.workspace = true
 
 
 [lints]
@@ -112,8 +103,6 @@ tonic-prost-build.workspace = true
 [dev-dependencies]
 synctv-core-testing = { workspace = true, features = ["streaming"] }
 tokio = { workspace = true, features = ["test-util"] }
-wiremock.workspace = true
 tempfile.workspace = true
-serde_urlencoded.workspace = true
 indexmap.workspace = true
 toml.workspace = true

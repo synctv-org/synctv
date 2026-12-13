@@ -42,7 +42,6 @@ rcgen.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 wtransport.workspace = true
-futures.workspace = true
 
 [lints]
 workspace = true

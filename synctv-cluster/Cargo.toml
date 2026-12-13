@@ -12,19 +12,16 @@ test-support = []
 k8s = ["kube", "k8s-openapi"]
 tls-aws-lc = [
     "synctv-core/tls-aws-lc",
-    "synctv-common/tls-aws-lc",
     "tonic/tls-aws-lc",
     "kube?/aws-lc-rs",
 ]
 tls-ring = [
     "synctv-core/tls-ring",
-    "synctv-common/tls-ring",
     "tonic/tls-ring",
     "kube?/ring",
 ]
 tls-webpki-roots = [
     "synctv-core/tls-webpki-roots",
-    "synctv-common/tls-webpki-roots",
     "tonic/tls-webpki-roots",
     "redis/tokio-rustls-comp",
     "redis/tls-rustls-webpki-roots",
@@ -33,7 +30,6 @@ tls-webpki-roots = [
 ]
 tls-native-roots = [
     "synctv-core/tls-native-roots",
-    "synctv-common/tls-native-roots",
     "tonic/tls-native-roots",
     "redis/tokio-rustls-comp",
     "kube?/rustls-tls",
@@ -42,7 +38,6 @@ tls-native-roots = [
 [dependencies]
 # Internal
 synctv-core = { workspace = true, default-features = false }
-synctv-common = { workspace = true, default-features = false }
 
 # Async
 tokio.workspace = true
@@ -64,7 +59,6 @@ kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
 
 # Caching
-dashmap.workspace = true
 moka.workspace = true
 
 # Serialization
@@ -97,10 +91,7 @@ workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
-criterion.workspace = true
-mockall.workspace = true
 synctv-core-testing.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

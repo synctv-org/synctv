@@ -2131,25 +2131,39 @@ a=rtpmap:111 opus/48000/2\r\n";
         );
 
         wait_for_connected(&publisher, Duration::from_secs(5)).await?;
-        for payload in [
-            Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f, 0xe5]),
-            Bytes::from_static(&[0x68, 0xce, 0x06, 0xe2]),
-            Bytes::from_static(&[0x65, 0x88, 0x84, 0x21]),
-        ] {
-            track
-                .write_sample(
-                    ssrc,
-                    payload_type,
-                    &Sample {
-                        data: payload,
-                        duration: Duration::from_millis(33),
-                        ..Sample::new(Instant::now())
-                    },
-                    &[],
-                )
-                .await?;
-        }
-        let keyframe = wait_for_video_frame(&mut frame_receiver, avc_packet_type::AVC_NALU).await?;
+        // The samples are repeated until one arrives: the session may still be completing its
+        // handshake when the publisher starts sending.
+        let keyframe = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for payload in [
+                    Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f, 0xe5]),
+                    Bytes::from_static(&[0x68, 0xce, 0x06, 0xe2]),
+                    Bytes::from_static(&[0x65, 0x88, 0x84, 0x21]),
+                ] {
+                    track
+                        .write_sample(
+                            ssrc,
+                            payload_type,
+                            &Sample {
+                                data: payload,
+                                duration: Duration::from_millis(33),
+                                ..Sample::new(Instant::now())
+                            },
+                            &[],
+                        )
+                        .await?;
+                }
+                if let Ok(Some(frame)) =
+                    tokio::time::timeout(Duration::from_millis(100), frame_receiver.recv()).await
+                    && let FrameData::Video { data, .. } = frame
+                    && data.get(1).copied() == Some(avc_packet_type::AVC_NALU)
+                {
+                    return Ok::<Bytes, anyhow::Error>(data);
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the video frame"))??;
         assert_eq!(&keyframe[..5], &[0x17, 1, 0, 0, 0]);
 
         whip.close().await?;

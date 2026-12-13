@@ -69,7 +69,8 @@ tokio-util.workspace = true
 uuid.workspace = true
 redis.workspace = true
 opaque-ke.workspace = true
-sha2_010.workspace = true
+rand.workspace = true
+sha2.workspace = true
 serde.workspace = true
 synctv-proxy = { workspace = true, default-features = false }
 reqwest.workspace = true

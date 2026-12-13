@@ -1,7 +1,6 @@
 //! Service factory helpers for tests
 
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -107,7 +106,7 @@ struct TestOpaqueCipherSuite;
 
 impl CipherSuite for TestOpaqueCipherSuite {
     type OprfCs = opaque_ke::Ristretto255;
-    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2_010::Sha512>;
+    type KeyExchange = opaque_ke::TripleDh<opaque_ke::Ristretto255, sha2::Sha512>;
     type Ksf = OpaqueArgon2Ksf<'static>;
 }
 
@@ -130,7 +129,7 @@ pub async fn opaque_register_user_with_client_ip(
     client_ip: Option<IpAddr>,
 ) -> synctv_core::Result<(User, Option<String>, Option<String>)> {
     let username = username.into();
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_ref().as_bytes())
             .map_err(|error| synctv_core::Error::Internal(error.to_string()))?;
@@ -205,7 +204,7 @@ pub async fn opaque_login_user_with_challenge(
     let login_session = service
         .start_login_with_control(identifier.into(), true, true, None, None)
         .await?;
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_ref().as_bytes())
             .map_err(|error| synctv_core::Error::Internal(error.to_string()))?;

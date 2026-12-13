@@ -2,16 +2,14 @@ use std::sync::Arc;
 
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
 use opaque_ke::ciphersuite::CipherSuite;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialFinalization, CredentialRequest,
     CredentialResponse, RegistrationRequest, RegistrationResponse, RegistrationUpload, ServerLogin,
     ServerLoginParameters, ServerRegistration, ServerSetup,
 };
-use rand_08::SeedableRng;
-use rand_chacha_08::ChaCha20Rng;
-use sha2_010::{Digest, Sha512};
+use rand::{SeedableRng, rngs::ChaCha20Rng};
+use sha2::{Digest, Sha512};
 
 use crate::{
     Error, Result,
@@ -50,7 +48,7 @@ impl OpaquePasswordService {
         credential_identifier: &[u8],
         password: &str,
     ) -> Result<OpaquePasswordRecord> {
-        let mut client_rng = OsRng;
+        let mut client_rng = rand::rng();
         let client_start = ClientRegistration::<SyncTvOpaqueCipherSuite>::start(
             &mut client_rng,
             password.as_bytes(),
@@ -123,7 +121,7 @@ impl OpaquePasswordService {
             "using an ephemeral OPAQUE server setup; password credentials created with this setup \
              will be invalid after process restart"
         );
-        let mut rng = OsRng;
+        let mut rng = rand::rng();
         Self::new(ServerSetup::new(&mut rng))
     }
 
@@ -202,7 +200,7 @@ impl OpaquePasswordService {
             })
             .transpose()?;
 
-        let mut rng = OsRng;
+        let mut rng = rand::rng();
         let server_start = ServerLogin::start(
             &mut rng,
             &self.server_setup,
@@ -238,7 +236,7 @@ impl OpaquePasswordService {
     }
 
     pub fn verify_password(&self, record: &OpaquePasswordRecord, password: &str) -> Result<bool> {
-        let mut client_rng = OsRng;
+        let mut client_rng = rand::rng();
         let client_start =
             ClientLogin::<SyncTvOpaqueCipherSuite>::start(&mut client_rng, password.as_bytes())
                 .map_err(|e| Error::Internal(format!("Failed to start OPAQUE login: {e}")))?;
@@ -252,7 +250,7 @@ impl OpaquePasswordService {
             ServerRegistration::<SyncTvOpaqueCipherSuite>::deserialize(&record.record)
                 .map_err(|e| Error::Internal(format!("Invalid stored OPAQUE record: {e}")))?;
 
-        let mut server_rng = OsRng;
+        let mut server_rng = rand::rng();
         let server_start = ServerLogin::start(
             &mut server_rng,
             &self.server_setup,
@@ -322,7 +320,7 @@ mod tests {
         record: &OpaquePasswordRecord,
         password: &str,
     ) -> bool {
-        let mut client_rng = OsRng;
+        let mut client_rng = rand::rng();
         let client_start = ok(
             ClientLogin::<SyncTvOpaqueCipherSuite>::start(&mut client_rng, password.as_bytes()),
             "client login start should succeed",
@@ -336,7 +334,7 @@ mod tests {
             "stored OPAQUE record should deserialize",
         );
 
-        let mut server_rng = OsRng;
+        let mut server_rng = rand::rng();
         let server_start = ServerLogin::start(
             &mut server_rng,
             &service.server_setup,
@@ -413,6 +411,21 @@ mod tests {
         ));
     }
 
+    /// Records are bound to the setup that a secret derives, so a library
+    /// upgrade that changes these bytes would lock out every OPAQUE user.
+    #[test]
+    fn derived_setup_matches_pinned_bytes() {
+        let service = OpaquePasswordService::derive_from_secret(b"stable-secret-32-bytes-minimum");
+
+        assert_eq!(
+            hex::encode(service.server_setup.serialize()),
+            "7f5d4a37cc6b5848c277fa110f3219c55a2b23ba66597fddabb3f60c7179ea51\
+             9edf5b86f49f045e910ef0d46e87ee3ac095c286a815aacf29025b37d36361bd\
+             b8c0327d35695291a20ee11e2d0f2d3eed1d70a3c06524a0eec944054ede0b0b\
+             2cc7f93e7f75694e54af9f148da6eb30bb2824970ec3aeb28c387942e7b5f459"
+        );
+    }
+
     #[test]
     fn different_setup_secret_cannot_use_existing_record() {
         let first = OpaquePasswordService::derive_from_secret(b"stable-secret-32-bytes-minimum");
@@ -431,7 +444,7 @@ mod tests {
         let credential_identifier = b"synctv:user:dave";
         let password = "client side opaque password";
 
-        let mut client_rng = OsRng;
+        let mut client_rng = rand::rng();
         let client_registration = ok(
             ClientRegistration::<SyncTvOpaqueCipherSuite>::start(
                 &mut client_rng,

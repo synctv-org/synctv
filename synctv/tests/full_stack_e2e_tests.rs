@@ -9,7 +9,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use futures_util::{SinkExt, StreamExt, stream};
 use opaque_ke::argon2::Argon2 as OpaqueArgon2Ksf;
 use opaque_ke::ciphersuite::CipherSuite;
-use opaque_ke::rand::rngs::OsRng;
 use opaque_ke::{
     ClientLogin, ClientLoginFinishParameters, ClientRegistration,
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -18,7 +17,7 @@ use prost::Message;
 use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::Value;
-use sha2_010::Sha512;
+use sha2::Sha512;
 use synctv::{
     Application, ApplicationBuildOptions, ApplicationPreboundListeners,
     app_config::{AppConfig as Config, ManagementTransport},
@@ -1337,7 +1336,7 @@ async fn opaque_grpc_register(
 ) -> synctv_proto::client::RegisterResponse {
     use synctv_proto::client::{FinishOpaqueRegistrationRequest, StartOpaqueRegistrationRequest};
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
             .expect("client OPAQUE registration start should succeed");
@@ -1394,7 +1393,7 @@ async fn opaque_grpc_login(
         .await
         .expect("gRPC login session start should succeed")
         .into_inner();
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
         .expect("client OPAQUE login start should succeed");
     let challenge = auth_client
@@ -1440,7 +1439,7 @@ async fn opaque_grpc_set_room_password(
         FinishRoomPasswordRegistrationRequest, StartRoomPasswordRegistrationRequest,
     };
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
             .expect("client room OPAQUE registration start should succeed");
@@ -1499,7 +1498,7 @@ async fn opaque_grpc_join_room(
 ) -> synctv_proto::client::JoinRoomResponse {
     use synctv_proto::client::{FinishRoomPasswordLoginRequest, StartRoomPasswordLoginRequest};
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
         .expect("client room OPAQUE login start should succeed");
     let mut start_request = tonic::Request::new(StartRoomPasswordLoginRequest {
@@ -1586,7 +1585,7 @@ async fn opaque_http_register(
     use synctv_proto::client::{FinishOpaqueRegistrationRequest, StartOpaqueRegistrationRequest};
 
     let client = test_http_client();
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start =
         ClientRegistration::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
             .expect("client OPAQUE registration start should succeed");
@@ -1678,7 +1677,7 @@ async fn opaque_http_login_token(
         .as_str()
         .expect("login session start should return login_session_id")
         .to_string();
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let client_start = ClientLogin::<TestOpaqueCipherSuite>::start(&mut rng, password.as_bytes())
         .expect("client OPAQUE login start should succeed");
     let start = post_json(

@@ -93,8 +93,7 @@ const MAX_CRITICAL_BUFFER: usize = 5_000;
 const CRITICAL_BUFFER_WARN_THRESHOLD: usize = 2_500;
 
 /// Warning threshold for normal buffer (80% of `MAX_RETRY_BUFFER`).
-const BUFFER_WARN_THRESHOLD: usize =
-    super::backpressure::retry_buffer_warn_threshold(MAX_RETRY_BUFFER);
+const BUFFER_WARN_THRESHOLD: usize = MAX_RETRY_BUFFER.saturating_mul(4) / 5;
 
 // Both admin and room events use the same channel naming scheme and are published
 // via PUBLISH + XADD in `publish_event()`. The subscription strategy differs:
@@ -110,8 +109,6 @@ const BUFFER_WARN_THRESHOLD: usize =
 // broadcast uniformly.
 
 use super::RealtimeEvent;
-use super::backpressure::BufferPressureState;
-use super::backpressure::PublishBackpressure;
 use super::dedup::{DedupKey, MessageDeduplicator};
 use super::room_hub::RoomLifecycleEvent;
 use super::runtime::RoomMessageRuntime;
@@ -424,16 +421,11 @@ impl RedisPubSub {
     /// # Returns
     /// A tuple of:
     /// - `mpsc::Sender<PublishRequest>` - Channel sender for publishing events
-    /// - `PublishBackpressure` - Handle for checking buffer pressure (backpressure signaling)
     /// - `JoinHandle<()>` - Task handle for awaiting shutdown
     pub async fn start(
         self: Arc<Self>,
         publish_channel_capacity: usize,
-    ) -> Result<(
-        mpsc::Sender<PublishRequest>,
-        PublishBackpressure,
-        tokio::task::JoinHandle<()>,
-    )> {
+    ) -> Result<(mpsc::Sender<PublishRequest>, tokio::task::JoinHandle<()>)> {
         // Create bounded channel for publishing events to prevent OOM under Redis outage
         let (publish_tx, mut publish_rx) =
             mpsc::channel::<PublishRequest>(publish_channel_capacity);
@@ -445,10 +437,6 @@ impl RedisPubSub {
         let cancel_publisher = self.cancel_token.clone();
         let room_stream_ttl_secs = self.room_stream_ttl_secs;
         let stream_max_length = self.stream_max_length;
-
-        // Create shared buffer pressure state for backpressure signaling
-        let buffer_pressure_state = BufferPressureState::new(MAX_RETRY_BUFFER);
-        let backpressure = PublishBackpressure::new(buffer_pressure_state.clone());
 
         // Spawn task to handle publishing with reconnection logic.
         // The handle is returned to the caller so shutdown() can await completion.
@@ -463,11 +451,6 @@ impl RedisPubSub {
             // pressure never evicts this buffer; confirmed requests fail back to the
             // durable outbox when the critical buffer itself is full.
             let mut critical_retry_buffer: VecDeque<PublishRequest> = VecDeque::new();
-            // Helper to update buffer pressure state
-            let update_pressure = |retry_len: usize, critical_len: usize| {
-                buffer_pressure_state.set_retry_size(retry_len);
-                buffer_pressure_state.set_critical_size(critical_len);
-            };
 
             loop {
                 let conn = match timeout(
@@ -521,7 +504,6 @@ impl RedisPubSub {
                 // CRITICAL EVENTS: Always retry first (highest priority)
                 if !critical_retry_buffer.is_empty() {
                     let critical_batch: Vec<_> = critical_retry_buffer.drain(..).collect();
-                    update_pressure(retry_buffer.len(), 0); // Critical buffer is empty during retry
                     info!(
                         critical_count = critical_batch.len(),
                         "Retrying critical events after reconnection"
@@ -541,7 +523,6 @@ impl RedisPubSub {
                             "Some critical events failed to retry, keeping in buffer"
                         );
                         critical_retry_buffer = failed.into();
-                        update_pressure(retry_buffer.len(), critical_retry_buffer.len());
                         let cancelled = tokio::select! {
                             () = cancel_publisher.cancelled() => true,
                             () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => false,
@@ -558,7 +539,6 @@ impl RedisPubSub {
                 // NORMAL EVENTS: Retry after critical events
                 if !retry_buffer.is_empty() {
                     let buffered = std::mem::take(&mut retry_buffer);
-                    update_pressure(0, critical_retry_buffer.len()); // Retry buffer is empty during retry
                     info!(
                         buffered_count = buffered.len(),
                         "Retrying buffered events after reconnection"
@@ -574,7 +554,6 @@ impl RedisPubSub {
                     .await;
                     if !failed.is_empty() {
                         retry_buffer = failed;
-                        update_pressure(retry_buffer.len(), critical_retry_buffer.len());
                         let cancelled = tokio::select! {
                             () = cancel_publisher.cancelled() => true,
                             () = tokio::time::sleep(Duration::from_secs(backoff_secs)) => false,
@@ -587,9 +566,6 @@ impl RedisPubSub {
                         continue;
                     }
                 }
-
-                // Buffers are empty after successful retries - update pressure
-                update_pressure(0, 0);
 
                 // Track whether this session was healthy (at least one event sent)
                 let mut session_healthy = false;
@@ -785,9 +761,6 @@ impl RedisPubSub {
                                         );
                                     }
                                 }
-
-                                // Update buffer pressure after draining
-                                update_pressure(retry_buffer.len(), critical_retry_buffer.len());
                                 break;
                             }
                         }
@@ -946,7 +919,7 @@ impl RedisPubSub {
             }
         }
 
-        Ok((publish_tx, backpressure, publisher_handle))
+        Ok((publish_tx, publisher_handle))
     }
 
     /// Run the subscriber task.
@@ -2215,7 +2188,7 @@ impl RealtimeMessageTransport for RedisPubSub {
         self: Arc<Self>,
         publish_channel_capacity: usize,
     ) -> crate::error::Result<RealtimeMessageTransportRuntime> {
-        let (publish_tx, _backpressure, publisher_handle) =
+        let (publish_tx, publisher_handle) =
             RedisPubSub::start(self, publish_channel_capacity).await?;
         Ok(RealtimeMessageTransportRuntime {
             publish_tx,

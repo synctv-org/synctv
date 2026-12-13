@@ -822,6 +822,14 @@ mod tests {
             stop_count: AtomicUsize::new(0),
         });
         stream.lifecycle().set_running();
+        // Idle time is counted in whole wall-clock seconds, so a stream that was
+        // just created counts as idle only once the clock reaches the next
+        // second. Age it here instead of racing that boundary against the
+        // timeout below.
+        stream.lifecycle().last_active_secs.store(
+            crate::util::unix_now_secs().saturating_sub(10),
+            Ordering::Release,
+        );
 
         let cleanup_count = Arc::new(AtomicUsize::new(0));
         let cleanup_count_for_task = Arc::clone(&cleanup_count);

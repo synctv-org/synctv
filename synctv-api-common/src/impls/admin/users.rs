@@ -76,9 +76,16 @@ impl AdminApiImpl {
         // Elevated roles are root-conferred, matching every other admin-granting
         // path (update_user_role, add_admin, password reset): a non-root admin
         // may only create ordinary users.
-        if role.is_some_and(|r| r.is_admin_or_above()) && caller_role != UserRole::Root {
+        if let Some(new_role) = role
+            && !caller_role.can_manage(&new_role)
+        {
             return Err(ApiError::Authorization(
-                "Only root users can create admin or root users".to_string(),
+                if new_role.is_admin_or_above() {
+                    "Only root users can create admin or root users"
+                } else {
+                    "Only admin users can create users"
+                }
+                .to_string(),
             ));
         }
 
@@ -490,25 +497,27 @@ impl AdminApiImpl {
 
         let new_role = crate::impls::client::proto_role_to_user_role(req.role)?;
 
-        if new_role == UserRole::Root && caller_role != UserRole::Root {
+        // The caller has to be allowed to manage both the account's current
+        // role and the role it receives. `UserRole::can_manage` carries the
+        // verified hierarchy.
+        if matches!(new_role, UserRole::Root) && !caller_role.can_manage(&new_role) {
             return Err(ApiError::Authorization(
                 "Only root users can promote to root".to_string(),
             ));
         }
 
-        if user.role == UserRole::Root && caller_role != UserRole::Root {
+        if !caller_role.can_manage(&user.role) {
             return Err(ApiError::Authorization(
-                "Only root users can change root user roles".to_string(),
+                match user.role {
+                    UserRole::Root => "Only root users can change root user roles",
+                    UserRole::Admin => "Only root users can change admin user roles",
+                    UserRole::User => "Only admin users can change user roles",
+                }
+                .to_string(),
             ));
         }
 
-        if user.role == UserRole::Admin && caller_role != UserRole::Root {
-            return Err(ApiError::Authorization(
-                "Only root users can change admin user roles".to_string(),
-            ));
-        }
-
-        if new_role == UserRole::Admin && caller_role != UserRole::Root {
+        if matches!(new_role, UserRole::Admin) && !caller_role.can_manage(&new_role) {
             return Err(ApiError::Authorization(
                 "Only root users can promote to admin".to_string(),
             ));
@@ -556,15 +565,14 @@ impl AdminApiImpl {
             .await
             .map_err(Self::map_target_user_lookup_error)?;
 
-        if target_user.role == UserRole::Root && caller_role != UserRole::Root {
+        if !caller_role.can_manage(&target_user.role) {
             return Err(ApiError::Authorization(
-                "Only root users can reset root user passwords".to_string(),
-            ));
-        }
-
-        if target_user.role == UserRole::Admin && caller_role != UserRole::Root {
-            return Err(ApiError::Authorization(
-                "Only root users can reset admin user passwords".to_string(),
+                match target_user.role {
+                    UserRole::Root => "Only root users can reset root user passwords",
+                    UserRole::Admin => "Only root users can reset admin user passwords",
+                    UserRole::User => "Only admin users can reset user passwords",
+                }
+                .to_string(),
             ));
         }
 

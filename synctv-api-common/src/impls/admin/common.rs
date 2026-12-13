@@ -113,20 +113,20 @@ pub(in crate::impls::admin) fn normalize_non_empty_filter(value: &str) -> Option
     (!trimmed.is_empty()).then_some(trimmed.to_string())
 }
 
+/// Reject the action unless `caller_role` may manage an account holding
+/// `target_role`. The decision is `UserRole::can_manage`, which carries a
+/// verified contract: root manages every role and an admin only ordinary users.
 pub(in crate::impls::admin) fn check_role_hierarchy(
     caller_role: UserRole,
     target_role: UserRole,
     action: &str,
 ) -> Result<(), ApiError> {
-    if target_role == UserRole::Root && caller_role != UserRole::Root {
-        return Err(ApiError::Authorization(format!(
-            "Only root users can {action} root users"
-        )));
+    if caller_role.can_manage(&target_role) {
+        return Ok(());
     }
-    if target_role == UserRole::Admin && caller_role != UserRole::Root {
-        return Err(ApiError::Authorization(format!(
-            "Only root users can {action} admin users"
-        )));
-    }
-    Ok(())
+    Err(ApiError::Authorization(match target_role {
+        UserRole::Root => format!("Only root users can {action} root users"),
+        UserRole::Admin => format!("Only root users can {action} admin users"),
+        UserRole::User => format!("Only admin users can {action} users"),
+    }))
 }

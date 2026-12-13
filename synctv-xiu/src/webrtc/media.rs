@@ -22,6 +22,8 @@ const H264_NAL_TYPE_MASK: u8 = 0x1f;
 const H264_NAL_IDR: u8 = 5;
 const H264_NAL_SPS: u8 = 7;
 const H264_NAL_PPS: u8 = 8;
+const H264_NAL_FUA: u8 = 28;
+const FUA_START: u8 = 0x80;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MediaConversionError {
@@ -170,6 +172,35 @@ fn avc_access_unit(nalus: &[Bytes]) -> Result<Bytes, MediaConversionError> {
     ))
 }
 
+/// Where a packet sits in the fragmented NAL unit it carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FragmentPosition {
+    /// The packet carries no fragment of a fragmented NAL unit.
+    Whole,
+    /// The first fragment of a fragmented NAL unit.
+    Start,
+    /// A following fragment of a fragmented NAL unit.
+    Continuation,
+}
+
+fn fragment_position(payload: &[u8]) -> FragmentPosition {
+    match payload {
+        [indicator, header, ..] if indicator & H264_NAL_TYPE_MASK == H264_NAL_FUA => {
+            if header & FUA_START != 0 {
+                FragmentPosition::Start
+            } else {
+                FragmentPosition::Continuation
+            }
+        }
+        _ => FragmentPosition::Whole,
+    }
+}
+
+/// Whether `sequence` lies at least two packets ahead of `last`, so that packets went missing.
+fn sequence_jumped_ahead(last: Option<u16>, sequence: u16) -> bool {
+    last.is_some_and(|last| (2..0x8000).contains(&sequence.wrapping_sub(last)))
+}
+
 #[derive(Default)]
 pub(crate) struct VideoFrameEncoder {
     depacketizer: H264Packet,
@@ -179,6 +210,9 @@ pub(crate) struct VideoFrameEncoder {
     sps: Option<Bytes>,
     pps: Option<Bytes>,
     emitted_parameter_sets: Option<(Bytes, Bytes)>,
+    last_sequence: Option<u16>,
+    /// A fragment of the NAL unit being assembled went missing; the rest of it is skipped.
+    skipping_fragment: bool,
 }
 
 impl VideoFrameEncoder {
@@ -217,6 +251,19 @@ impl VideoFrameEncoder {
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
         self.depacketizer.is_avc = true;
         let mut frames = Vec::new();
+        let position = fragment_position(&packet.payload);
+        let jumped_ahead = sequence_jumped_ahead(self.last_sequence, packet.header.sequence_number);
+        if position == FragmentPosition::Continuation && jumped_ahead {
+            // What is left of a NAL unit that lost a fragment cannot be decoded.
+            self.skipping_fragment = true;
+            self.depacketizer = H264Packet::default();
+        } else if position != FragmentPosition::Continuation {
+            self.skipping_fragment = false;
+        }
+        self.last_sequence = Some(packet.header.sequence_number);
+        if self.skipping_fragment {
+            return Ok(frames);
+        }
         if self
             .access_unit_timestamp
             .is_some_and(|timestamp| timestamp != packet.header.timestamp)
@@ -481,6 +528,114 @@ mod tests {
 
         assert!(raw_timestamps.iter().any(|timestamp| *timestamp >= 1_000));
         assert!(raw_timestamps.windows(2).all(|pair| pair[0] <= pair[1]));
+        Ok(())
+    }
+
+    fn video_packet(sequence: u16, timestamp: u32, marker: bool, payload: &[u8]) -> Packet {
+        Packet {
+            header: rtc::rtp::header::Header {
+                sequence_number: sequence,
+                timestamp,
+                marker,
+                ..Default::default()
+            },
+            payload: Bytes::copy_from_slice(payload),
+        }
+    }
+
+    /// One fragment of an IDR slice carried in a FU-A packet.
+    fn fragment(
+        sequence: u16,
+        timestamp: u32,
+        start: bool,
+        end: bool,
+        marker: bool,
+        data: &[u8],
+    ) -> Packet {
+        let fu_header = H264_NAL_IDR | (u8::from(start) << 7) | (u8::from(end) << 6);
+        let mut payload = vec![0x7c, fu_header];
+        payload.extend_from_slice(data);
+        video_packet(sequence, timestamp, marker, &payload)
+    }
+
+    /// The length-prefixed NAL units of the video frames.
+    fn video_nalus(frames: &[FrameData]) -> Vec<&[u8]> {
+        frames
+            .iter()
+            .filter_map(|frame| match frame {
+                FrameData::Video { data, .. }
+                    if data.get(1).copied() == Some(avc_packet_type::AVC_NALU) =>
+                {
+                    Some(&data[5..])
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_nalu_that_lost_a_fragment_is_dropped_as_a_whole() -> Result<(), MediaConversionError> {
+        let mut encoder = VideoFrameEncoder::default();
+        // One NAL unit in three fragments, the middle one lost on the way.
+        encoder.push(&fragment(100, 9_000, true, false, false, &[0xaa]))?;
+        let frames = [
+            encoder.push(&fragment(102, 9_000, false, false, false, &[0xbb]))?,
+            encoder.push(&fragment(103, 9_000, false, true, true, &[0xcc]))?,
+        ]
+        .concat();
+        assert!(video_nalus(&frames).is_empty());
+
+        // The NAL unit that follows is assembled again.
+        let frames = [
+            encoder.push(&fragment(104, 12_000, true, false, false, &[0x11]))?,
+            encoder.push(&fragment(105, 12_000, false, false, false, &[0x22]))?,
+            encoder.push(&fragment(106, 12_000, false, true, true, &[0x33]))?,
+        ]
+        .concat();
+        assert_eq!(
+            video_nalus(&frames),
+            [&[0, 0, 0, 4, 0x65, 0x11, 0x22, 0x33][..]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_fragment_does_not_revive_a_dropped_nalu() -> Result<(), MediaConversionError> {
+        let mut encoder = VideoFrameEncoder::default();
+        encoder.push(&fragment(100, 9_000, true, false, false, &[0xaa]))?;
+        encoder.push(&fragment(102, 9_000, false, false, false, &[0xbb]))?;
+        // The publisher answers the loss report after the gap was seen.
+        let frames = [
+            encoder.push(&fragment(101, 9_000, false, false, false, &[0xab]))?,
+            encoder.push(&fragment(103, 9_000, false, true, true, &[0xcc]))?,
+        ]
+        .concat();
+        assert!(video_nalus(&frames).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_nalu_is_kept_when_its_sequence_numbers_wrap() -> Result<(), MediaConversionError> {
+        let mut encoder = VideoFrameEncoder::default();
+        let frames = [
+            encoder.push(&fragment(u16::MAX - 1, 9_000, true, false, false, &[0xaa]))?,
+            encoder.push(&fragment(u16::MAX, 9_000, false, false, false, &[0xbb]))?,
+            encoder.push(&fragment(0, 9_000, false, true, true, &[0xcc]))?,
+        ]
+        .concat();
+        assert_eq!(
+            video_nalus(&frames),
+            [&[0, 0, 0, 4, 0x65, 0xaa, 0xbb, 0xcc][..]]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_between_access_units_keeps_the_next_nalu() -> Result<(), MediaConversionError> {
+        let mut encoder = VideoFrameEncoder::default();
+        encoder.push(&video_packet(10, 9_000, true, &[0x65, 0xaa, 0x01]))?;
+        let frames = encoder.push(&video_packet(20, 12_000, true, &[0x65, 0xbb, 0x02]))?;
+        assert_eq!(video_nalus(&frames), [&[0, 0, 0, 3, 0x65, 0xbb, 0x02][..]]);
         Ok(())
     }
 }

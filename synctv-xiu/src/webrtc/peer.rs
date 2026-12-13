@@ -4,8 +4,12 @@ use bytes::Bytes;
 use rtc::{
     interceptor::Registry,
     media_stream::MediaStreamTrack,
-    peer_connection::configuration::{
-        interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+    peer_connection::{
+        configuration::{
+            interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
+            setting_engine::SettingEngineBuilder,
+        },
+        transport::RTCDtlsRole,
     },
     rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
     rtp::packet::Packet,
@@ -456,6 +460,7 @@ async fn create_peer_connection(
     config: &WebRtcConfig,
     cancel_token: CancellationToken,
     remote_track_handler: Option<RemoteTrackHandler>,
+    answering_dtls_role: RTCDtlsRole,
 ) -> Result<ManagedPeer, WebRtcError> {
     synctv_common::install_process_crypto_provider();
     let mut media_engine = MediaEngine::default();
@@ -470,17 +475,22 @@ async fn create_peer_connection(
         connection_state: connection_state_tx,
         remote_track_handler,
     });
-    let connection = Box::pin(
-        PeerConnectionBuilder::new()
-            .with_configuration(peer_configuration(config))
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .with_handler(handler)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
-            .build(),
-    )
-    .await
-    .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
+    let mut builder = PeerConnectionBuilder::new()
+        .with_configuration(peer_configuration(config))
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .with_handler(handler)
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()]);
+    if answering_dtls_role != RTCDtlsRole::Unspecified {
+        builder = builder.with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_answering_dtls_role(answering_dtls_role)
+                .build(),
+        );
+    }
+    let connection = Box::pin(builder.build())
+        .await
+        .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
     let connection: Arc<dyn PeerConnection> = Arc::new(connection);
     Ok(ManagedPeer {
         connection,
@@ -615,6 +625,7 @@ pub async fn create_whep_client_session(
         config,
         cancel_token.clone(),
         Some(remote_track_handler),
+        RTCDtlsRole::Unspecified,
     ))
     .await?;
     frame_sender
@@ -787,7 +798,11 @@ fn spawn_track_reader(
                         "dropping incoming WebRTC RTP packet because StreamHub is backpressured"
                     );
                 }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    // StreamHub stopped reading the stream, so the session is over.
+                    cancel_token.cancel();
+                    break;
+                }
             }
             let frames = match frame_encoder.push(&rtp_packet) {
                 Ok(frames) => frames,
@@ -814,6 +829,23 @@ fn spawn_track_reader(
     });
 }
 
+/// The DTLS role to answer a WHIP offer with. RFC 5763 section 7.1 requires `passive` in
+/// answer to an offer of `active`; every other offer leaves the role at the library default.
+/// The role of an offer is the `setup` attribute of its first media description that has one.
+fn whip_answering_dtls_role(offer: &SessionDescription) -> RTCDtlsRole {
+    let setup = offer
+        .media_descriptions
+        .iter()
+        .flat_map(|media| &media.attributes)
+        .find(|attribute| attribute.key == "setup")
+        .and_then(|attribute| attribute.value.as_deref());
+    if setup == Some("active") {
+        RTCDtlsRole::Server
+    } else {
+        RTCDtlsRole::Unspecified
+    }
+}
+
 pub async fn create_whip_session(
     offer_sdp: &str,
     frame_sender: FrameDataSender,
@@ -821,7 +853,8 @@ pub async fn create_whip_session(
     media_mode: RtmpStreamMode,
     config: &WebRtcConfig,
 ) -> Result<PeerSession, WebRtcError> {
-    let offer_sdp = validate_whip_offer(offer_sdp, config, media_mode)?.to_string();
+    let offer = validate_whip_offer(offer_sdp, config, media_mode)?;
+    let offer_sdp = offer.to_string();
     let cancel_token = CancellationToken::new();
     let remote_track_handler = bridge_remote_track_handler(
         frame_sender.clone(),
@@ -833,6 +866,7 @@ pub async fn create_whip_session(
         config,
         cancel_token.clone(),
         Some(remote_track_handler),
+        whip_answering_dtls_role(&offer),
     ))
     .await?;
     frame_sender
@@ -965,7 +999,13 @@ pub async fn create_whep_session(
 ) -> Result<PeerSession, WebRtcError> {
     let offer_sdp = validate_offer(offer_sdp, config)?.to_string();
     let cancel_token = CancellationToken::new();
-    let peer = Box::pin(create_peer_connection(config, cancel_token.clone(), None)).await?;
+    let peer = Box::pin(create_peer_connection(
+        config,
+        cancel_token.clone(),
+        None,
+        RTCDtlsRole::Unspecified,
+    ))
+    .await?;
 
     let (audio_track, audio_ssrc) = outgoing_track(RtpCodecKind::Audio);
     let (video_track, video_ssrc) = outgoing_track(RtpCodecKind::Video);
@@ -1368,12 +1408,19 @@ a=rtpmap:111 opus/48000/2\r\n";
     #[tokio::test]
     async fn peer_factory_delivers_h264_track() -> Result<()> {
         let config = WebRtcConfig::default();
-        let sender = create_peer_connection(&config, CancellationToken::new(), None).await?;
+        let sender = create_peer_connection(
+            &config,
+            CancellationToken::new(),
+            None,
+            RTCDtlsRole::Unspecified,
+        )
+        .await?;
         let (packet_sender, mut packet_receiver) = mpsc::channel(1);
         let receiver = create_peer_connection(
             &config,
             CancellationToken::new(),
             Some(packet_collector(packet_sender, None)),
+            RTCDtlsRole::Unspecified,
         )
         .await?;
         let (track, ssrc, payload_type) = sample_track(RtpCodecKind::Video)?;
@@ -1444,7 +1491,13 @@ a=rtpmap:111 opus/48000/2\r\n";
             }
         });
 
-        let publisher = create_peer_connection(&config, CancellationToken::new(), None).await?;
+        let publisher = create_peer_connection(
+            &config,
+            CancellationToken::new(),
+            None,
+            RTCDtlsRole::Unspecified,
+        )
+        .await?;
         let (publisher_track, publisher_ssrc, publisher_payload_type) =
             sample_track(RtpCodecKind::Video)?;
         let (publisher_audio_track, _, _) = sample_track(RtpCodecKind::Audio)?;
@@ -1492,6 +1545,7 @@ a=rtpmap:111 opus/48000/2\r\n";
                 viewer_packet_sender,
                 Some(RtpCodecKind::Video),
             )),
+            RTCDtlsRole::Unspecified,
         )
         .await?;
         for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
@@ -1566,6 +1620,127 @@ a=rtpmap:111 opus/48000/2\r\n";
         whep.close().await?;
         whip.close().await?;
         viewer.connection.close().await?;
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    /// A publisher that offers one send-only video track, with its gathered offer.
+    async fn video_publisher_offer(
+        config: &WebRtcConfig,
+    ) -> Result<(ManagedPeer, Arc<TrackLocalStaticSample>, u32, u8, String)> {
+        let publisher = create_peer_connection(
+            config,
+            CancellationToken::new(),
+            None,
+            RTCDtlsRole::Unspecified,
+        )
+        .await?;
+        let (track, ssrc, payload_type) = sample_track(RtpCodecKind::Video)?;
+        publisher
+            .connection
+            .add_transceiver_from_track(
+                Arc::clone(&track) as Arc<dyn TrackLocal>,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let offer = publisher.connection.create_offer(None).await?;
+        let offer = gather_local_description(&publisher, offer, config).await?;
+        Ok((publisher, track, ssrc, payload_type, offer))
+    }
+
+    #[tokio::test]
+    async fn whip_answer_takes_the_dtls_role_opposite_to_the_offer() -> Result<()> {
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (publisher, _, _, _, offer) = video_publisher_offer(&config).await?;
+
+        for (offer_setup, answer_setup) in [
+            ("actpass", "a=setup:active"),
+            ("passive", "a=setup:active"),
+            ("active", "a=setup:passive"),
+        ] {
+            let offer = offer.replace("a=setup:actpass", &format!("a=setup:{offer_setup}"));
+            let (frame_sender, _frame_receiver) = mpsc::channel(16);
+            let (packet_sender, _packet_receiver) = mpsc::channel(16);
+            let whip = create_whip_session(
+                &offer,
+                FrameDataSender::bounded(frame_sender),
+                packet_sender,
+                RtmpStreamMode::Default,
+                &config,
+            )
+            .await?;
+            let setups: Vec<&str> = whip
+                .answer_sdp
+                .lines()
+                .filter(|line| line.starts_with("a=setup:"))
+                .collect();
+            assert_eq!(setups, [answer_setup], "offer a=setup:{offer_setup}");
+            whip.close().await?;
+        }
+
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whip_session_ends_when_streamhub_stops_reading_packets() -> Result<()> {
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (publisher, track, ssrc, payload_type, offer) = video_publisher_offer(&config).await?;
+        let (frame_sender, _frame_receiver) = mpsc::channel(16);
+        let (packet_sender, packet_receiver) = mpsc::channel(16);
+        drop(packet_receiver);
+        let whip = create_whip_session(
+            &offer,
+            FrameDataSender::bounded(frame_sender),
+            packet_sender,
+            RtmpStreamMode::Default,
+            &config,
+        )
+        .await?;
+        publisher
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whip.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&publisher, Duration::from_secs(5)).await?;
+
+        let token = whip.cancellation_token();
+        let publish_until_the_session_ends = async {
+            while !token.is_cancelled() {
+                track
+                    .write_sample(
+                        ssrc,
+                        payload_type,
+                        &Sample {
+                            data: Bytes::from_static(&[0x65, 0x88, 0x84, 0x21]),
+                            duration: Duration::from_millis(33),
+                            ..Sample::new(Instant::now())
+                        },
+                        &[],
+                    )
+                    .await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(10), publish_until_the_session_ends)
+            .await
+            .map_err(|_| {
+                anyhow!("WHIP session stayed open after StreamHub dropped its stream")
+            })??;
+        assert!(token.is_cancelled());
+
+        whip.close().await?;
         publisher.connection.close().await?;
         Ok(())
     }

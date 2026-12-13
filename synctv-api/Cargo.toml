@@ -45,7 +45,6 @@ synctv-api-grpc = { workspace = true, default-features = false }
 workspace = true
 
 [dev-dependencies]
-wiremock.workspace = true
 serde_urlencoded.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 tower = { workspace = true, features = ["util"] }
@@ -54,7 +53,6 @@ futures.workspace = true
 synctv-proto = { workspace = true, default-features = false, features = ["main", "providers", "playback-provider"] }
 synctv-core = { workspace = true, default-features = false, features = ["test-support"] }
 synctv-core-testing.workspace = true
-synctv-cluster = { workspace = true, default-features = false }
 synctv-realtime = { workspace = true, default-features = false }
 serde_json.workspace = true
 chrono.workspace = true
@@ -73,4 +71,3 @@ rand.workspace = true
 sha2.workspace = true
 serde.workspace = true
 synctv-proxy = { workspace = true, default-features = false }
-reqwest.workspace = true

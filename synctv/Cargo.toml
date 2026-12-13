@@ -154,7 +154,6 @@ dotenvy.workspace = true
 hostname.workspace = true
 humantime.workspace = true
 ipnet.workspace = true
-parking_lot.workspace = true
 percent-encoding.workspace = true
 serde_json.workspace = true
 serde_ignored.workspace = true
@@ -167,7 +166,6 @@ reqwest.workspace = true
 
 # Logging
 tracing.workspace = true
-tracing-subscriber.workspace = true
 tower.workspace = true
 hyper-util.workspace = true
 tokio-rustls.workspace = true
@@ -185,7 +183,6 @@ synctv-core-testing = { workspace = true, features = ["streaming"] }
 base64.workspace = true
 tonic-health.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-futures.workspace = true
 futures-util.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
@@ -195,7 +192,6 @@ time.workspace = true
 wtransport.workspace = true
 synctv-quic = { workspace = true, features = ["test-support"] }
 prost.workspace = true
-jsonwebtoken.workspace = true
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
 tokio-stream.workspace = true

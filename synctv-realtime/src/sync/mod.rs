@@ -1,4 +1,3 @@
-mod backpressure;
 mod connection_manager;
 mod dedup;
 mod events;
@@ -13,7 +12,6 @@ use std::sync::Arc;
 
 use synctv_core::RedisCoordinationRuntime;
 
-pub use backpressure::{BufferPressure, PublishBackpressure};
 pub use connection_manager::{
     ConnectionInfo, ConnectionLimits, ConnectionLimitsOptions, ConnectionManager,
     ConnectionMetrics, ConnectionReservationError, DisconnectSignal, RoomDisconnectReason,

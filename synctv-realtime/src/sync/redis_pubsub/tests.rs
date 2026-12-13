@@ -446,8 +446,8 @@ async fn test_pubsub_integration() -> TestResult {
         .stream_max_length(DEFAULT_MAX_STREAM_LENGTH),
     )?);
 
-    let (publish_tx1, _backpressure1, _) = pubsub1.start(10_000).await?;
-    let (_publish_tx2, _backpressure2, _) = pubsub2.start(10_000).await?;
+    let (publish_tx1, _) = pubsub1.start(10_000).await?;
+    let (_publish_tx2, _) = pubsub2.start(10_000).await?;
 
     // Wait for subscriber loops to be ready and lifecycle subscriptions established.
     // The subscriber tasks need to: connect to Redis, subscribe to admin pattern,
@@ -707,8 +707,8 @@ async fn test_pending_subscriptions_recovered_on_reconnect() -> TestResult {
         .stream_max_length(DEFAULT_MAX_STREAM_LENGTH),
     )?);
 
-    let (publish_tx1, _backpressure1, _) = pubsub1.start(10_000).await?;
-    let (_publish_tx2, _backpressure2, _) = pubsub2.start(10_000).await?;
+    let (publish_tx1, _) = pubsub1.start(10_000).await?;
+    let (_publish_tx2, _) = pubsub2.start(10_000).await?;
 
     // Wait for subscriber loops to be ready. Keep a small initial pause, but
     // rely on eventual publish+receive retries below instead of fixed sleeps.

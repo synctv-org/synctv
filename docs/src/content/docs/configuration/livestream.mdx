@@ -366,6 +366,12 @@ managed live Provider 的媒体 source config 也支持相同的 `mode` 字段�
 
 如果服务器已经有其他 RTMP 服务占用 1935，可以改成别的端口。
 
+RTMP 推流支持 H.264、H.265、AV1 视频和 AAC、Opus 音频。H.264 和 H.265 走传统 RTMP 或 Enhanced RTMP，取决于推流端使用哪一种，AAC 两种都可以；Opus 和 AV1 只走 Enhanced RTMP，FFmpeg 7.1 及以上版本在服务端声明支持后会使用它，不支持 Enhanced RTMP 的推流端照旧推 H.264 或 H.265 加 AAC。
+
+Opus 音频会转为 AAC 下发，观看端不需要支持在 FLV 里读 Opus 就能听到声音。
+
+AV1 的 HLS 播放不依赖播放器是否支持 Enhanced RTMP：SyncTV 以 fMP4 分片下发（`.mp4` 分片，前面是播放列表里 `EXT-X-MAP` 指向的初始化段），能解码 AV1 的播放器都可以播放。HTTP-FLV 和 RTMP 播放则按 Enhanced RTMP 的原始格式下发，需要播放器支持。
+
 ## `livestream.public_rtmp_host`
 
 默认值为空。
@@ -448,6 +454,8 @@ GOP 是视频编码中的一组帧。GOP 缓存可以让新连接的观众更快
 不建议随意调大。除非你明确知道上游会产生更大的合法 tag。
 
 ## HLS 配置
+
+H.264 和 H.265 的流以 MPEG-TS 分片（`.ts`）下发；视频为 AV1 的流以 fMP4 分片下发：`.mp4` 分片跟在播放列表用 `EXT-X-MAP` 声明的初始化段之后。两种分片都在关键帧处切分，共用相同的存储、保留策略和集群代理。
 
 ### `livestream.hls_storage.type`
 

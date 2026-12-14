@@ -365,6 +365,12 @@ This setting controls which media types enter StreamHub. Playback continues thro
 
 Change the port if another RTMP service already uses 1935.
 
+RTMP publishing takes H.264, H.265, and AV1 video with AAC or Opus audio. H.264 and H.265 arrive over classic RTMP or Enhanced RTMP, whichever the publisher speaks, and AAC over either; Opus and AV1 arrive over Enhanced RTMP only, which FFmpeg 7.1 and newer use once the server offers it, while a publisher without that support keeps sending H.264 or H.265 with AAC as before.
+
+Opus audio goes on as AAC, so every viewer gets sound without a player that reads Opus in FLV.
+
+AV1 plays over HLS in every player that decodes AV1: SyncTV delivers it as fragmented MP4 (`.mp4` segments after an initialization segment named in the playlist). HTTP-FLV and RTMP playback carry AV1 in its Enhanced RTMP form, which needs a player that reads it.
+
 `livestream.public_rtmp_host` default: empty.
 
 Set it in production when the address returned to streamers must be a public domain, LoadBalancer address, or node public address instead of a local bind address:
@@ -412,6 +418,8 @@ Backoff grows over time to avoid hammering unstable upstream sources.
 This prevents abnormal streams from forcing excessive memory allocation. Do not increase it unless you know the upstream emits larger valid FLV tags.
 
 ## HLS
+
+H.264 and H.265 streams go out as MPEG-TS segments (`.ts`). A stream with AV1 video goes out as fragmented MP4: `.mp4` segments that follow an initialization segment the playlist names with `EXT-X-MAP`. Both kinds cut at key frames and share the same storage, retention, and cluster proxying.
 
 `livestream.hls_storage.type` default: `memory`.
 

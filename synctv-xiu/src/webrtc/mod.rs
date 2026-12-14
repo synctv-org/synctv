@@ -5,7 +5,7 @@
 //! transfer to and from `StreamHub`.
 
 mod bridge;
-mod media;
+pub(crate) mod media;
 mod packetizer;
 mod peer;
 

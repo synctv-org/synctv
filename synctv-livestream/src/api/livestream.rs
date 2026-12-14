@@ -16,7 +16,7 @@ use bytes::Bytes;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use synctv_common::ssrf::SsrfGuard;
-use synctv_xiu::hls::remuxer::StreamRegistry as HlsStreamRegistry;
+use synctv_xiu::hls::{HlsPart, remuxer::StreamRegistry as HlsStreamRegistry};
 use synctv_xiu::httpflv::HttpFlvSession;
 use synctv_xiu::streamhub::{
     define::{StreamHubEvent, StreamHubEventSender},
@@ -1143,7 +1143,7 @@ impl HlsStreamingApi {
         url_generator: F,
     ) -> Result<Option<String>>
     where
-        F: Fn(&str) -> String,
+        F: Fn(&str, HlsPart) -> String,
     {
         let _rung_guard = infrastructure.attach_rung_viewer_for_stream_key(room_id, media_id);
         let _activity_guard = infrastructure
@@ -1168,7 +1168,9 @@ impl HlsStreamingApi {
                 .validate_cluster_address()
                 .map_err(|e| anyhow::anyhow!("Cannot proxy HLS for {room_id}/{media_id}: {e}"))?;
 
-            let sample_url = url_generator("__PLACEHOLDER__");
+            // The node that holds the stream hands the extension of the
+            // parts to the suffix when the stream is not MPEG-TS.
+            let sample_url = url_generator("__PLACEHOLDER__", HlsPart::TsSegment);
             let (segment_url_base, segment_url_suffix) =
                 sample_url.rsplit_once("__PLACEHOLDER__").map_or_else(
                     || (String::new(), String::new()),
@@ -1212,7 +1214,7 @@ impl HlsStreamingApi {
         url_generator: F,
     ) -> Option<String>
     where
-        F: Fn(&str) -> String,
+        F: Fn(&str, HlsPart) -> String,
     {
         if let Some(hls_registry) = &infrastructure.hls_stream_registry {
             let stream_state = find_hls_generation_state(
@@ -1242,7 +1244,7 @@ impl HlsStreamingApi {
             room_id,
             media_id,
             generation_id,
-            |ts_name| format!("{segment_url_base}{ts_name}.ts"),
+            |name, part| format!("{segment_url_base}{name}.{}", part.extension()),
         )
         .await
     }
@@ -1535,6 +1537,7 @@ mod tests {
                     started_at_ms: 0,
                     ts_name: "ready-segment".to_string(),
                     discontinuity: false,
+                    init_segment: None,
                 });
         });
 
@@ -1742,6 +1745,7 @@ mod tests {
             started_at_ms: 0,
             ts_name: "segment001".to_string(),
             discontinuity: false,
+            init_segment: None,
         });
         playlist.mark_ended();
         let hls_registry = Arc::new(dashmap::DashMap::new());
@@ -1883,6 +1887,7 @@ mod tests {
             started_at_ms: 0,
             ts_name: "segment001".to_string(),
             discontinuity: false,
+            init_segment: None,
         });
         let hls_registry = Arc::new(dashmap::DashMap::new());
         hls_registry.insert(
@@ -1924,7 +1929,14 @@ mod tests {
             "room-activity",
             "media-activity",
             &active_generation.generation_id,
-            |segment| format!("/segments/{}/{segment}.ts", active_generation.generation_id),
+            |segment, part| {
+                format!(
+                    "/segments/{}/{}{}",
+                    active_generation.generation_id,
+                    segment,
+                    part.extension()
+                )
+            },
         )
         .await?
         .ok_or_else(|| test_error("active external stream should expose a playlist"))?;

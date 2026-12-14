@@ -364,7 +364,7 @@ impl RtpBridge {
     }
 
     fn convert_video(self: &Arc<Self>, converter: &mut Converter, timestamp: u32, data: &Bytes) {
-        let mut reader = BytesReader::new(BytesMut::from(&data[..data.len().min(5)]));
+        let mut reader = BytesReader::new(BytesMut::from(&data[..data.len().min(8)]));
         let Ok(header) = VideoTagHeader::unmarshal(&mut reader) else {
             return;
         };
@@ -376,7 +376,7 @@ impl RtpBridge {
                 return;
             }
         };
-        let Some(payload) = data.get(5..) else {
+        let Some(payload) = data.get(header.header_len()..) else {
             return;
         };
         if header.avc_packet_type == avc_packet_type::AVC_SEQHDR {

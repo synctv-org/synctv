@@ -134,10 +134,12 @@ impl FlvVideoTagDemuxer {
                 }
                 _ => {}
             }
+        } else if tag_header.codec_id == AvcCodecId::AV1 as u8 {
+            // AV1 has no place in an MPEG-TS stream; it is muxed elsewhere.
         } else {
             tracing::warn!(
                 codec_id = tag_header.codec_id,
-                "Unsupported video codec; only H.264 and H.265/HEVC are supported, dropping frame"
+                "Unsupported video codec; only H.264, H.265/HEVC and AV1 are supported, dropping frame"
             );
         }
 
@@ -148,6 +150,8 @@ impl FlvVideoTagDemuxer {
 #[derive(Default)]
 pub struct FlvAudioTagDemuxer {
     aac_processor: Mpeg4AacProcessor,
+    /// The sound format the demuxer last reported that it passes over.
+    passed_over: Option<u8>,
 }
 
 impl FlvAudioTagDemuxer {
@@ -155,6 +159,7 @@ impl FlvAudioTagDemuxer {
     pub fn new() -> Self {
         Self {
             aac_processor: Mpeg4AacProcessor::new(),
+            passed_over: None,
         }
     }
 
@@ -192,10 +197,12 @@ impl FlvAudioTagDemuxer {
                 }
                 _ => {}
             }
-        } else {
+        } else if self.passed_over != Some(tag_header.sound_format) {
+            // Reported once per sound format: a stream keeps sending it.
+            self.passed_over = Some(tag_header.sound_format);
             tracing::warn!(
                 sound_format = tag_header.sound_format,
-                "Unsupported audio codec; only AAC is supported, dropping frame"
+                "Unsupported audio codec; only AAC is supported, dropping frames"
             );
         }
 

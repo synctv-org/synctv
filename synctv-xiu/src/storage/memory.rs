@@ -592,6 +592,7 @@ mod tests {
                 started_at_ms: 0,
                 ts_name: format!("segment_{sequence}"),
                 discontinuity: false,
+                init_segment: None,
             });
         }
 

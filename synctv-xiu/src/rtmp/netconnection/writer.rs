@@ -30,7 +30,20 @@ pub struct ConnectProperties {
 }
 
 /// The Enhanced RTMP video codecs the server accepts and forwards, by FourCC.
-pub const ENHANCED_VIDEO_FOUR_CCS: [&str; 2] = ["avc1", "hvc1"];
+/// AV1 comes in the enhanced format only, so a publisher sends it at all only
+/// when the server names it here.
+pub const ENHANCED_VIDEO_FOUR_CCS: [&str; 3] = ["avc1", "hvc1", "av01"];
+
+/// The Enhanced RTMP audio codecs the server accepts, by FourCC, with the
+/// capabilities it has for each: AAC is decoded and forwarded, Opus is decoded
+/// and carried on as AAC.
+pub const ENHANCED_AUDIO_FOUR_CCS: [(&str, u32); 2] = [
+    (
+        "mp4a",
+        four_cc_info_mask::CAN_DECODE | four_cc_info_mask::CAN_FORWARD,
+    ),
+    ("Opus", four_cc_info_mask::CAN_DECODE),
+];
 
 /// Capability flags of a FourCC in the `[audio|video]FourCcInfoMap` properties of a
 /// `connect` command.
@@ -82,26 +95,42 @@ pub fn peer_takes_four_cc(properties: &IndexMap<String, Amf0ValueType>, four_cc:
             if value.eq_ignore_ascii_case(four_cc))))
 }
 
-/// The Enhanced RTMP properties for the `_result` of a `connect` command: the codecs the
-/// server accepts and forwards. The server has none of the extended capabilities.
+/// The Enhanced RTMP properties for the `_result` of a `connect` command: the
+/// codecs the server accepts. Video goes on as it came, AAC goes on in the
+/// classic form, and Opus goes on as AAC. The server has none of the extended
+/// capabilities.
 #[must_use]
 pub fn enhanced_rtmp_properties() -> IndexMap<String, Amf0ValueType> {
-    let list = ENHANCED_VIDEO_FOUR_CCS
-        .iter()
-        .map(|four_cc| Amf0ValueType::UTF8String((*four_cc).to_owned()))
-        .collect::<Vec<_>>();
-    let mask = Amf0ValueType::Number(f64::from(
+    let forwards = Amf0ValueType::Number(f64::from(
         four_cc_info_mask::CAN_DECODE | four_cc_info_mask::CAN_FORWARD,
     ));
+    let list = ENHANCED_VIDEO_FOUR_CCS
+        .iter()
+        .chain(ENHANCED_AUDIO_FOUR_CCS.iter().map(|(four_cc, _)| four_cc))
+        .map(|four_cc| Amf0ValueType::UTF8String((*four_cc).to_owned()))
+        .collect::<Vec<_>>();
     let video = ENHANCED_VIDEO_FOUR_CCS
         .iter()
-        .map(|four_cc| ((*four_cc).to_owned(), mask.clone()))
+        .map(|four_cc| ((*four_cc).to_owned(), forwards.clone()))
+        .collect::<IndexMap<_, _>>();
+    let audio = ENHANCED_AUDIO_FOUR_CCS
+        .iter()
+        .map(|(four_cc, mask)| {
+            (
+                (*four_cc).to_owned(),
+                Amf0ValueType::Number(f64::from(*mask)),
+            )
+        })
         .collect::<IndexMap<_, _>>();
     IndexMap::from([
         (String::from("fourCcList"), Amf0ValueType::StrictArray(list)),
         (
             String::from("videoFourCcInfoMap"),
             Amf0ValueType::Object(video),
+        ),
+        (
+            String::from("audioFourCcInfoMap"),
+            Amf0ValueType::Object(audio),
         ),
         (String::from("capsEx"), Amf0ValueType::Number(0.0)),
     ])
@@ -377,7 +406,7 @@ impl NetConnection {
 #[cfg(test)]
 mod tests {
     use super::{Amf0ValueType, Arc, ConnectProperties, ConnectResponse, IndexMap, Mutex};
-    use super::{ENHANCED_VIDEO_FOUR_CCS, four_cc_info_mask};
+    use super::{ENHANCED_AUDIO_FOUR_CCS, ENHANCED_VIDEO_FOUR_CCS, four_cc_info_mask};
     use super::{
         NetConnection, declares_enhanced_rtmp, enhanced_rtmp_properties, peer_takes_four_cc,
     };
@@ -515,19 +544,20 @@ mod tests {
     }
 
     #[test]
-    fn enhanced_rtmp_properties_cover_the_video_codecs_the_server_forwards() {
+    fn enhanced_rtmp_properties_cover_the_codecs_the_server_takes() {
         let properties = enhanced_rtmp_properties();
         assert_eq!(
             properties.get("fourCcList"),
             Some(&Amf0ValueType::StrictArray(
                 ENHANCED_VIDEO_FOUR_CCS
                     .iter()
+                    .chain(ENHANCED_AUDIO_FOUR_CCS.iter().map(|(four_cc, _)| four_cc))
                     .map(|four_cc| Amf0ValueType::UTF8String((*four_cc).to_owned()))
                     .collect(),
             ))
         );
         let Some(Amf0ValueType::Object(video)) = properties.get("videoFourCcInfoMap") else {
-            panic!("the server states the codecs it handles");
+            panic!("the server states the video codecs it handles");
         };
         for four_cc in ENHANCED_VIDEO_FOUR_CCS {
             assert_eq!(
@@ -538,8 +568,17 @@ mod tests {
                 "{four_cc} is accepted and forwarded"
             );
         }
+        let Some(Amf0ValueType::Object(audio)) = properties.get("audioFourCcInfoMap") else {
+            panic!("the server states the audio codecs it handles");
+        };
+        for (four_cc, mask) in ENHANCED_AUDIO_FOUR_CCS {
+            assert_eq!(
+                audio.get(four_cc),
+                Some(&Amf0ValueType::Number(f64::from(mask))),
+                "{four_cc} is accepted with its capabilities"
+            );
+        }
         assert_eq!(properties.get("capsEx"), Some(&Amf0ValueType::Number(0.0)));
-        assert!(properties.get("audioFourCcInfoMap").is_none());
     }
 
     #[tokio::test]
@@ -633,6 +672,7 @@ mod tests {
             .expect("the connect command is written");
 
         let mut unpacketizer = ChunkUnpacketizer::new();
+        unpacketizer.update_max_chunk_size(CHUNK_SIZE as usize);
         unpacketizer
             .extend_data(&written.lock().expect("written bytes"))
             .expect("a valid chunk stream");

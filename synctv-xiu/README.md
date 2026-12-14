@@ -6,17 +6,20 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
 
 - **bytesio** - Async byte I/O utilities built on tokio
 - **h264** - H.264 (AVC) bitstream parser (SPS/PPS)
+- **av1** - AV1 bitstream helpers (OBU parsing, the sequence header, and the codec configuration record)
 - **flv** - FLV container format (muxer, demuxer, AMF0)
 - **mpegts** - MPEG-TS container format (PAT/PMT/PES)
+- **fmp4** - Fragmented MP4 writer (initialization segment and media fragments)
 - **streamhub** - Central event bus for stream distribution
 - **storage** - Pluggable HLS segment storage (file, memory, S3-compatible object storage)
-- **rtmp** - RTMP protocol (handshake, chunking, sessions)
+- **rtmp** - RTMP protocol (handshake, chunking, sessions, Enhanced RTMP video)
 - **srt** - SRT publishing (handshake with SYN cookies, AES encryption, live ARQ
   transport, and the listener that turns the MPEG-TS a publisher sends into
   StreamHub frames)
 - **rtsp** - RTSP client ingest, RTP over TCP/UDP, Basic/Digest authentication,
   multi-track selection, and H.264/H.265/AAC conversion to StreamHub frames
-- **hls** - HLS protocol (RTMP-to-HLS remuxer, segment management, HTTP server)
+- **hls** - HLS protocol (RTMP-to-HLS remuxer in MPEG-TS and fragmented MP4,
+  segment management, HTTP server)
 - **httpflv** - HTTP-FLV streaming
 - **webrtc** - WHIP ingest and WHEP playback (ICE/DTLS/SRTP sessions, H.264/H.265
   RTP packetization, AAC to Opus conversion for WebRTC viewers)
@@ -34,6 +37,34 @@ them for all of its viewers, and starts each viewer from the cached GOP.
 | H.265 | RTP H.265 (RFC 7798) |
 | AAC | Opus, 48 kHz |
 | Other video or audio codecs, video that reorders its frames | Refused; play over HLS or HTTP-FLV |
+
+## RTMP ingest
+
+A publisher that states Enhanced RTMP support in `connect` is offered `avc1`,
+`hvc1`, `av01`, `mp4a`, and `Opus`. H.264 and H.265 that arrive in the Enhanced
+RTMP form are rewritten to the classic FLV video header at ingest, so every
+viewer gets the same bytes whichever form the publisher used. AV1 has no
+classic form: its messages stay in the Enhanced RTMP form through StreamHub,
+HTTP-FLV, and RTMP playback, so those players read them as they came in.
+
+Audio that arrives in the Enhanced RTMP form goes on as AAC, the one audio
+format the outputs carry: `mp4a` in the classic FLV form, `Opus` decoded and
+encoded to AAC, as it is from a WebRTC publisher.
+
+Supported mappings:
+
+| RTMP input | StreamHub / HTTP-FLV | HLS |
+| --- | --- | --- |
+| H.264 | AVC FLV tags | MPEG-TS H.264 |
+| H.265 | HEVC FLV codec ID 12 | MPEG-TS H.265 |
+| AV1 | Enhanced RTMP `av01` messages | Fragmented MP4 |
+| AAC | AAC FLV tags | MPEG-TS AAC, or MP4 in a stream with AV1 video |
+| Opus | AAC FLV tags, transcoded | MPEG-TS AAC |
+
+HLS carries AV1 in fragmented MP4: the playlist names an initialization
+segment that states the tracks, followed by `.mp4` fragments cut at key frames.
+When the tracks change mid-stream, a discontinuity introduces a new
+initialization segment.
 
 ## S3 storage feature flags
 

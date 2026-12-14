@@ -57,6 +57,8 @@ pub enum SessionErrorValue {
     InvalidAmf0ValueType,
     #[error("invalid enhanced RTMP video data: {0}")]
     InvalidEnhancedVideoData(String),
+    #[error("invalid enhanced RTMP audio data: {0}")]
+    InvalidEnhancedAudioData(String),
     #[error("stream hub event send error")]
     StreamHubEventSendErr,
     #[error("none frame data sender error")]

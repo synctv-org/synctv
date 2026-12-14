@@ -3,6 +3,9 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub enum SoundFormat {
+    /// The Enhanced RTMP form of an audio message: a packet type in the low
+    /// four bits of the first byte, a FourCC after it, then the body.
+    EXTENDED = 9,
     #[default]
     AAC = 10,
     OPUS = 13,
@@ -30,6 +33,9 @@ pub enum AvcCodecId {
     UNKNOWN = 0,
     H264 = 7,
     HEVC = 12,
+    /// AV1, which the legacy header has no field for: it travels in the
+    /// extended header of Enhanced RTMP, and this number only names it here.
+    AV1 = 13,
 }
 
 #[must_use]
@@ -37,7 +43,47 @@ pub const fn u8_2_avc_codec_id(codec_id: u8) -> AvcCodecId {
     match codec_id {
         7_u8 => AvcCodecId::H264,
         12_u8 => AvcCodecId::HEVC,
+        13_u8 => AvcCodecId::AV1,
         _ => AvcCodecId::UNKNOWN,
+    }
+}
+
+/// The extended video tag header of Enhanced RTMP, which a message carries
+/// when the top bit of its first byte is set. Its frame type takes three bits
+/// and its packet type four.
+pub mod enhanced_video {
+    use super::AvcCodecId;
+
+    pub const IS_EX_HEADER: u8 = 0x80;
+    pub const FRAME_TYPE_MASK: u8 = 0x70;
+    pub const PACKET_TYPE_MASK: u8 = 0x0f;
+
+    pub const FRAME_TYPE_COMMAND: u8 = 5;
+
+    pub const PACKET_TYPE_SEQUENCE_START: u8 = 0;
+    pub const PACKET_TYPE_CODED_FRAMES: u8 = 1;
+    pub const PACKET_TYPE_SEQUENCE_END: u8 = 2;
+    pub const PACKET_TYPE_CODED_FRAMES_X: u8 = 3;
+    pub const PACKET_TYPE_METADATA: u8 = 4;
+    pub const PACKET_TYPE_MPEG2_TS_SEQUENCE_START: u8 = 5;
+    pub const PACKET_TYPE_MULTITRACK: u8 = 6;
+    pub const PACKET_TYPE_MODEX: u8 = 7;
+
+    /// The FourCCs of the codecs, by the name Enhanced RTMP spells them.
+    pub const FOUR_CC_AVC: [u8; 4] = *b"avc1";
+    pub const FOUR_CC_HVC: [u8; 4] = *b"hvc1";
+    pub const FOUR_CC_HEV: [u8; 4] = *b"hev1";
+    pub const FOUR_CC_AV1: [u8; 4] = *b"av01";
+
+    /// The codec a FourCC names, in the numbering of `AvcCodecId`.
+    #[must_use]
+    pub const fn codec_of(four_cc: [u8; 4]) -> AvcCodecId {
+        match &four_cc {
+            b"avc1" => AvcCodecId::H264,
+            b"hvc1" | b"hev1" => AvcCodecId::HEVC,
+            b"av01" => AvcCodecId::AV1,
+            _ => AvcCodecId::UNKNOWN,
+        }
     }
 }
 

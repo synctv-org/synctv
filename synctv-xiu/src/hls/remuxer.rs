@@ -5,11 +5,20 @@
 // - Uses xiu-storage's HlsStorage trait for segment/playlist storage
 // - Generates M3U8 dynamically in memory, no file writes
 
+use crate::av1;
+use crate::bytesio::bytes_reader::BytesReader;
 use crate::flv::{
-    define::{AvcCodecId, FlvData, SoundFormat, avc_packet_type, frame_type},
+    Unmarshal,
+    define::{
+        AvcCodecId, FlvData, SoundFormat, aac_packet_type, avc_packet_type, enhanced_video,
+        frame_type,
+    },
     demuxer::{FlvAudioTagDemuxer, FlvVideoTagDemuxer},
+    flv_tag_header::{AudioTagHeader, VideoTagHeader},
+    mpeg4_aac::Mpeg4AacProcessor,
 };
-use crate::hls::playlist::{HlsPlaylist, SegmentInfo};
+use crate::fmp4::{Sample, Track, TrackCodec, TrackFragment};
+use crate::hls::playlist::{HlsPart, HlsPlaylist, SegmentInfo};
 use crate::hls::segment_manager::SegmentManager;
 use crate::mpegts::{
     define::{MPEG_FLAG_IDR_FRAME, epsi_stream_type},
@@ -37,6 +46,13 @@ const STREAM_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECV_TIMEOUT_MS: u64 = 65000;
 const DTS_REGRESSION_THRESHOLD_MS: i64 = 1000;
 const RTMP_TIMESTAMP_MODULUS_MS: i64 = 1_i64 << 32;
+
+/// The header of a video message of the hub, when it reads as one.
+fn video_header(data: impl AsRef<[u8]>) -> Option<VideoTagHeader> {
+    let data = data.as_ref();
+    let mut reader = BytesReader::new(BytesMut::from(&data[..data.len().min(8)]));
+    VideoTagHeader::unmarshal(&mut reader).ok()
+}
 
 #[derive(Default)]
 struct TimestampUnwrapper {
@@ -124,29 +140,36 @@ impl StreamProcessorState {
     /// Generate M3U8 content dynamically with custom TS URL generator
     ///
     /// # Arguments
-    /// * `gen_ts_url` - Closure that takes TS name and returns full URL (can add auth tokens)
+    /// * `part_url` - Closure that takes the name of a part of the stream and
+    ///   the kind of part it is, and returns its full URL (which can carry
+    ///   auth tokens)
     ///
     /// # Example
     /// ```text
-    /// let m3u8 = state.generate_m3u8(|ts_name| {
-    /// format!("/api/room/live/hls/data/{}/{}/{}?token={}", room_id, movie_id, ts_name, token)
+    /// let m3u8 = state.generate_m3u8(|name, part| {
+    /// format!("/api/room/live/hls/data/{}/{}.{}?token={}", room_id, name, part.extension(), token)
     /// });
     /// ```
-    pub fn generate_m3u8<F>(&self, mut gen_ts_url: F) -> String
+    pub fn generate_m3u8<F>(&self, part_url: F) -> String
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&str, HlsPart) -> String,
     {
-        self.playlist.generate_m3u8(&mut gen_ts_url)
+        self.playlist.generate_m3u8(part_url)
     }
 }
 
 fn mark_stream_state_for_cleanup(state: &mut StreamProcessorState) {
+    // The initialization segments go with the fragments they belong to.
     state.cleanup_segment_names = state
         .playlist
         .segments
         .iter()
-        .map(|segment| segment.ts_name.clone())
+        .flat_map(|segment| {
+            std::iter::once(segment.ts_name.clone()).chain(segment.init_segment.clone())
+        })
         .collect();
+    state.cleanup_segment_names.sort();
+    state.cleanup_segment_names.dedup();
     state.marked_for_cleanup = true;
 }
 
@@ -753,6 +776,222 @@ fn is_transient_error(err: &std::io::Error) -> bool {
     )
 }
 
+/// The video track of a stream in fragmented MP4: AV1, with the record its
+/// sequence start carried.
+struct FragmentedVideo {
+    record: Bytes,
+    width: u32,
+    height: u32,
+}
+
+/// The audio track of a stream in fragmented MP4: AAC, with the audio
+/// specific config its sequence start carried.
+#[derive(Clone)]
+struct FragmentedAudio {
+    config: Bytes,
+    sample_rate: u32,
+    channels: u8,
+}
+
+/// A sample that waits for its fragment to be written.
+struct PendingSample {
+    /// When the sample plays from, in milliseconds on the clock of the stream.
+    dts: i64,
+    is_sync: bool,
+    data: Bytes,
+}
+
+/// A stream in fragmented MP4: the initialization segment that states its
+/// tracks, and the samples of the fragment being written.
+struct FragmentedStream {
+    video: FragmentedVideo,
+    audio: Option<FragmentedAudio>,
+    /// An audio configuration that arrived once a fragment went out. It joins
+    /// the tracks at the next key frame.
+    pending_audio: Option<FragmentedAudio>,
+    /// The name the initialization segment is stored under, which changes
+    /// with the tracks.
+    init_name: String,
+    init: Bytes,
+    /// Whether a segment that needs the current initialization segment went out.
+    published: bool,
+    video_samples: Vec<PendingSample>,
+    audio_samples: Vec<PendingSample>,
+}
+
+impl FragmentedStream {
+    const VIDEO_TRACK: u32 = 1;
+    const AUDIO_TRACK: u32 = 2;
+    /// A millisecond of video is 90 of its time units.
+    const VIDEO_TIMESCALE: u32 = 90_000;
+
+    fn new(video: FragmentedVideo, audio: Option<FragmentedAudio>) -> Self {
+        let mut stream = Self {
+            video,
+            audio,
+            pending_audio: None,
+            init_name: String::new(),
+            init: Bytes::new(),
+            published: false,
+            video_samples: Vec::new(),
+            audio_samples: Vec::new(),
+        };
+        stream.state_tracks();
+        stream
+    }
+
+    /// States the tracks under a new name. A player that read the previous
+    /// initialization segment reads the new one at the discontinuity that
+    /// goes with it.
+    fn state_tracks(&mut self) {
+        let mut tracks = vec![Track {
+            id: Self::VIDEO_TRACK,
+            codec: TrackCodec::Av1 {
+                width: self.video.width,
+                height: self.video.height,
+                av1c: self.video.record.clone(),
+            },
+        }];
+        if let Some(audio) = &self.audio {
+            tracks.push(Track {
+                id: Self::AUDIO_TRACK,
+                codec: TrackCodec::Aac {
+                    sample_rate: audio.sample_rate,
+                    channels: audio.channels,
+                    audio_specific_config: audio.config.clone(),
+                },
+            });
+        }
+        self.init = crate::fmp4::init_segment(&tracks);
+        self.init_name = format!("init_{}", synctv_common::snanoid!(12));
+        self.published = false;
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.video_samples.is_empty() && self.audio_samples.is_empty()
+    }
+
+    /// The time the fragment that is being written spans, in milliseconds.
+    fn duration_ms(&self, end_dts: i64) -> i64 {
+        let start = self
+            .video_samples
+            .first()
+            .map_or(i64::MAX, |sample| sample.dts)
+            .min(
+                self.audio_samples
+                    .first()
+                    .map_or(i64::MAX, |sample| sample.dts),
+            );
+        end_dts.saturating_sub(start)
+    }
+
+    /// Takes the samples of the fragment that ends at `end_dts` and packs
+    /// them into its fragment, numbered `sequence`.
+    fn take_fragment(&mut self, end_dts: i64, sequence: u32) -> Bytes {
+        let mut tracks = vec![
+            track_fragment(
+                Self::VIDEO_TRACK,
+                &mut self.video_samples,
+                end_dts,
+                Self::VIDEO_TIMESCALE,
+            )
+            .expect("a fragment holds the samples of the video track"),
+        ];
+        if let Some(audio) = &self.audio
+            && let Some(track) = track_fragment(
+                Self::AUDIO_TRACK,
+                &mut self.audio_samples,
+                end_dts,
+                audio.sample_rate,
+            )
+        {
+            tracks.push(track);
+        }
+        crate::fmp4::media_fragment(sequence, &tracks)
+    }
+}
+
+/// Packs the samples a track holds into a fragment that ends at `end_dts`.
+/// Each sample plays until the next one starts, and the last one until the
+/// fragment ends; a last sample that would play for no time plays as long as
+/// the one before it. `None` when the track holds no sample.
+fn track_fragment(
+    track_id: u32,
+    samples: &mut Vec<PendingSample>,
+    end_dts: i64,
+    timescale: u32,
+) -> Option<TrackFragment> {
+    let first_dts = samples.first()?.dts;
+    let ends = samples
+        .iter()
+        .skip(1)
+        .map(|next| next.dts)
+        .chain([end_dts])
+        .collect::<Vec<_>>();
+    let mut previous_duration = 1;
+    let packed = std::mem::take(samples)
+        .into_iter()
+        .zip(ends)
+        .map(|(sample, ends)| {
+            let duration = u32::try_from(scaled_time(ends.saturating_sub(sample.dts), timescale))
+                .unwrap_or(u32::MAX);
+            // A sample that would play for no time plays as long as the
+            // one before it.
+            let duration = if duration == 0 {
+                previous_duration
+            } else {
+                duration
+            };
+            previous_duration = duration;
+            Sample {
+                duration,
+                is_sync: sample.is_sync,
+                data: sample.data,
+            }
+        })
+        .collect();
+    Some(TrackFragment {
+        track_id,
+        decode_time: scaled_time(first_dts, timescale),
+        samples: packed,
+    })
+}
+
+/// A span in milliseconds, in the units of a timescale, to the nearest unit.
+fn scaled_time(milliseconds: i64, timescale: u32) -> u64 {
+    let scaled = (i128::from(milliseconds.max(0)) * i128::from(timescale) + 500) / 1000;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+/// The sound format and the AAC packet type of an audio message, with the
+/// body that follows its header.
+fn audio_tag(message: &[u8]) -> Option<(u8, u8, &[u8])> {
+    let mut reader = BytesReader::new(BytesMut::from(&message[..message.len().min(2)]));
+    let header = AudioTagHeader::unmarshal(&mut reader).ok()?;
+    let is_aac = header.sound_format == SoundFormat::AAC as u8;
+    let body = message.get(1 + usize::from(is_aac)..)?;
+    Some((header.sound_format, header.aac_packet_type, body))
+}
+
+/// The audio track an AAC sequence start states.
+fn aac_track(message: &[u8]) -> Option<FragmentedAudio> {
+    let (sound_format, packet_type, config) = audio_tag(message)?;
+    if sound_format != SoundFormat::AAC as u8
+        || packet_type != aac_packet_type::AAC_SEQHDR
+        || config.is_empty()
+    {
+        return None;
+    }
+    let mut processor = Mpeg4AacProcessor::new();
+    processor.extend_data(&BytesMut::from(config)).ok()?;
+    processor.audio_specific_config_load().ok()?;
+    Some(FragmentedAudio {
+        config: Bytes::copy_from_slice(config),
+        sample_rate: processor.mpeg4_aac.sampling_frequency.max(1),
+        channels: processor.mpeg4_aac.channels.max(1),
+    })
+}
+
 /// Processes FLV data and generates HLS segments
 struct StreamProcessor {
     app_name: String,
@@ -768,6 +1007,13 @@ struct StreamProcessor {
     ts_muxer: TsMuxer,
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
+
+    // Fragmented MP4, which the stream goes out in once its video turns out
+    // to be AV1.
+    fragmented: Option<FragmentedStream>,
+    // The audio track an AAC sequence start stated, whichever container the
+    // stream goes out in.
+    audio_track: Option<FragmentedAudio>,
 
     // Codec detection keeps PMT stream types aligned with the source codec.
     video_codec_id: Option<u8>,
@@ -831,6 +1077,8 @@ impl StreamProcessor {
             ts_muxer: TsMuxer::new(),
             video_pid: None,
             audio_pid: None,
+            fragmented: None,
+            audio_track: None,
             video_codec_id: None,
             video_seen: false,
             audio_track_pending: false,
@@ -911,9 +1159,22 @@ impl StreamProcessor {
             FlvData::Video { timestamp, data } => {
                 let timestamp_offset =
                     self.timestamp_unwrapper.unwrap(timestamp) - i64::from(timestamp);
-                let detected_codec = data.first().map(|header| header & 0x0f).filter(|codec| {
-                    *codec == AvcCodecId::H264 as u8 || *codec == AvcCodecId::HEVC as u8
-                });
+                let header = video_header(&data);
+                // AV1 goes out in fragmented MP4.
+                if let Some(header) = header
+                    .as_ref()
+                    .filter(|header| header.codec_id == AvcCodecId::AV1 as u8)
+                {
+                    let dts = i64::from(timestamp) + timestamp_offset;
+                    return self.process_av1_video(header, dts, data).await;
+                }
+                let detected_codec =
+                    header
+                        .as_ref()
+                        .map(|header| header.codec_id)
+                        .filter(|codec| {
+                            *codec == AvcCodecId::H264 as u8 || *codec == AvcCodecId::HEVC as u8
+                        });
                 // A re-sent video sequence header whose bytes changed means
                 // the publisher switched decoder parameters (e.g.
                 // resolution) without reconnecting. Cut the current segment
@@ -922,8 +1183,9 @@ impl StreamProcessor {
                 // sets into the old decoder state. Identical re-sends (some
                 // encoders repeat the header per keyframe) change nothing.
                 if detected_codec.is_some()
-                    && data.len() > 1
-                    && data[1] == avc_packet_type::AVC_SEQHDR
+                    && header
+                        .as_ref()
+                        .is_some_and(|header| header.avc_packet_type == avc_packet_type::AVC_SEQHDR)
                 {
                     let header = data.clone().freeze();
                     if self
@@ -988,6 +1250,14 @@ impl StreamProcessor {
             FlvData::Audio { timestamp, data } => {
                 let timestamp_offset =
                     self.timestamp_unwrapper.unwrap(timestamp) - i64::from(timestamp);
+                if let Some(track) = aac_track(&data) {
+                    self.audio_track = Some(track);
+                }
+                if self.fragmented.is_some() {
+                    let dts = i64::from(timestamp) + timestamp_offset;
+                    self.process_fragmented_audio(dts, &data).await?;
+                    return Ok(());
+                }
                 let is_aac = data
                     .first()
                     .is_some_and(|header| header >> 4 == SoundFormat::AAC as u8);
@@ -1064,13 +1334,188 @@ impl StreamProcessor {
     }
 
     async fn prepare_track_change(&mut self, current_dts: i64) -> Result<(), HlsRemuxerError> {
-        if self.ts_muxer.is_empty() {
+        if self.ts_muxer.is_empty()
+            && self
+                .fragmented
+                .as_ref()
+                .is_none_or(FragmentedStream::is_empty)
+        {
             return Ok(());
         }
 
         self.finalize_segment(current_dts.max(self.last_dts), false)
             .await?;
         self.discontinuity_pending = true;
+        Ok(())
+    }
+
+    /// Ends the fragment that is being written when the timestamp went
+    /// backwards by more than a dropped frame or two: the source changed, and
+    /// what follows plays from a new fragment, behind a discontinuity.
+    async fn split_at_regression(&mut self, dts: i64) -> Result<(), HlsRemuxerError> {
+        if self.last_dts > 0 && dts < self.last_dts - DTS_REGRESSION_THRESHOLD_MS {
+            tracing::warn!(
+                "DTS regression detected for {}/{}: last_dts={}, current_dts={} — starting a new fragment",
+                self.app_name,
+                self.stream_name,
+                self.last_dts,
+                dts
+            );
+            self.finalize_segment(self.last_dts, false).await?;
+            self.discontinuity_pending = true;
+        }
+        Ok(())
+    }
+
+    /// A video message of AV1, which goes out in fragmented MP4. The stream
+    /// starts at the sequence start that states its tracks, and starts over
+    /// behind a discontinuity when a sequence start states other tracks.
+    async fn process_av1_video(
+        &mut self,
+        header: &VideoTagHeader,
+        dts: i64,
+        data: BytesMut,
+    ) -> Result<(), HlsRemuxerError> {
+        if header.is_sequence_start() {
+            let body = &data[header.header_len()..];
+            let Some((_, width, height)) =
+                av1::parse_av1c(body).filter(|&(_, width, height)| width > 0 && height > 0)
+            else {
+                tracing::warn!(
+                    "The sequence start of AV1 for {}/{} states no frames; its frames wait for one that does",
+                    self.app_name,
+                    self.stream_name
+                );
+                return Ok(());
+            };
+            let video = FragmentedVideo {
+                record: Bytes::copy_from_slice(&data[header.header_len()..]),
+                width,
+                height,
+            };
+            let states_other_tracks = self.fragmented.as_ref().is_none_or(|stream| {
+                stream.video.record != video.record
+                    || stream.video.width != width
+                    || stream.video.height != height
+            });
+            if states_other_tracks {
+                // What went out so far ends here, in MPEG-TS or in fragments
+                // that state other tracks.
+                self.prepare_track_change(dts).await?;
+                match &mut self.fragmented {
+                    None => {
+                        self.fragmented =
+                            Some(FragmentedStream::new(video, self.audio_track.clone()));
+                    }
+                    Some(stream) => {
+                        stream.video = video;
+                        stream.state_tracks();
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !matches!(
+            header.avc_packet_type,
+            enhanced_video::PACKET_TYPE_CODED_FRAMES | enhanced_video::PACKET_TYPE_CODED_FRAMES_X
+        ) {
+            return Ok(());
+        }
+        // Frames that come before a sequence start wait for it.
+        if self.fragmented.is_none() {
+            return Ok(());
+        }
+        self.split_at_regression(dts).await?;
+
+        if header.frame_type == frame_type::KEY_FRAME {
+            let joins_audio = self
+                .fragmented
+                .as_ref()
+                .is_some_and(|stream| stream.pending_audio.is_some());
+            let long_enough = self
+                .fragmented
+                .as_ref()
+                .is_some_and(|stream| stream.duration_ms(dts) >= self.segment_duration_ms);
+            if joins_audio || long_enough {
+                self.finalize_segment(dts, false).await?;
+            }
+            if joins_audio {
+                // The audio track joins at the key frame, behind a discontinuity.
+                let stream = self.fragmented.as_mut().expect("the stream is fragmented");
+                stream.audio = stream.pending_audio.take();
+                stream.state_tracks();
+                self.discontinuity_pending = true;
+            }
+        }
+
+        if let Some(sample) = av1::isobmff_sample(&data[header.header_len()..]) {
+            self.fragmented
+                .as_mut()
+                .expect("the stream is fragmented")
+                .video_samples
+                .push(PendingSample {
+                    dts,
+                    is_sync: header.frame_type == frame_type::KEY_FRAME,
+                    data: sample,
+                });
+        }
+        self.video_seen = true;
+        self.last_dts = dts;
+        self.last_pts = dts;
+        Ok(())
+    }
+
+    /// An audio message of a stream in fragmented MP4. AAC forms its audio
+    /// track; other sound formats are passed over.
+    async fn process_fragmented_audio(
+        &mut self,
+        dts: i64,
+        message: &[u8],
+    ) -> Result<(), HlsRemuxerError> {
+        let Some((sound_format, packet_type, body)) = audio_tag(message) else {
+            return Ok(());
+        };
+        if sound_format != SoundFormat::AAC as u8 {
+            return Ok(());
+        }
+        self.split_at_regression(dts).await?;
+
+        let mut long_enough = false;
+        let Some(stream) = self.fragmented.as_mut() else {
+            return Ok(());
+        };
+        match packet_type {
+            aac_packet_type::AAC_SEQHDR => {
+                let Some(track) = aac_track(message) else {
+                    return Ok(());
+                };
+                if stream.published {
+                    // Fragments went out that need the tracks as they are.
+                    stream.pending_audio = Some(track);
+                } else {
+                    stream.audio = Some(track);
+                    stream.state_tracks();
+                }
+            }
+            aac_packet_type::AAC_RAW => {
+                if stream.audio.is_some() {
+                    stream.audio_samples.push(PendingSample {
+                        dts,
+                        is_sync: true,
+                        data: Bytes::copy_from_slice(body),
+                    });
+                }
+                // A stream that carries no video at the moment rotates on
+                // its audio clock.
+                long_enough = stream.video_samples.is_empty()
+                    && stream.duration_ms(dts) >= self.segment_duration_ms;
+            }
+            _ => {}
+        }
+        if long_enough {
+            self.finalize_segment(dts, false).await?;
+        }
+        self.last_dts = dts;
         Ok(())
     }
 
@@ -1103,6 +1548,8 @@ impl StreamProcessor {
         }
 
         self.prepare_track_change(current_dts).await?;
+        // From here on the stream goes out in MPEG-TS.
+        self.fragmented = None;
         let stream_type = if codec_id == AvcCodecId::HEVC as u8 {
             epsi_stream_type::PSI_STREAM_HEVC
         } else {
@@ -1117,16 +1564,11 @@ impl StreamProcessor {
         Ok(())
     }
 
-    async fn finalize_segment(
-        &mut self,
-        current_dts: i64,
-        is_eof: bool,
-    ) -> Result<(), HlsRemuxerError> {
+    /// The MPEG-TS segment the muxer holds, which ends at `current_dts`: its
+    /// bytes, how long it plays, and no initialization segment.
+    fn take_transport_segment(&mut self, current_dts: i64) -> Option<(Bytes, i64, Option<String>)> {
         if self.ts_muxer.is_empty() {
-            if is_eof {
-                self.state.write().playlist.mark_ended();
-            }
-            return Ok(());
+            return None;
         }
 
         let ts_data = self.ts_muxer.get_data();
@@ -1150,18 +1592,53 @@ impl StreamProcessor {
         } else {
             raw_duration_ms
         };
-        let ts_data_len = ts_data.len();
 
-        // Generate TS filename with a minute bucket prefix. S3 storage maps
+        Some((ts_data.into(), duration_ms, None))
+    }
+
+    /// Writes the segment that ends at `current_dts` and adds it to the
+    /// playlist. A last segment, at the end of the stream, is `is_eof`.
+    async fn finalize_segment(
+        &mut self,
+        current_dts: i64,
+        is_eof: bool,
+    ) -> Result<(), HlsRemuxerError> {
+        // What the segment holds, how long it plays, and the initialization
+        // segment its fragments need.
+        let segment = match &mut self.fragmented {
+            Some(stream) if !stream.is_empty() => {
+                let duration_ms = stream.duration_ms(current_dts);
+                (duration_ms > 0).then(|| {
+                    (
+                        stream.take_fragment(
+                            current_dts,
+                            u32::try_from(self.sequence_no & 0xffff_ffff).unwrap_or(u32::MAX),
+                        ),
+                        duration_ms,
+                        Some(stream.init_name.clone()),
+                    )
+                })
+            }
+            Some(_) => None,
+            None => self.take_transport_segment(current_dts),
+        };
+        let Some((data, duration_ms, init_segment)) = segment else {
+            if is_eof {
+                self.state.write().playlist.mark_ended();
+            }
+            return Ok(());
+        };
+        let data_len = data.len();
+
+        // Generate segment name with a minute bucket prefix. S3 storage maps
         // this prefix to a real directory while HTTP routes keep a slash-free
         // opaque segment name.
         let ts_name = generate_ts_name();
 
         // Write segment to storage with retry using structured (app, stream, name)
         let storage = self.segment_manager.storage().clone();
-        let data: Bytes = ts_data.into();
         write_with_retry(
-            storage,
+            storage.clone(),
             self.app_name.clone(),
             self.stream_name.clone(),
             ts_name.clone(),
@@ -1179,13 +1656,42 @@ impl StreamProcessor {
             HlsRemuxerError::StorageError(e.to_string())
         })?;
 
+        if init_segment.is_some() {
+            // The initialization segment goes out again with each of its
+            // fragments, which keeps it for as long as the stream runs in a
+            // storage that drops what has not been written for a while.
+            let stream = self
+                .fragmented
+                .as_ref()
+                .expect("a segment with an initialization segment belongs to a fragmented stream");
+            let (init_name, init) = (stream.init_name.clone(), stream.init.clone());
+            write_with_retry(
+                storage,
+                self.app_name.clone(),
+                self.stream_name.clone(),
+                init_name.clone(),
+                init,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    "HLS initialization segment write failed after retries: {}/{}/{} - {}",
+                    self.app_name,
+                    self.stream_name,
+                    init_name,
+                    e
+                );
+                HlsRemuxerError::StorageError(e.to_string())
+            })?;
+        }
+
         tracing::debug!(
             "Wrote segment: {}/{}/{} ({}ms, {} bytes)",
             self.app_name,
             self.stream_name,
             ts_name,
             duration_ms,
-            ts_data_len
+            data_len
         );
 
         // Consume the discontinuity flag: if frames were dropped or a DTS regression
@@ -1203,6 +1709,7 @@ impl StreamProcessor {
             started_at_ms,
             ts_name,
             discontinuity,
+            init_segment,
         };
 
         // Update the in-memory playlist. Storage cleanup runs independently using
@@ -1217,6 +1724,10 @@ impl StreamProcessor {
         }
         // Reset for next segment
         self.ts_muxer.reset();
+        if let Some(stream) = self.fragmented.as_mut() {
+            // Fragments went out that need the tracks as they are.
+            stream.published = true;
+        }
         self.last_segment_dts = current_dts;
         self.sequence_no += 1;
 
@@ -1224,7 +1735,11 @@ impl StreamProcessor {
     }
 
     async fn flush_remaining_segment(&mut self) -> Result<(), HlsRemuxerError> {
-        if self.last_dts > self.last_segment_dts {
+        let remaining = match &self.fragmented {
+            Some(stream) => !stream.is_empty(),
+            None => self.last_dts > self.last_segment_dts,
+        };
+        if remaining {
             self.finalize_segment(self.last_dts, true).await?;
         } else {
             self.state.write().playlist.mark_ended();
@@ -1416,7 +1931,7 @@ mod tests {
         assert!(
             state
                 .playlist
-                .generate_m3u8(std::string::ToString::to_string)
+                .generate_m3u8(|name, _| name.to_string())
                 .contains("#EXT-X-DISCONTINUITY")
         );
     }
@@ -1460,7 +1975,7 @@ mod tests {
             assert!(
                 state
                     .playlist
-                    .generate_m3u8(std::string::ToString::to_string)
+                    .generate_m3u8(|name, _| name.to_string())
                     .contains("#EXT-X-ENDLIST")
             );
             assert!(
@@ -1509,7 +2024,7 @@ mod tests {
         assert!(
             state
                 .playlist
-                .generate_m3u8(std::string::ToString::to_string)
+                .generate_m3u8(|name, _| name.to_string())
                 .contains("#EXT-X-ENDLIST")
         );
         assert!(state.playlist.segments.len() >= 2);
@@ -1521,5 +2036,350 @@ mod tests {
                 .skip(1)
                 .any(|segment| segment.discontinuity)
         );
+    }
+
+    /// A Main profile, level 4.0, 1920x1080, 8-bit 4:2:0 sequence header OBU
+    /// with a size field.
+    const AV1_SEQUENCE_HEADER: &[u8] = &[
+        0x0a, 0x0b, 0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
+    ];
+
+    /// An AV1 video message in the form the stream hub carries it in: the
+    /// Enhanced RTMP header, the FourCC, and the body.
+    fn av1_message(frame_type: u8, packet_type: u8, timestamp: u32, body: &[u8]) -> FlvData {
+        let mut data =
+            BytesMut::from(&[0x80 | frame_type << 4 | packet_type, b'a', b'v', b'0', b'1'][..]);
+        data.extend_from_slice(body);
+        FlvData::Video { timestamp, data }
+    }
+
+    fn av1_sequence_start(timestamp: u32) -> FlvData {
+        // The AV1CodecConfigurationRecord: marker and version, profile and
+        // level, the flags, the presentation delay, and the config OBUs.
+        let mut record = Vec::from(&[0x81, 0x08, 0x0c, 0x00][..]);
+        record.extend_from_slice(AV1_SEQUENCE_HEADER);
+        av1_message(
+            frame_type::KEY_FRAME,
+            enhanced_video::PACKET_TYPE_SEQUENCE_START,
+            timestamp,
+            &record,
+        )
+    }
+
+    fn av1_frame(key: bool, timestamp: u32, picture: u8) -> FlvData {
+        let mut body = vec![0x12, 0x00]; // the temporal delimiter
+        if key {
+            body.extend_from_slice(AV1_SEQUENCE_HEADER);
+        }
+        body.extend_from_slice(&[(av1::OBU_FRAME << 3) | 0x02, 3, 0x00, 0x00, picture]);
+        av1_message(
+            if key {
+                frame_type::KEY_FRAME
+            } else {
+                frame_type::INTER_FRAME
+            },
+            enhanced_video::PACKET_TYPE_CODED_FRAMES,
+            timestamp,
+            &body,
+        )
+    }
+
+    /// The boxes at one level of an ISO base media file: the type and the body
+    /// of each of them.
+    fn boxes(data: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let mut boxes = Vec::new();
+        let mut rest = data;
+        while !rest.is_empty() {
+            let size = u32::from_be_bytes(rest[..4].try_into().expect("a box size")) as usize;
+            assert!(size >= 8 && size <= rest.len(), "a box of {size} bytes");
+            boxes.push((&rest[4..8], &rest[8..size]));
+            rest = &rest[size..];
+        }
+        boxes
+    }
+
+    fn the_box<'a>(boxes: &[(&'a [u8], &'a [u8])], kind: &[u8]) -> &'a [u8] {
+        boxes
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .expect("the box")
+            .1
+    }
+
+    /// The samples each track of a fragment carries, with when the first one
+    /// of the fragment plays from, in the units of its track.
+    fn fragment_tracks(fragment: &[u8]) -> Vec<(u32, u64)> {
+        let moof = the_box(&boxes(fragment), b"moof");
+        boxes(moof)
+            .into_iter()
+            .filter(|(name, _)| *name == b"traf")
+            .map(|(_, traf)| {
+                let parts = boxes(traf);
+                let decode_time = u64::from_be_bytes(
+                    the_box(&parts, b"tfdt")[4..12]
+                        .try_into()
+                        .expect("a 64-bit decode time"),
+                );
+                let count = u32::from_be_bytes(
+                    the_box(&parts, b"trun")[4..8]
+                        .try_into()
+                        .expect("a sample count"),
+                );
+                (count, decode_time)
+            })
+            .collect()
+    }
+
+    async fn stored(storage: &MemoryStorage, name: &str) -> Bytes {
+        storage
+            .read("live", "edge", name)
+            .await
+            .expect("a stored part")
+    }
+
+    fn segments(state: &parking_lot::RwLock<StreamProcessorState>) -> (Vec<SegmentInfo>, String) {
+        let state = state.read();
+        (
+            state.playlist.segments.iter().cloned().collect(),
+            state
+                .playlist
+                .generate_m3u8(|name, part| format!("/{name}.{}", part.extension())),
+        )
+    }
+
+    #[tokio::test]
+    async fn av1_goes_out_in_fragments_after_their_initialization_segment() {
+        let (mut processor, state, storage) = processor();
+        processor
+            .process_flv_data(aac_sequence(0))
+            .await
+            .expect("AAC sequence header");
+        processor
+            .process_flv_data(av1_sequence_start(0))
+            .await
+            .expect("AV1 sequence start");
+        // 30 s at 25 fps with a key frame every 10 s, and 50 audio packets
+        // a second.
+        for tick in 0..750_u32 {
+            let timestamp = tick * 40;
+            processor
+                .process_flv_data(av1_frame(tick % 250 == 0, timestamp, tick as u8))
+                .await
+                .expect("AV1 frame");
+            for timestamp in [timestamp, timestamp + 20] {
+                processor
+                    .process_flv_data(aac_frame(timestamp))
+                    .await
+                    .expect("AAC frame");
+            }
+        }
+        processor
+            .flush_remaining_segment()
+            .await
+            .expect("the last fragment");
+
+        let (segments, m3u8) = segments(&state);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.duration_ms)
+                .collect::<Vec<_>>(),
+            [10_000, 10_000, 9_980]
+        );
+        assert!(segments.iter().all(|segment| !segment.discontinuity));
+        let init = segments[0]
+            .init_segment
+            .clone()
+            .expect("an initialization segment");
+        assert!(init.starts_with("init_"));
+        assert!(
+            segments
+                .iter()
+                .all(|segment| segment.init_segment.as_ref() == Some(&init))
+        );
+
+        assert!(m3u8.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n"));
+        assert_eq!(
+            m3u8.lines()
+                .filter(|line| line.starts_with("#EXT-X-MAP"))
+                .collect::<Vec<_>>(),
+            [format!("#EXT-X-MAP:URI=\"/{init}.mp4\"").as_str()]
+        );
+        assert_eq!(
+            m3u8.lines()
+                .filter(|line| line.starts_with('/'))
+                .map(|line| line.ends_with(".mp4"))
+                .collect::<Vec<_>>(),
+            [true, true, true]
+        );
+        assert!(!m3u8.contains("#EXT-X-DISCONTINUITY"));
+        assert!(m3u8.ends_with("#EXT-X-ENDLIST\n"));
+
+        // The initialization segment states an AV1 track and an AAC track.
+        let init = stored(&storage, &init).await;
+        assert_eq!(
+            boxes(&init)
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            [b"ftyp".as_slice(), b"moov"]
+        );
+        for entry in [b"av01".as_slice(), b"av1C", b"mp4a", b"esds"] {
+            assert!(windows(&init, entry), "the entry {entry:?}");
+        }
+
+        // The fragments cut at the key frames at 10 s and 20 s: ten seconds
+        // of pictures on the 90 kHz clock and as much audio on its own.
+        for (segment, (video_time, audio_time)) in
+            segments
+                .iter()
+                .zip([(0_u64, 0_u64), (900_000, 441_000), (1_800_000, 882_000)])
+        {
+            let fragment = stored(&storage, &segment.ts_name).await;
+            assert_eq!(
+                boxes(&fragment)
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect::<Vec<_>>(),
+                [b"moof".as_slice(), b"mdat"]
+            );
+            assert_eq!(
+                fragment_tracks(&fragment),
+                [(250, video_time), (500, audio_time)]
+            );
+        }
+    }
+
+    /// Whether `data` carries `part` somewhere.
+    fn windows(data: &[u8], part: &[u8]) -> bool {
+        data.windows(part.len()).any(|window| window == part)
+    }
+
+    #[tokio::test]
+    async fn audio_that_arrives_late_joins_the_fragments_at_the_next_key_frame() {
+        let (mut processor, state, storage) = processor();
+        processor.segment_duration_ms = 1_000;
+        processor
+            .process_flv_data(av1_sequence_start(0))
+            .await
+            .expect("AV1 sequence start");
+        // 10 s with a key frame every 4 s; the sound starts at 5 s.
+        for tick in 0..250_u32 {
+            let timestamp = tick * 40;
+            processor
+                .process_flv_data(av1_frame(tick % 100 == 0, timestamp, tick as u8))
+                .await
+                .expect("AV1 frame");
+            if timestamp == 5_000 {
+                processor
+                    .process_flv_data(aac_sequence(timestamp))
+                    .await
+                    .expect("AAC sequence header");
+            }
+            if timestamp >= 5_000 {
+                processor
+                    .process_flv_data(aac_frame(timestamp))
+                    .await
+                    .expect("AAC frame");
+            }
+        }
+        processor
+            .flush_remaining_segment()
+            .await
+            .expect("the last fragment");
+
+        let (segments, m3u8) = segments(&state);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.duration_ms)
+                .collect::<Vec<_>>(),
+            [4_000, 4_000, 1_960]
+        );
+        let without_sound = segments[0]
+            .init_segment
+            .clone()
+            .expect("an initialization segment");
+        let with_sound = segments[2]
+            .init_segment
+            .clone()
+            .expect("an initialization segment");
+        assert_ne!(without_sound, with_sound);
+        assert_eq!(segments[0].init_segment, segments[1].init_segment);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| segment.discontinuity)
+                .collect::<Vec<_>>(),
+            [false, false, true]
+        );
+        assert_eq!(
+            m3u8.lines()
+                .filter(|line| line.starts_with("#EXT-X-MAP"))
+                .collect::<Vec<_>>(),
+            [
+                format!("#EXT-X-MAP:URI=\"/{without_sound}.mp4\"").as_str(),
+                format!("#EXT-X-MAP:URI=\"/{with_sound}.mp4\"").as_str()
+            ]
+        );
+        assert_eq!(m3u8.matches("#EXT-X-DISCONTINUITY").count(), 1);
+        assert!(m3u8.contains(&format!(
+            "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"/{with_sound}.mp4\"\n"
+        )));
+
+        let silent = stored(&storage, &without_sound).await;
+        assert!(windows(&silent, b"av01"));
+        assert!(!windows(&silent, b"mp4a"));
+        let sounding = stored(&storage, &with_sound).await;
+        assert!(windows(&sounding, b"av01") && windows(&sounding, b"mp4a"));
+
+        assert_eq!(
+            fragment_tracks(&stored(&storage, &segments[1].ts_name).await),
+            [(100, 360_000)]
+        );
+        assert_eq!(
+            fragment_tracks(&stored(&storage, &segments[2].ts_name).await),
+            [(50, 720_000), (50, 352_800)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timestamp_regression_starts_a_new_fragment_behind_a_discontinuity() {
+        let (mut processor, state, _storage) = processor();
+        processor
+            .process_flv_data(av1_sequence_start(0))
+            .await
+            .expect("AV1 sequence start");
+        for timestamp in (0..2_000).step_by(40) {
+            processor
+                .process_flv_data(av1_frame(timestamp == 0, timestamp, 0))
+                .await
+                .expect("AV1 frame");
+        }
+        // The source starts over: the timestamps go back to the start.
+        for timestamp in (0..=400).step_by(40) {
+            processor
+                .process_flv_data(av1_frame(false, timestamp, 1))
+                .await
+                .expect("AV1 frame");
+        }
+        processor
+            .flush_remaining_segment()
+            .await
+            .expect("the last fragment");
+
+        let (segments, m3u8) = segments(&state);
+        assert_eq!(
+            segments
+                .iter()
+                .map(|segment| (segment.duration_ms, segment.discontinuity))
+                .collect::<Vec<_>>(),
+            [(1_960, false), (400, true)]
+        );
+        assert_eq!(
+            segments[0].init_segment, segments[1].init_segment,
+            "the tracks did not change"
+        );
+        assert_eq!(m3u8.matches("#EXT-X-MAP").count(), 2);
     }
 }

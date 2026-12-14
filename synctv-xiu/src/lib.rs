@@ -15,6 +15,7 @@ compile_error!("features \"tls-aws-lc\" and \"tls-ring\" are mutually exclusive 
 pub mod av1;
 pub mod bytesio;
 pub mod flv;
+pub mod fmp4;
 pub mod h264;
 pub mod hls;
 pub mod httpflv;

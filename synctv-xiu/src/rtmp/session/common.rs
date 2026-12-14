@@ -47,11 +47,17 @@ const STREAM_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Distinguishes audio vs video for per-track rate limiting.
 #[derive(Clone, Copy)]
+#[repr(usize)]
 enum FrameType {
     Video,
     Audio,
     Metadata,
 }
+
+const FRAME_TYPES: usize = 3;
+
+/// How often a track that keeps exceeding the frame rate limit is reported.
+const RATE_LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(1);
 
 impl FrameType {
     const fn name(self) -> &'static str {
@@ -215,6 +221,8 @@ pub struct Common {
     video_timestamps: VecDeque<Instant>,
     audio_timestamps: VecDeque<Instant>,
     metadata_timestamps: VecDeque<Instant>,
+    // When each track was last reported as over the limit.
+    rate_limit_warnings: [Option<Instant>; FRAME_TYPES],
     // Whether the peer decodes or forwards H.265 in the enhanced RTMP format, as it stated in
     // its connect command or in the response to ours.
     peer_takes_enhanced_hevc: bool,
@@ -244,6 +252,7 @@ impl Common {
             video_timestamps: VecDeque::with_capacity(MAX_VIDEO_FRAMES_PER_SECOND),
             audio_timestamps: VecDeque::with_capacity(MAX_AUDIO_FRAMES_PER_SECOND),
             metadata_timestamps: VecDeque::with_capacity(MAX_METADATA_FRAMES_PER_SECOND),
+            rate_limit_warnings: [None; FRAME_TYPES],
             peer_takes_enhanced_hevc: false,
         }
     }
@@ -314,10 +323,16 @@ impl Common {
             return true;
         }
 
-        tracing::warn!(
-            frame_type = frame_type.name(),
-            "frame dropped because the per-track rate limit was exceeded"
-        );
+        // A publisher that floods keeps having frames dropped; it is reported
+        // once in a while, not for each frame.
+        let last_warning = &mut self.rate_limit_warnings[frame_type as usize];
+        if last_warning.is_none_or(|last| last.elapsed() >= RATE_LIMIT_WARNING_INTERVAL) {
+            *last_warning = Some(Instant::now());
+            tracing::warn!(
+                frame_type = frame_type.name(),
+                "frames dropped because the per-track rate limit was exceeded"
+            );
+        }
         false
     }
 
@@ -1147,8 +1162,21 @@ mod tests {
         for _ in 0..MAX_METADATA_FRAMES_PER_SECOND {
             assert!(common.accept_frame_with_rate_limit(FrameType::Metadata));
         }
+        assert!(common.rate_limit_warnings[FrameType::Metadata as usize].is_none());
 
         assert!(!common.accept_frame_with_rate_limit(FrameType::Metadata));
+
+        // The track is reported once in a while, not for every frame dropped.
+        let reported = common.rate_limit_warnings[FrameType::Metadata as usize];
+        assert!(reported.is_some());
+        for _ in 0..100 {
+            assert!(!common.accept_frame_with_rate_limit(FrameType::Metadata));
+        }
+        assert_eq!(
+            common.rate_limit_warnings[FrameType::Metadata as usize],
+            reported
+        );
+        assert!(common.rate_limit_warnings[FrameType::Video as usize].is_none());
     }
 
     #[tokio::test]

@@ -111,17 +111,20 @@ impl HlsPlaylist {
         let first_sequence = self.segments.front().map_or(0, |segment| segment.sequence);
         let _ = writeln!(content, "#EXT-X-MEDIA-SEQUENCE:{first_sequence}");
 
-        let mut init_segment: Option<&str> = None;
+        // The initialization segment the playlist last stated, which reaches
+        // from there to the next discontinuity.
+        let mut mapped: Option<&str> = None;
         for segment in &self.segments {
             if segment.discontinuity {
                 content.push_str("#EXT-X-DISCONTINUITY\n");
+                mapped = None;
             }
-            // The tracks change behind a discontinuity, and so does the
-            // initialization segment that states them: a player reads it again
-            // from there on.
-            if segment.init_segment.as_deref() != init_segment {
-                init_segment = segment.init_segment.as_deref();
-                if let Some(init_segment) = init_segment {
+            // The tracks change behind a discontinuity, and so may the
+            // initialization segment that states them: a player reads the one
+            // that applies again from there on.
+            if segment.init_segment.as_deref() != mapped {
+                mapped = segment.init_segment.as_deref();
+                if let Some(init_segment) = mapped {
                     let _ = writeln!(
                         content,
                         "#EXT-X-MAP:URI=\"{}\"",
@@ -226,5 +229,22 @@ mod tests {
         assert!(m3u8.starts_with("#EXTM3U\n#EXT-X-VERSION:3\n"));
         assert!(m3u8.ends_with("/hls/seg-7.ts\n"));
         assert!(!m3u8.contains("EXT-X-MAP"));
+    }
+
+    #[test]
+    fn a_discontinuity_states_the_initialization_segment_again() {
+        let mut playlist = HlsPlaylist::new();
+        playlist.push_segment(SegmentInfo {
+            discontinuity: false,
+            ..fragment(0, "init-a")
+        });
+        playlist.push_segment(fragment(1, "init-a"));
+
+        let m3u8 = playlist.generate_m3u8(|name, part| format!("/hls/{name}.{}", part.extension()));
+        assert_eq!(m3u8.matches("#EXT-X-MAP").count(), 2);
+        assert_eq!(m3u8.matches("#EXT-X-DISCONTINUITY").count(), 1);
+        assert!(m3u8.contains(
+            "#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"/hls/init-a.mp4\"\n#EXT-X-PROGRAM-DATE-TIME"
+        ));
     }
 }

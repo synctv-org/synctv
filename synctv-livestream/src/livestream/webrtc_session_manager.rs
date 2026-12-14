@@ -1375,7 +1375,7 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n\
     }
 
     /// A running stream hub, with a session manager in front of it.
-    async fn live_hub() -> (WebRtcSessionManager, tokio::task::JoinHandle<()>) {
+    fn live_hub() -> (WebRtcSessionManager, tokio::task::JoinHandle<()>) {
         let (event_sender, event_receiver) = tokio::sync::mpsc::channel(256);
         let mut hub = synctv_xiu::streamhub::StreamsHub::new(event_sender.clone(), event_receiver);
         let task = tokio::spawn(async move { hub.event_loop().await });
@@ -1434,10 +1434,18 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n\
         const SPS: [u8; 4] = [0x67, 0x42, 0x00, 0x1f];
         const PPS: [u8; 2] = [0x68, 0xce];
         let mut config = vec![1, 0x42, 0x00, 0x1f, 0xff, 0xe1];
-        config.extend_from_slice(&u16::try_from(SPS.len()).unwrap().to_be_bytes());
+        config.extend_from_slice(
+            &u16::try_from(SPS.len())
+                .expect("fits the length field")
+                .to_be_bytes(),
+        );
         config.extend_from_slice(&SPS);
         config.push(1);
-        config.extend_from_slice(&u16::try_from(PPS.len()).unwrap().to_be_bytes());
+        config.extend_from_slice(
+            &u16::try_from(PPS.len())
+                .expect("fits the length field")
+                .to_be_bytes(),
+        );
         config.extend_from_slice(&PPS);
         config
     }
@@ -1461,8 +1469,14 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n\
             .expect("the hub takes the sequence header");
         for (index, timestamp) in [0_u32, 40, 80, 120].into_iter().enumerate() {
             let keyframe = index == 0;
-            let nalu = [if keyframe { 0x65 } else { 0x41 }, index as u8];
-            let mut frame = u32::try_from(nalu.len()).unwrap().to_be_bytes().to_vec();
+            let nalu = [
+                if keyframe { 0x65 } else { 0x41 },
+                u8::try_from(index).expect("four frames"),
+            ];
+            let mut frame = u32::try_from(nalu.len())
+                .expect("fits the length field")
+                .to_be_bytes()
+                .to_vec();
             frame.extend_from_slice(&nalu);
             publisher
                 .send(FrameData::Video {
@@ -1484,7 +1498,7 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n\
 
     #[tokio::test]
     async fn whep_viewers_of_a_frame_stream_are_answered_for_its_video() {
-        let (manager, hub) = live_hub().await;
+        let (manager, hub) = live_hub();
         let publisher = publish_h264_stream(&manager).await;
 
         let first = play_whep(&manager, WHEP_VIEWER_OFFER)
@@ -1534,7 +1548,7 @@ a=end-of-candidates\r\n";
 
     #[tokio::test]
     async fn a_stream_webrtc_cannot_carry_is_refused_to_whep_viewers() {
-        let (manager, hub) = live_hub().await;
+        let (manager, hub) = live_hub();
         // Screen video.
         let publisher = publish_frames(&manager).await;
         publisher
@@ -1556,7 +1570,7 @@ a=end-of-candidates\r\n";
 
     #[tokio::test]
     async fn an_offer_without_the_video_of_the_stream_leaves_no_bridge_behind() {
-        let (manager, hub) = live_hub().await;
+        let (manager, hub) = live_hub();
         let publisher = publish_h264_stream(&manager).await;
 
         let error = play_whep(&manager, &h265_viewer_offer())

@@ -828,7 +828,7 @@ impl AacToOpusEncoder {
             // A header without extensions always marshals into its own size.
             let data = packet
                 .marshal()
-                .map_or_else(|_| Bytes::new(), |data| data.freeze());
+                .map_or_else(|_| Bytes::new(), bytes::BytesMut::freeze);
             packets.push(PacketData::Audio { timestamp, data });
         }
         Ok(packets)
@@ -1161,12 +1161,17 @@ mod tests {
         Ok(())
     }
 
+    /// Where a sample of `rate` hertz lies on the timeline of seconds.
+    fn seconds_of(sample: usize, rate: u32) -> f64 {
+        f64::from(u32::try_from(sample).expect("a second of samples fits in a u32"))
+            / f64::from(rate)
+    }
+
     /// One second of a sine of `frequency` hertz, interleaved.
     fn sine(rate: u32, frequency: f64, channels: usize) -> Vec<f32> {
         (0..rate as usize)
             .flat_map(|sample| {
-                let phase =
-                    2.0 * std::f64::consts::PI * frequency * (sample as f64) / f64::from(rate);
+                let phase = 2.0 * std::f64::consts::PI * frequency * seconds_of(sample, rate);
                 std::iter::repeat_n(phase.sin() as f32, channels)
             })
             .collect()
@@ -1201,7 +1206,7 @@ mod tests {
             let mut error = 0.0_f64;
             for sample in resampler.taps..produced - resampler.taps {
                 let ideal =
-                    (2.0 * std::f64::consts::PI * 1_000.0 * (sample as f64) / 48_000.0).sin();
+                    (2.0 * std::f64::consts::PI * 1_000.0 * seconds_of(sample, 48_000)).sin();
                 let deviation = f64::from(output[sample * channels]) - ideal;
                 signal += ideal * ideal;
                 error += deviation * deviation;
@@ -1274,7 +1279,9 @@ mod tests {
         // The left channel, from the first sample the encoder let through: the encoder
         // holds back its first frames.
         let left: Vec<i16> = decoded_all
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|frame| frame[0])
             .skip_while(|sample| sample.unsigned_abs() < 100)
             .collect();

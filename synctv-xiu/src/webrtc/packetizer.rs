@@ -147,10 +147,10 @@ impl VideoPacketizer {
             } else {
                 match codec {
                     VideoCodec::H264 => {
-                        self.fragment_h264(nalu, timestamp, last_of_frame, &mut packets)
+                        self.fragment_h264(nalu, timestamp, last_of_frame, &mut packets);
                     }
                     VideoCodec::H265 => {
-                        self.fragment_h265(nalu, timestamp, last_of_frame, &mut packets)
+                        self.fragment_h265(nalu, timestamp, last_of_frame, &mut packets);
                     }
                 }
             }
@@ -235,7 +235,7 @@ impl VideoPacketizer {
         // A header without extensions always marshals into its own size.
         let data = packet
             .marshal()
-            .map_or_else(|_| Bytes::new(), |data| data.freeze());
+            .map_or_else(|_| Bytes::new(), bytes::BytesMut::freeze);
         PacketData::Video { timestamp, data }
     }
 }
@@ -466,7 +466,7 @@ mod tests {
             .flat_map(|packet| packet.payload[2..].iter().copied())
             .collect();
         assert_eq!(reassembled, nalu[1..]);
-        assert_eq!(packets[2].header.marker, true);
+        assert!(packets[2].header.marker);
     }
 
     #[test]
@@ -528,7 +528,9 @@ mod tests {
         let packets = unmarshal(&packets);
         assert_eq!(packets.len(), 3);
         for packet in &packets {
-            assert_eq!(packet.payload[0], (0x02 & 0x81) | (H265_FU << 1));
+            // Neither the start nor the end of the NAL unit.
+            assert_eq!(packet.payload[0] & 0x81, 0);
+            assert_eq!(packet.payload[0] >> 1, H265_FU);
             assert_eq!(packet.payload[1], 0x01);
             assert_eq!(packet.payload[2] & 0x3f, 1);
         }

@@ -406,7 +406,7 @@ impl RtpBridge {
         ) else {
             return;
         };
-        self.broadcast_video(packets, keyframe);
+        self.broadcast_video(&packets, keyframe);
     }
 
     fn convert_audio(
@@ -439,7 +439,7 @@ impl RtpBridge {
                     None => return Ok(()),
                 };
                 if !packets.is_empty() {
-                    self.broadcast_audio(packets);
+                    self.broadcast_audio(&packets);
                 }
             }
             _ => {}
@@ -466,12 +466,12 @@ impl RtpBridge {
 
     /// Sends the video packets of one frame to every viewer, and keeps them for viewers
     /// that attach before the next keyframe.
-    fn broadcast_video(self: &Arc<Self>, packets: Vec<PacketData>, keyframe: bool) {
+    fn broadcast_video(self: &Arc<Self>, packets: &[PacketData], keyframe: bool) {
         let mut state = self.state.lock();
         if state.finished {
             return;
         }
-        self.send(&mut state, &packets, Some(keyframe));
+        Self::send(&mut state, packets, Some(keyframe));
         if keyframe {
             state.gop.clear();
             state.gop_bytes = 0;
@@ -493,12 +493,12 @@ impl RtpBridge {
         self.leave_state(state);
     }
 
-    fn broadcast_audio(self: &Arc<Self>, packets: Vec<PacketData>) {
+    fn broadcast_audio(self: &Arc<Self>, packets: &[PacketData]) {
         let mut state = self.state.lock();
         if state.finished {
             return;
         }
-        self.send(&mut state, &packets, None);
+        Self::send(&mut state, packets, None);
         self.leave_state(state);
     }
 
@@ -533,7 +533,7 @@ impl RtpBridge {
 
     /// Sends packets to every viewer. A viewer that misses part of a video frame gets no
     /// video until the next keyframe, which it can decode from.
-    fn send(&self, state: &mut BridgeState, packets: &[PacketData], keyframe: Option<bool>) {
+    fn send(state: &mut BridgeState, packets: &[PacketData], keyframe: Option<bool>) {
         let mut closed = Vec::new();
         for viewer in &mut state.viewers {
             let mut incomplete = false;
@@ -698,7 +698,7 @@ mod tests {
     }
 
     /// A stream hub whose event loop runs.
-    async fn hub() -> (Arc<RtpBridgeRegistry>, StreamHubEventSender, JoinHandle<()>) {
+    fn hub() -> (Arc<RtpBridgeRegistry>, StreamHubEventSender, JoinHandle<()>) {
         let (event_sender, event_receiver) = mpsc::channel(256);
         let mut hub = StreamsHub::new(event_sender.clone(), event_receiver);
         let task = tokio::spawn(async move {
@@ -839,7 +839,7 @@ mod tests {
 
     #[tokio::test]
     async fn viewers_start_from_the_cached_gop_and_share_one_bridge() {
-        let (registry, event_sender, hub) = hub().await;
+        let (registry, event_sender, hub) = hub();
         let publisher = publish(&event_sender).await;
         publisher
             .send(FrameData::Video {
@@ -922,7 +922,7 @@ mod tests {
 
     #[tokio::test]
     async fn aac_audio_reaches_viewers_as_opus() -> anyhow::Result<()> {
-        let (registry, event_sender, hub) = hub().await;
+        let (registry, event_sender, hub) = hub();
         let publisher = publish(&event_sender).await;
         publisher
             .send(FrameData::Video {
@@ -1002,7 +1002,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_video_codec_webrtc_cannot_carry_is_refused() {
-        let (registry, event_sender, hub) = hub().await;
+        let (registry, event_sender, hub) = hub();
         let publisher = publish(&event_sender).await;
         // Sorenson Spark, codec id 2: a header byte, then the frame.
         publisher
@@ -1024,7 +1024,7 @@ mod tests {
 
     #[tokio::test]
     async fn video_that_reorders_its_frames_is_refused() {
-        let (registry, event_sender, hub) = hub().await;
+        let (registry, event_sender, hub) = hub();
         let publisher = publish(&event_sender).await;
         publisher
             .send(FrameData::Video {
@@ -1049,7 +1049,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_constant_composition_offset_only_shifts_the_timestamps() {
-        let (registry, event_sender, hub) = hub().await;
+        let (registry, event_sender, hub) = hub();
         let publisher = publish(&event_sender).await;
         publisher
             .send(FrameData::Video {
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_without_a_publisher_is_reported() {
-        let (registry, _, hub) = hub().await;
+        let (registry, _, hub) = hub();
 
         assert!(matches!(
             registry.attach(ROOM, MEDIA, "192.0.2.1:1000").await,

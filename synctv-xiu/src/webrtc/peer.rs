@@ -1302,7 +1302,7 @@ impl BurstPacer {
             return None;
         }
         self.remaining -= 1;
-        if self.remaining > 0 && self.remaining % PACED_PACKETS == 0 {
+        if self.remaining > 0 && self.remaining.is_multiple_of(PACED_PACKETS) {
             Some(PACE_INTERVAL)
         } else {
             None
@@ -1436,7 +1436,7 @@ fn validate_whep_offer(
                         receivable.audio = true;
                     }
                 }
-                RtpCodecKind::Unspecified | _ => continue,
+                RtpCodecKind::Unspecified | _ => {}
             }
         }
     }
@@ -1490,7 +1490,7 @@ fn mark_silent_media_inactive(answer_sdp: &str, mut is_silent: impl FnMut(&str) 
             line,
             "a=sendonly" | "a=recvonly" | "a=sendrecv" | "a=inactive"
         );
-        if direction && media.is_some_and(|kind| is_silent(kind)) {
+        if direction && media.is_some_and(&mut is_silent) {
             marked.push("a=inactive");
         } else {
             marked.push(line);
@@ -1574,13 +1574,8 @@ pub async fn create_whep_session(
         }
     };
     let answer_sdp = mark_silent_media_inactive(&answer_sdp, |kind| {
-        if kind.eq_ignore_ascii_case("audio") {
-            !media.audio
-        } else if kind.eq_ignore_ascii_case("video") {
-            media.video.is_none()
-        } else {
-            false
-        }
+        kind.eq_ignore_ascii_case("audio") && !media.audio
+            || kind.eq_ignore_ascii_case("video") && media.video.is_none()
     });
     let mut audio = None;
     let mut video = None;

@@ -660,6 +660,9 @@ impl WebRtcSessionManager {
             BridgeError::ReorderedVideo => StreamError::InvalidInput(
                 "Stream video reorders its frames, which WebRTC players cannot follow".to_string(),
             ),
+            BridgeError::UnsupportedAudio => StreamError::InvalidInput(
+                "Stream audio codec cannot be carried over WebRTC".to_string(),
+            ),
             BridgeError::Hub(error) => StreamError::StreamHubError(error.to_string()),
             BridgeError::Timeout => {
                 StreamError::StreamHubError("WebRTC bridge subscription timed out".to_string())

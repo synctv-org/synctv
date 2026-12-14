@@ -30,7 +30,7 @@ them for all of its viewers, and starts each viewer from the cached GOP.
 | H.264 | RTP H.264 (RFC 6184) |
 | H.265 | RTP H.265 (RFC 7798) |
 | AAC | Opus, 48 kHz |
-| Other video codecs, video that reorders its frames | Refused; play over HLS or HTTP-FLV |
+| Other video or audio codecs, video that reorders its frames | Refused; play over HLS or HTTP-FLV |
 
 ## S3 storage feature flags
 

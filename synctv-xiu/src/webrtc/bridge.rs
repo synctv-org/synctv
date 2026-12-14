@@ -70,6 +70,8 @@ pub enum BridgeError {
     UnsupportedVideo,
     #[error("stream video reorders its frames, which WebRTC players cannot follow")]
     ReorderedVideo,
+    #[error("stream audio uses a codec WebRTC cannot carry")]
+    UnsupportedAudio,
     #[error("stream carries no media WebRTC can carry")]
     NoMedia,
 }
@@ -82,6 +84,8 @@ pub struct BridgeMedia {
     pub video_reordered: bool,
     /// The stream has video of a codec WebRTC cannot carry.
     pub video_unsupported: bool,
+    /// The stream has audio of a codec the bridge cannot convert to Opus.
+    pub audio_unsupported: bool,
     /// The stream has AAC audio, which the bridge converts to Opus.
     pub audio: bool,
 }
@@ -191,6 +195,8 @@ impl RtpBridgeRegistry {
                 Some(BridgeError::UnsupportedVideo)
             } else if media.video_reordered {
                 Some(BridgeError::ReorderedVideo)
+            } else if media.audio_unsupported {
+                Some(BridgeError::UnsupportedAudio)
             } else if media.video.is_none() && !media.audio {
                 Some(BridgeError::NoMedia)
             } else {
@@ -420,6 +426,8 @@ impl RtpBridge {
             return Ok(());
         };
         if header.sound_format != SoundFormat::AAC as u8 {
+            // Viewers would get a stream without its sound, so they play it another way.
+            self.state.lock().media.audio_unsupported = true;
             return Ok(());
         }
         let Some(payload) = data.get(2..) else {
@@ -431,7 +439,10 @@ impl RtpBridge {
                     converter.audio = Some(encoder);
                     self.state.lock().media.audio = true;
                 }
-                Err(error) => debug!(%error, "stream audio cannot be converted to Opus"),
+                Err(error) => {
+                    debug!(%error, "stream audio cannot be converted to Opus");
+                    self.state.lock().media.audio_unsupported = true;
+                }
             },
             aac_packet_type::AAC_RAW => {
                 let packets = match &mut converter.audio {
@@ -452,6 +463,7 @@ impl RtpBridge {
         self.media_probe.send_if_modified(|probe| {
             let probed = media.video_unsupported
                 || media.video_reordered
+                || media.audio_unsupported
                 || (media.video.is_some() && video_frames >= MEDIA_PROBE_FRAMES);
             if probe.media == *media && probe.probed == probed {
                 return false;
@@ -862,6 +874,7 @@ mod tests {
                 video: Some(VideoCodec::H264),
                 video_reordered: false,
                 video_unsupported: false,
+                audio_unsupported: false,
                 audio: false,
             }
         );
@@ -1017,6 +1030,37 @@ mod tests {
         assert!(matches!(
             registry.attach(ROOM, MEDIA, "192.0.2.1:1000").await,
             Err(BridgeError::UnsupportedVideo)
+        ));
+        assert_eq!(registry.len(), 0);
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn audio_webrtc_cannot_carry_is_refused() {
+        let (registry, event_sender, hub) = hub();
+        let publisher = publish(&event_sender).await;
+        publisher
+            .send(FrameData::Video {
+                timestamp: 0,
+                data: sequence_header(),
+            })
+            .await
+            .expect("the hub takes the sequence header");
+        publish_video(&publisher, 0, 0).await;
+        // MP3, sound format 2: the header byte, then the frame.
+        let flags = (2_u8 << 4) | (3 << 2) | (1 << 1) | 1;
+        publisher
+            .send(FrameData::Audio {
+                timestamp: 0,
+                data: Bytes::from(vec![flags, 1, 2, 3]),
+            })
+            .await
+            .expect("the hub takes the frame");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert!(matches!(
+            registry.attach(ROOM, MEDIA, "192.0.2.1:1000").await,
+            Err(BridgeError::UnsupportedAudio)
         ));
         assert_eq!(registry.len(), 0);
         hub.abort();

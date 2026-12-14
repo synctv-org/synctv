@@ -373,13 +373,21 @@ fn av1_tag_body(packet_type: u8, keyframe: bool, payload: &[u8]) -> Bytes {
     body.freeze()
 }
 
+/// The largest temporal unit assembled from the packets of a publisher. A unit no
+/// frame needs the size of, or a publisher that marks no end to its units, buffers
+/// nothing beyond it.
+const MAX_AV1_TEMPORAL_UNIT_BYTES: usize = 16 * 1024 * 1024;
+
 /// The frames of an AV1 publisher, taken out of the RTP packets of its track.
-#[derive(Default)]
 pub(crate) struct Av1FrameEncoder {
     depacketizer: Av1Depacketizer,
     /// The OBUs of the temporal unit being assembled, each with a size field.
     temporal_unit: Vec<u8>,
     temporal_unit_timestamp: Option<u32>,
+    /// A temporal unit is being assembled: its first packet arrived, and its marked
+    /// end did not. Its first packets may hold nothing whole yet, as fragments of an
+    /// OBU stay with the depacketizer until they are complete.
+    unit_in_progress: bool,
     base_timestamp: Option<u32>,
     /// The record of the sequence header that went out last.
     emitted_record: Option<Bytes>,
@@ -387,26 +395,48 @@ pub(crate) struct Av1FrameEncoder {
     /// A packet of the temporal unit being assembled went missing, so what is
     /// left of it cannot be decoded and is skipped.
     skipping_unit: bool,
+    max_temporal_unit_bytes: usize,
+}
+
+impl Default for Av1FrameEncoder {
+    fn default() -> Self {
+        Self {
+            depacketizer: Av1Depacketizer::default(),
+            temporal_unit: Vec::new(),
+            temporal_unit_timestamp: None,
+            unit_in_progress: false,
+            base_timestamp: None,
+            emitted_record: None,
+            last_sequence: None,
+            skipping_unit: false,
+            max_temporal_unit_bytes: MAX_AV1_TEMPORAL_UNIT_BYTES,
+        }
+    }
 }
 
 impl Av1FrameEncoder {
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
         let mut frames = Vec::new();
         let sequence = packet.header.sequence_number;
-        // A temporal unit starts with a packet that continues no OBU.
-        let starts_unit = self.depacketizer.is_partition_head(&packet.payload);
-        if sequence_jumped_ahead(self.last_sequence, sequence) && !starts_unit {
-            self.skipping_unit = true;
+        // Whether the packet opens an OBU instead of continuing one from the packet
+        // before it. The first packet of a temporal unit does, and so may a later one.
+        let opens_obu = self.depacketizer.is_partition_head(&packet.payload);
+        if self
+            .last_sequence
+            .is_some_and(|last| sequence != last.wrapping_add(1))
+        {
+            // Packets went missing, or arrived late or twice. A unit that lost some
+            // of it cannot be decoded, whatever arrives of it now, so what is left
+            // of the one in progress is skipped. When none is, a unit went missing
+            // whole, and the one the packet opens is taken.
             self.depacketizer = Av1Depacketizer::default();
-        } else if starts_unit {
-            self.skipping_unit = false;
+            self.skipping_unit = self.unit_in_progress || !opens_obu;
         }
         self.last_sequence = Some(sequence);
         if self.skipping_unit {
             if packet.header.marker {
                 self.skipping_unit = false;
-                self.temporal_unit.clear();
-                self.temporal_unit_timestamp = None;
+                self.abandon_unit();
             }
             return Ok(frames);
         }
@@ -415,7 +445,16 @@ impl Av1FrameEncoder {
             .depacketizer
             .depacketize(&packet.payload)
             .map_err(|error| MediaConversionError::InvalidAv1(error.to_string()))?;
-        if self.temporal_unit.is_empty() {
+        if self.temporal_unit.len() + obus.len() > self.max_temporal_unit_bytes {
+            // What is left of the unit is skipped, as after a lost packet.
+            self.skipping_unit = !packet.header.marker;
+            self.abandon_unit();
+            return Err(MediaConversionError::InvalidAv1(
+                "temporal unit exceeds the size a frame needs".to_string(),
+            ));
+        }
+        if !self.unit_in_progress {
+            self.unit_in_progress = true;
             self.temporal_unit_timestamp = Some(packet.header.timestamp);
         }
         self.temporal_unit.extend_from_slice(&obus);
@@ -426,6 +465,7 @@ impl Av1FrameEncoder {
             return Ok(frames);
         };
         let unit = std::mem::take(&mut self.temporal_unit);
+        self.unit_in_progress = false;
         if unit.is_empty() {
             return Ok(frames);
         }
@@ -455,6 +495,13 @@ impl Av1FrameEncoder {
             ),
         });
         Ok(frames)
+    }
+
+    /// Drops the temporal unit being assembled.
+    fn abandon_unit(&mut self) {
+        self.unit_in_progress = false;
+        self.temporal_unit.clear();
+        self.temporal_unit_timestamp = None;
     }
 }
 
@@ -1562,6 +1609,105 @@ mod tests {
         assert_eq!(frame[0], 0xa1);
         // The timeline starts at the first frame that goes out.
         assert_eq!(timestamp, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_lost_inside_a_unit_skips_it_whatever_arrives_of_it() -> Result<()> {
+        // The first packet of a unit: an aggregation header that opens an OBU and
+        // states that it continues in a later packet, then a fragment of the OBU.
+        let mut payload = vec![0x50];
+        payload.extend_from_slice(&av1_frame(false, 3_000)[..600]);
+        let fragment = Packet {
+            header: rtc::rtp::header::Header::default(),
+            payload: Bytes::from(payload),
+        };
+        // A packet that opens an OBU of its own, the end of a unit.
+        let mut payload = vec![0x10];
+        payload.extend_from_slice(&av1_frame(false, 40));
+        let opened = Packet {
+            header: rtc::rtp::header::Header {
+                sequence_number: 3,
+                marker: true,
+                ..Default::default()
+            },
+            payload: Bytes::from(payload),
+        };
+        assert!(
+            Av1Depacketizer::default().is_partition_head(&opened.payload),
+            "the packet opens an OBU"
+        );
+
+        let mut encoder = Av1FrameEncoder::default();
+        let mut frames = Vec::new();
+        frames.extend(encoder.push(&fragment)?);
+        // The two packets after the first are lost. What arrives then opens an
+        // OBU, which still belongs to the unit that lost packets.
+        frames.extend(encoder.push(&opened)?);
+        assert!(
+            frames.is_empty(),
+            "the unit lost packets in the middle, so none of it goes out"
+        );
+
+        for packet in av1_packets(10, 3_000, &av1_unit(&[av1_frame(false, 40)]))? {
+            frames.extend(encoder.push(&packet)?);
+        }
+        assert_eq!(frames.len(), 1, "the next unit arrives whole");
+        Ok(())
+    }
+
+    #[test]
+    fn a_packet_that_arrives_late_or_twice_does_not_change_the_unit_in_progress() -> Result<()> {
+        let mut encoder = Av1FrameEncoder::default();
+        // A unit of two packets.
+        let packets = av1_packets(0, 0, &av1_unit(&[av1_frame(false, 1_500)]))?;
+        assert_eq!(packets.len(), 2, "the frame spans two packets");
+        let mut frames = Vec::new();
+        frames.extend(encoder.push(&packets[0])?);
+        // The first packet again, then the end of the unit.
+        frames.extend(encoder.push(&packets[0])?);
+        frames.extend(encoder.push(&packets[1])?);
+        assert!(
+            frames.is_empty(),
+            "a unit a packet of which arrived twice goes out whole or not at all"
+        );
+
+        for packet in av1_packets(10, 3_000, &av1_unit(&[av1_frame(false, 40)]))? {
+            frames.extend(encoder.push(&packet)?);
+        }
+        assert_eq!(frames.len(), 1, "the next unit arrives whole");
+        Ok(())
+    }
+
+    #[test]
+    fn a_temporal_unit_beyond_the_size_a_frame_needs_is_refused_not_buffered() -> Result<()> {
+        let mut encoder = Av1FrameEncoder {
+            max_temporal_unit_bytes: 100,
+            ..Av1FrameEncoder::default()
+        };
+        // The packet of a unit whose end is never marked, in sequence again and again.
+        let packets = av1_packets(0, 0, &av1_unit(&[av1_frame(false, 60)]))?;
+        assert_eq!(packets.len(), 1);
+        let packet = |sequence: u16| Packet {
+            header: rtc::rtp::header::Header {
+                marker: false,
+                sequence_number: sequence,
+                ..Default::default()
+            },
+            payload: packets[0].payload.clone(),
+        };
+        assert!(encoder.push(&packet(0))?.is_empty());
+        assert!(matches!(
+            encoder.push(&packet(1)),
+            Err(MediaConversionError::InvalidAv1(_))
+        ));
+        // What follows of that unit is skipped, and the next one arrives whole.
+        assert!(encoder.push(&packet(2))?.is_empty());
+        let mut frames = Vec::new();
+        for packet in av1_packets(10, 3_000, &av1_unit(&[av1_frame(false, 40)]))? {
+            frames.extend(encoder.push(&packet)?);
+        }
+        assert_eq!(frames.len(), 1);
         Ok(())
     }
 }

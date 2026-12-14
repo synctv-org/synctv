@@ -10,7 +10,7 @@ import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 
 ## 直播配置控制什么？
 
-`livestream` 控制 WHIP/RTMP 推流、WHEP/RTMP/RTSP/HTTP-FLV 外部拉流、WebRTC 会话、HLS 分片、HTTP-FLV 连接和直播缓存。
+`livestream` 控制 WHIP/RTMP/SRT 推流、WHEP/RTMP/RTSP/HTTP-FLV 外部拉流、WebRTC 会话、HLS 分片、HTTP-FLV 连接和直播缓存。
 
 如果你只使用点播媒体 Provider，这一页大部分配置可以保持默认。
 
@@ -28,6 +28,7 @@ import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 - **WHIP ingest**： 推流端向主 HTTP 服务提交 SDP offer。SyncTV 协商 H.264/Opus，保留 RTP，并生成 H.264/AAC frame。
 - **WHEP playback**： 客户端通过 SDP offer 建立 WebRTC 播放会话。源必须提供 RTP。
 - **RTMP ingest**： 推流端通过 RTMP 连接进入，认证阶段会把 publisher 注册到本节点或共享 registry。
+- **SRT ingest**： 推流端把 MPEG-TS 经 SRT（UDP）送入，经过与 RTMP 相同的认证后，H.264/H.265/AAC 被解复用成 frame 进入同一个 StreamHub。SRT 只做推流入口。
 - **RTSP ingest**： 外部 RTSP 源通过 DESCRIBE/SETUP/PLAY 拉取，经过 RTP 解包后进入同一个 StreamHub。
 - **StreamHub**： 进程内同时分发 RTP packet 和 remux frame。普通 RTMP/RTSP/HTTP-FLV 源只提供 frame。
 - **HTTP-FLV**： 适合低延迟观看。客户端保持长连接，服务端持续写 FLV chunk，并通过写超时保护慢客户端。
@@ -42,7 +43,7 @@ import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 | HLS | 播放器兼容性强，天然按 playlist/segment 拉取，可配共享存储 | 延迟高于 FLV，需要管理分片存储 | 移动端、通用播放器、多副本、对象存储 |
 
 <Aside type="note">
-WHIP 推流可播放为 WHEP、HLS 或 HTTP-FLV。RTMP、RTSP 和 HTTP-FLV 输入提供 HLS/HTTP-FLV；这些输入没有原始 RTP，WHEP 请求会返回源能力错误。
+WHIP 推流可播放为 WHEP、HLS 或 HTTP-FLV。RTMP、SRT、RTSP 和 HTTP-FLV 输入提供 HLS/HTTP-FLV；这些输入没有原始 RTP，WHEP 请求会返回源能力错误。
 </Aside>
 
 ## WHIP 推流与 WHEP 播放
@@ -73,7 +74,7 @@ synctv media add <ROOM_ID> --username alice \
   --name "直播"
 ```
 
-使用 publish-key API 创建密钥后，响应会同时包含 `rtmp_url`、`stream_key` 和 `whip_url`。生产环境设置公开 HTTP(S) origin：
+使用 publish-key API 创建密钥后，响应会同时包含 `rtmp_url`、`stream_key` 和 `whip_url`；开启 SRT 后还包含 `srt_url`。生产环境设置公开 HTTP(S) origin：
 
 ```yaml
 livestream:
@@ -117,6 +118,38 @@ OBS 的 WHIP service 填写响应中的 `whip_url` 和 publish key。GStreamer �
 WHIP 和外部 WHEP 接受 H.264 constrained-baseline（`profile-level-id=42e01f`、`packetization-mode=1`）与 Opus。固定 H.264 profile 可以让未转码的 WHEP RTP 输出保持与 SDP 一致。SyncTV 将 H.264 RTP 解包为 AVC frame，并把 Opus 解码后编码为 AAC，因此同一输入可供 HLS 和 HTTP-FLV 播放。
 
 SyncTV 实现标准 WHIP resource 语义和 WHEP draft resource 语义。云厂商的私有签名参数、私有信令接口、SIMULCAST 控制 API 和专用 ingest SDK 不属于这两个协议；接入此类服务时需要一个标准 WHIP/WHEP endpoint。
+
+## SRT 推流
+
+SRT 通过 UDP 传输 MPEG-TS，靠重传在丢包的网络里保持画质，适合跨公网、Wi-Fi 或移动网络推流。SyncTV 的 SRT 只做推流入口：观看端和 RTMP 一样，继续使用 WHEP、HTTP-FLV 或 HLS。
+
+SRT 默认关闭。开启后监听一个 UDP 端口，所有 SRT 推流会话复用这个端口，防火墙和 LoadBalancer 只需放行它：
+
+```yaml
+livestream:
+  srt:
+    enabled: true
+    port: 9000
+    # 推流端访问的公开 host。留空时沿用 public_rtmp_host。
+    public_host: "srt.example.com"
+    # 接收缓冲时长。越大越能吸收丢包和抖动，延迟也越高。
+    latency_ms: 120
+```
+
+publish-key 响应中的 `srt_url` 已经带好房间、媒体和密钥。它的 StreamID 使用 SRT 的 access control 写法：
+
+```text
+srt://srt.example.com:9000?streamid=#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>
+```
+
+OBS 选择 SRT 输出时，把 `srt://srt.example.com:9000` 填进服务器，把 `#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>` 填进 Stream Key。FFmpeg 需要能在 `ffmpeg -protocols` 里看到 `srt` 的构建：
+
+```bash
+ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac -f mpegts \
+  "srt://srt.example.com:9000?streamid=#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>"
+```
+
+推流端可以发送 H.264、H.265 视频和 AAC 音频，其他编码会被跳过。设置 `livestream.srt.passphrase` 后，推流端必须使用相同的 passphrase：FFmpeg 在 URL 末尾追加 `&passphrase=...`，OBS 填在 Passphrase 字段。不带口令或口令错误的握手会被拒绝。
 
 ## 外部 WHEP 源
 

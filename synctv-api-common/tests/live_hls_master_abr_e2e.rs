@@ -91,6 +91,7 @@ fn config(rtmp_address: std::net::SocketAddr) -> LivestreamConfig {
         hls_s3: HlsS3Options::default(),
         ssrf_guard: SsrfGuard::strict_policy(),
         webrtc_session: synctv_livestream::WebRtcSessionConfig::default(),
+        srt: None,
         transcode: TranscodeConfig {
             enabled: true,
             workers: vec![WorkerConfig {
@@ -209,6 +210,7 @@ async fn hls_master_warms_and_lists_transcode_rung_variants() -> anyhow::Result<
         public_webrtc_base_url: String::new(),
         flv_max_connection_duration_seconds: 86400,
         flv_write_timeout_seconds: 30,
+        srt: Default::default(),
     };
     let deps = LivePlaybackDeps {
         proxy_signing_key: &signing_key,

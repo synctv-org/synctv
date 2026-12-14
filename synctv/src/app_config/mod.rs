@@ -1035,6 +1035,51 @@ impl Default for LivestreamWebRtcConfig {
     }
 }
 
+/// SRT publishing, which takes publishers on one UDP socket.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LivestreamSrtConfig {
+    pub enabled: bool,
+    /// The UDP port publishers reach this node on.
+    pub port: u16,
+    /// The host publishers reach this node at. Empty falls back to the public
+    /// RTMP host.
+    pub public_host: String,
+    /// How long the listener holds what a publisher sends, so that packets
+    /// lost on the way can come in again before they play.
+    pub latency_ms: u16,
+    /// When set, publishers have to state the same passphrase and what they
+    /// send is encrypted.
+    pub passphrase: Option<String>,
+}
+
+impl Default for LivestreamSrtConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 9000,
+            public_host: String::new(),
+            latency_ms: 120,
+            passphrase: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LivestreamSrtConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LivestreamSrtConfig")
+            .field("enabled", &self.enabled)
+            .field("port", &self.port)
+            .field("public_host", &self.public_host)
+            .field("latency_ms", &self.latency_ms)
+            .field(
+                "passphrase",
+                &self.passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LivestreamConfig {
@@ -1054,6 +1099,7 @@ pub struct LivestreamConfig {
     pub flv_max_connection_duration_seconds: u64,
     pub flv_write_timeout_seconds: u64,
     pub webrtc: LivestreamWebRtcConfig,
+    pub srt: LivestreamSrtConfig,
     /// Live transcode (quality rungs); disabled by default.
     pub transcode: synctv_livestream::TranscodeConfig,
 }
@@ -1077,6 +1123,7 @@ impl Default for LivestreamConfig {
             flv_max_connection_duration_seconds: 86400,
             flv_write_timeout_seconds: 30,
             webrtc: LivestreamWebRtcConfig::default(),
+            srt: LivestreamSrtConfig::default(),
             transcode: synctv_livestream::TranscodeConfig::default(),
         }
     }

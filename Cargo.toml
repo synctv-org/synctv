@@ -98,6 +98,7 @@ tokio = { version = "=1.54.2", features = [
 ] }
 tokio-util = { version = "=0.7.20", features = ["codec", "io-util", "rt"] }
 tokio-stream = "=0.1.19"
+socket2 = "=0.5.10"
 
 # gRPC & Protobuf
 tonic = { version = "=0.14.10", default-features = false, features = [
@@ -190,6 +191,8 @@ webauthn-rs = { version = "=0.6.3", features = ["conditional-ui", "danger-allow-
 webauthn-rs-proto = "=0.6.3"
 aes-gcm = "=0.11.1"
 aes = "=0.9.4"
+cipher = "=0.5.2"
+ctr = "=0.10.1"
 cbc = { version = "=0.2.1", features = ["alloc", "block-padding"] }
 ammonia = "=4.2.6"
 http-acl = "=0.14.0"
@@ -203,6 +206,8 @@ hmac = "=0.13.0"
 # login encrypts its session key with it.
 rsa = { version = "=0.10.0", features = ["pkcs1v15"] }
 subtle = "=2.6.1"
+bitflags = "=2.13.2"
+smallvec = "=1.16.6"
 
 # Serialization
 serde = { version = "=1.0.230", features = ["derive"] }

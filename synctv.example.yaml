@@ -448,6 +448,26 @@ livestream:
   # Public HTTP(S) origin used in WHIP publish URLs. When empty, publish-key
   # responses return an origin-relative URL that clients resolve against the API.
   # public_webrtc_base_url: "https://live.example.com"
+  # SRT publishing on one UDP port. Off by default. SRT is for publishing
+  # only; viewers keep using WHEP, HTTP-FLV and HLS.
+  # Environment variables:
+  #   SYNCTV_LIVESTREAM_SRT_ENABLED
+  #   SYNCTV_LIVESTREAM_SRT_PORT
+  #   SYNCTV_LIVESTREAM_SRT_PUBLIC_HOST
+  #   SYNCTV_LIVESTREAM_SRT_LATENCY_MS
+  #   SYNCTV_LIVESTREAM_SRT_PASSPHRASE
+  # srt:
+  #   enabled: true
+  #   port: 9000
+  #   # Host publishers reach this node at over SRT. Empty uses public_rtmp_host.
+  #   public_host: "srt.example.com"
+  #   # How long the listener holds what a publisher sends, so that packets
+  #   # lost on the way can come in again before they play. Higher absorbs more
+  #   # loss and jitter, and adds latency.
+  #   latency_ms: 120
+  #   # When set, publishers have to state the same passphrase (10 to 79 bytes)
+  #   # and what they send is encrypted.
+  #   passphrase: "a-passphrase-of-10-to-79-bytes"
   logging:
     level: "info"
     format: "text"

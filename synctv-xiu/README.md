@@ -11,6 +11,9 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
 - **streamhub** - Central event bus for stream distribution
 - **storage** - Pluggable HLS segment storage (file, memory, S3-compatible object storage)
 - **rtmp** - RTMP protocol (handshake, chunking, sessions)
+- **srt** - SRT publishing (handshake with SYN cookies, AES encryption, live ARQ
+  transport, and the listener that turns the MPEG-TS a publisher sends into
+  StreamHub frames)
 - **rtsp** - RTSP client ingest, RTP over TCP/UDP, Basic/Digest authentication,
   multi-track selection, and H.264/H.265/AAC conversion to StreamHub frames
 - **hls** - HLS protocol (RTMP-to-HLS remuxer, segment management, HTTP server)
@@ -21,7 +24,7 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
 ## WebRTC playback
 
 Every stream in `StreamHub` plays over WHEP. Streams published over WHIP or pulled
-from WHEP sources are forwarded as the RTP packets they arrive as. RTMP, RTSP,
+from WHEP sources are forwarded as the RTP packets they arrive as. RTMP, SRT, RTSP,
 HTTP-FLV, and relay inputs arrive as FLV frames: one bridge per stream converts
 them for all of its viewers, and starts each viewer from the cached GOP.
 
@@ -60,6 +63,25 @@ Supported output mappings:
 RTSP sources are published through the same live stream path as RTMP. HLS exposes a short sliding segment window,
 and HTTP-FLV follows the live edge. The stream pipeline keeps live segments for
 active playback and evicts them as the window advances.
+
+## SRT ingest
+
+`SrtServer` takes publishers on one UDP socket, which every session shares. A
+publisher states the stream it pushes in the `StreamID` of its handshake, in
+the access control form of SRT (`#!::r=<app>/<stream>,m=publish,s=<secret>`), as
+a prefixed path (`publish:<app>/<stream>?token=...`), or as a plain path. It is
+admitted through the publish authenticator the RTMP server uses, registers its
+stream as a user push, and stops with the RTMP server when the stream hub
+restarts. The listener takes no viewers: reading a stream over SRT is refused.
+
+Supported input mappings:
+
+| SRT input | StreamHub / HTTP-FLV | HLS |
+| --- | --- | --- |
+| H.264 | AVC FLV tags | MPEG-TS H.264 |
+| H.265 | HEVC FLV codec ID 12 | MPEG-TS H.265 |
+| AAC | AAC FLV tags | MPEG-TS AAC |
+| Other codecs | Passed over | Passed over |
 
 ## License
 

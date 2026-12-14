@@ -24,6 +24,7 @@ struct LivestreamRuntimeBindings {
 pub struct LivestreamInitOptions {
     pub hls_cleanup_leader: Arc<dyn synctv_core::service::LeaderCheck>,
     pub rtmp_listener: Option<tokio::net::TcpListener>,
+    pub srt_socket: Option<tokio::net::UdpSocket>,
 }
 
 struct CoreRegistryConnectionRuntime {
@@ -104,6 +105,7 @@ pub async fn init_livestream(
     let LivestreamInitOptions {
         hls_cleanup_leader,
         rtmp_listener,
+        srt_socket,
     } = init_options;
 
     let shared_state_profile = SharedStateProfile::for_cluster_runtime(
@@ -138,6 +140,29 @@ pub async fn init_livestream(
         .map_err(|e| anyhow::anyhow!("Failed to read RTMP listener address: {e}"))?;
     info!("RTMP server pre-bound on {}", rtmp_bound_addr);
 
+    // Pre-bind the SRT socket the same way, when SRT is on.
+    let srt_config = config.srt_server_config();
+    let srt_socket = match &srt_config {
+        Some(_) => {
+            let srt_socket_addr: std::net::SocketAddr =
+                config.srt_address().parse().map_err(|e| {
+                    anyhow::anyhow!("Invalid SRT address '{}': {e}", config.srt_address())
+                })?;
+            let srt_socket = match srt_socket {
+                Some(socket) => socket,
+                None => synctv_xiu::srt::server::SrtServer::bind(srt_socket_addr).map_err(|e| {
+                    anyhow::anyhow!("Failed to bind SRT address {srt_socket_addr}: {e}")
+                })?,
+            };
+            let bound_addr = srt_socket
+                .local_addr()
+                .map_err(|e| anyhow::anyhow!("Failed to read SRT listener address: {e}"))?;
+            info!("SRT server pre-bound on {}", bound_addr);
+            Some(srt_socket)
+        }
+        None => None,
+    };
+
     let publisher_registry_for_auth = publisher_registry.clone();
     let user_stream_tracker_for_auth = user_stream_tracker.clone();
 
@@ -167,6 +192,7 @@ pub async fn init_livestream(
             hls_storage_path: config.livestream.hls_storage.path().to_string(),
             hls_s3: hls_s3_options(&config.livestream.hls_storage),
             ssrf_guard: config.security.ssrf_guard(),
+            srt: srt_config,
             webrtc_session: synctv_livestream::WebRtcSessionConfig {
                 enabled: config.livestream.webrtc.enabled,
                 peer: synctv_livestream::WebRtcConfig {
@@ -220,6 +246,7 @@ pub async fn init_livestream(
         .with_auth(rtmp_auth)
         .with_hls_cleanup_leader(hls_cleanup_leader)
         .with_rtmp_listener(rtmp_listener)
+        .with_srt_socket(srt_socket)
         .start()
         .map_err(|e| anyhow::anyhow!("Failed to start livestream: {e}"))?;
 

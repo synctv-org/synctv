@@ -229,6 +229,11 @@ curl -fsS http://localhost:8081/health/ready
 | `livestream.rtmp_port` | 端口 | `1935` | RTMP 推流端口 |
 | `livestream.public_rtmp_host` | 字符串 | `""` | 返回给推流端的公网 RTMP host |
 | `livestream.public_webrtc_base_url` | HTTP(S) origin 或空 | `""` | publish-key 响应中的公开 WHIP origin；空值返回相对 URL |
+| `livestream.srt.enabled` | 布尔值 | `false` | 是否接受 SRT 推流。SRT 只用于推流，不提供 SRT 拉流 |
+| `livestream.srt.port` | 端口 | `9000` | SRT 监听的 UDP 端口，所有 SRT 推流会话复用 |
+| `livestream.srt.public_host` | 字符串 | `""` | 返回给推流端的 SRT host；空值沿用 `livestream.public_rtmp_host` |
+| `livestream.srt.latency_ms` | 毫秒 | `120` | SRT 接收缓冲时长；越大越能吸收丢包和抖动，延迟也越高 |
+| `livestream.srt.passphrase` | secret 字符串 | `""` | SRT 加密口令，10 到 79 字节；空值不加密 |
 | `livestream.gop_cache_size` | 整数 | `2` | 每路流 GOP 缓存数量 |
 | `livestream.stream_timeout_seconds` | 秒数 | `300` | 拉流空闲超时 |
 | `livestream.cleanup_check_interval_seconds` | 秒数 | `60` | 清理检查间隔 |

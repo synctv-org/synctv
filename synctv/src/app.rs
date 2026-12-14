@@ -297,7 +297,7 @@ pub struct Application {
     shutdown: ShutdownCoordinator,
 }
 
-/// TCP listeners supplied by the embedding process.
+/// Listeners supplied by the embedding process.
 ///
 /// A supplied listener stays open from allocation through service startup. This
 /// makes kernel-assigned ports usable without a reserve-then-rebind race.
@@ -307,6 +307,7 @@ pub struct ApplicationPreboundListeners {
     pub health: Option<tokio::net::TcpListener>,
     pub management: Option<tokio::net::TcpListener>,
     pub rtmp: Option<tokio::net::TcpListener>,
+    pub srt: Option<tokio::net::UdpSocket>,
     pub metrics: Option<tokio::net::TcpListener>,
     pub cluster: Option<tokio::net::TcpListener>,
 }
@@ -323,6 +324,13 @@ impl std::fmt::Debug for ApplicationPreboundListeners {
             .field("health", &address(&self.health))
             .field("management", &address(&self.management))
             .field("rtmp", &address(&self.rtmp))
+            .field(
+                "srt",
+                &self
+                    .srt
+                    .as_ref()
+                    .and_then(|socket| socket.local_addr().ok()),
+            )
             .field("metrics", &address(&self.metrics))
             .field("cluster", &address(&self.cluster))
             .finish()
@@ -368,26 +376,10 @@ async fn resolve_tcp_listener(
     listener: &mut Option<tokio::net::TcpListener>,
 ) -> Result<()> {
     if let Some(listener) = listener {
-        let expected_address: SocketAddr = bind_target
-            .parse()
-            .map_err(|error| anyhow::anyhow!("parse {name} bind target {bind_target}: {error}"))?;
         let actual_address = listener
             .local_addr()
             .map_err(|error| anyhow::anyhow!("read pre-bound {name} listener address: {error}"))?;
-        if actual_address.ip() != expected_address.ip() {
-            return Err(anyhow::anyhow!(
-                "pre-bound {name} listener uses address {actual_address}, while configuration specifies {expected_address}"
-            ));
-        }
-        let actual_port = actual_address.port();
-        if *configured_port == 0 {
-            *configured_port = actual_port;
-        } else if *configured_port != actual_port {
-            return Err(anyhow::anyhow!(
-                "pre-bound {name} listener uses port {actual_port}, while configuration specifies {configured_port}"
-            ));
-        }
-        return Ok(());
+        return check_pre_bound(name, &bind_target, configured_port, actual_address);
     }
 
     if *configured_port == 0 {
@@ -404,8 +396,67 @@ async fn resolve_tcp_listener(
     Ok(())
 }
 
-fn reject_unused_listener(name: &str, listener: Option<&tokio::net::TcpListener>) -> Result<()> {
-    if listener.is_some() {
+/// Brings a pre-bound listener and the configured port in line: the listener
+/// has to sit on the address of the configuration, and a port left to the
+/// system takes the one the listener got.
+fn check_pre_bound(
+    name: &str,
+    bind_target: &str,
+    configured_port: &mut u16,
+    actual_address: SocketAddr,
+) -> Result<()> {
+    let expected_address: SocketAddr = bind_target
+        .parse()
+        .map_err(|error| anyhow::anyhow!("parse {name} bind target {bind_target}: {error}"))?;
+    if actual_address.ip() != expected_address.ip() {
+        return Err(anyhow::anyhow!(
+            "pre-bound {name} listener uses address {actual_address}, while configuration specifies {expected_address}"
+        ));
+    }
+    let actual_port = actual_address.port();
+    if *configured_port == 0 {
+        *configured_port = actual_port;
+    } else if *configured_port != actual_port {
+        return Err(anyhow::anyhow!(
+            "pre-bound {name} listener uses port {actual_port}, while configuration specifies {configured_port}"
+        ));
+    }
+    Ok(())
+}
+
+/// Brings a pre-bound UDP socket and the configured port in line, or binds
+/// one when the configuration leaves the port to the system.
+fn resolve_udp_listener(
+    name: &str,
+    bind_target: &str,
+    configured_port: &mut u16,
+    socket: &mut Option<tokio::net::UdpSocket>,
+) -> Result<()> {
+    if let Some(socket) = socket {
+        let actual_address = socket
+            .local_addr()
+            .map_err(|error| anyhow::anyhow!("read pre-bound {name} listener address: {error}"))?;
+        return check_pre_bound(name, bind_target, configured_port, actual_address);
+    }
+
+    if *configured_port == 0 {
+        let address: SocketAddr = bind_target
+            .parse()
+            .map_err(|error| anyhow::anyhow!("parse {name} bind target {bind_target}: {error}"))?;
+        let bound_socket = synctv_xiu::srt::server::SrtServer::bind(address)
+            .map_err(|error| anyhow::anyhow!("bind {name} listener at {bind_target}: {error}"))?;
+        *configured_port = bound_socket
+            .local_addr()
+            .map_err(|error| anyhow::anyhow!("read {name} listener address: {error}"))?
+            .port();
+        *socket = Some(bound_socket);
+    }
+
+    Ok(())
+}
+
+fn reject_unused_listener(name: &str, supplied: bool) -> Result<()> {
+    if supplied {
         return Err(anyhow::anyhow!(
             "a pre-bound {name} listener was supplied while that service is disabled"
         ));
@@ -432,6 +483,17 @@ async fn resolve_prebound_listener_ports(
     )
     .await?;
 
+    if config.livestream.srt.enabled {
+        resolve_udp_listener(
+            "SRT",
+            &config.srt_address(),
+            &mut config.livestream.srt.port,
+            &mut listeners.srt,
+        )?;
+    } else {
+        reject_unused_listener("SRT", listeners.srt.is_some())?;
+    }
+
     if config.health.enabled {
         resolve_tcp_listener(
             "health",
@@ -441,7 +503,7 @@ async fn resolve_prebound_listener_ports(
         )
         .await?;
     } else {
-        reject_unused_listener("health", listeners.health.as_ref())?;
+        reject_unused_listener("health", listeners.health.is_some())?;
     }
 
     if config.metrics.enabled {
@@ -453,7 +515,7 @@ async fn resolve_prebound_listener_ports(
         )
         .await?;
     } else {
-        reject_unused_listener("metrics", listeners.metrics.as_ref())?;
+        reject_unused_listener("metrics", listeners.metrics.is_some())?;
     }
 
     if config.cluster.enabled {
@@ -465,7 +527,7 @@ async fn resolve_prebound_listener_ports(
         )
         .await?;
     } else {
-        reject_unused_listener("cluster", listeners.cluster.as_ref())?;
+        reject_unused_listener("cluster", listeners.cluster.is_some())?;
     }
 
     if config.management.enabled
@@ -482,7 +544,7 @@ async fn resolve_prebound_listener_ports(
         )
         .await?;
     } else {
-        reject_unused_listener("management", listeners.management.as_ref())?;
+        reject_unused_listener("management", listeners.management.is_some())?;
     }
 
     Ok(())
@@ -915,13 +977,17 @@ impl Application {
         Self::start_playback_background_tasks(&infra, &core, &cluster, &mut shutdown);
 
         // Phase 7: Server components (livestream, WebRTC, providers)
+        let mut prebound_listeners = options.prebound_listeners;
+        let rtmp_listener = prebound_listeners.rtmp.take();
+        let srt_socket = prebound_listeners.srt.take();
         let servers = match Self::init_servers(
             &infra,
             &core,
             &cluster,
             &leader,
             &mut shutdown,
-            options.prebound_listeners.rtmp.take(),
+            rtmp_listener,
+            srt_socket,
         )
         .await
         {
@@ -939,7 +1005,7 @@ impl Application {
             cluster,
             servers,
             clock,
-            ServerListenerOverrides::from(options.prebound_listeners),
+            ServerListenerOverrides::from(prebound_listeners),
             shutdown,
         ))
     }
@@ -1790,6 +1856,7 @@ impl Application {
         leader: &LeaderState,
         shutdown: &mut ShutdownCoordinator,
         rtmp_listener: Option<tokio::net::TcpListener>,
+        srt_socket: Option<tokio::net::UdpSocket>,
     ) -> Result<ServerComponents> {
         // Livestream
         let (livestream_state, live_infra, background_handles) = init_livestream(
@@ -1803,6 +1870,7 @@ impl Application {
                     leader_runtime: leader.leader_runtime.clone(),
                 }),
                 rtmp_listener,
+                srt_socket,
             },
             &infra.node_id,
         )

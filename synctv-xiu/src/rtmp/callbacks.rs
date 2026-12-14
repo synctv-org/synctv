@@ -10,7 +10,7 @@ use std::sync::Arc;
 ///
 /// All callbacks are optional. When `None`, the event is simply ignored.
 /// Callbacks must be `Send + Sync` because they are shared across async tasks.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StreamEventCallbacks {
     pub on_publisher_start: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_publisher_stop: Option<Arc<dyn Fn() + Send + Sync>>,

@@ -944,6 +944,11 @@ impl AppConfig {
                     .to_string(),
             );
         }
+        if let Some(srt) = self.srt_server_config()
+            && let Err(error) = srt.validate()
+        {
+            errors.push(format!("livestream.srt: {error}"));
+        }
         if self.livestream.webrtc.max_sdp_bytes == 0 {
             errors.push("livestream.webrtc.max_sdp_bytes must be greater than 0".to_string());
         }

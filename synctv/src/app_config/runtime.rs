@@ -36,6 +36,27 @@ impl AppConfig {
         format_socket_address(&self.server.host, self.livestream.rtmp_port)
     }
 
+    /// Get the SRT listener address.
+    #[must_use]
+    pub fn srt_address(&self) -> String {
+        format_socket_address(&self.server.host, self.livestream.srt.port)
+    }
+
+    /// The configuration of the SRT listener, when SRT is on.
+    #[must_use]
+    pub fn srt_server_config(&self) -> Option<synctv_xiu::srt::config::SrtConfig> {
+        self.livestream.srt.enabled.then(|| {
+            let host = self.server.host.trim();
+            synctv_xiu::srt::config::SrtConfig {
+                bind: host.to_string(),
+                port: self.livestream.srt.port,
+                latency_ms: self.livestream.srt.latency_ms,
+                passphrase: self.livestream.srt.passphrase.clone(),
+                ..synctv_xiu::srt::config::SrtConfig::default()
+            }
+        })
+    }
+
     /// Get dedicated metrics address.
     #[must_use]
     pub fn metrics_address(&self) -> String {
@@ -130,5 +151,15 @@ impl AppConfig {
         }
 
         self.local_publish_host()
+    }
+
+    /// Public SRT host for publisher-facing URLs.
+    #[must_use]
+    pub fn public_srt_host(&self) -> String {
+        if !self.livestream.srt.public_host.is_empty() {
+            return self.livestream.srt.public_host.clone();
+        }
+
+        self.public_rtmp_host()
     }
 }

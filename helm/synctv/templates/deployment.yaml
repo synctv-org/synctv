@@ -189,6 +189,11 @@ spec:
             - name: rtmp
               containerPort: {{ .Values.config.livestream.rtmpPort }}
               protocol: TCP
+            {{- if .Values.config.livestream.srt.enabled }}
+            - name: srt
+              containerPort: {{ .Values.config.livestream.srt.port }}
+              protocol: UDP
+            {{- end }}
             {{- if (.Values.config.server.tls).enabled }}
             - name: https
               containerPort: {{ int ((.Values.config.server.tls).port | default 8443) }}

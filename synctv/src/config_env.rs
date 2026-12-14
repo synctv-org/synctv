@@ -770,6 +770,26 @@ pub(crate) fn apply_env_overrides_with(
         "SYNCTV_LIVESTREAM_PUBLIC_WEBRTC_BASE_URL",
         &mut config.livestream.public_webrtc_base_url,
     );
+    env_override_bool(
+        "SYNCTV_LIVESTREAM_SRT_ENABLED",
+        &mut config.livestream.srt.enabled,
+    )?;
+    env_override_parse(
+        "SYNCTV_LIVESTREAM_SRT_PORT",
+        &mut config.livestream.srt.port,
+    )?;
+    env_override_str(
+        "SYNCTV_LIVESTREAM_SRT_PUBLIC_HOST",
+        &mut config.livestream.srt.public_host,
+    );
+    env_override_parse(
+        "SYNCTV_LIVESTREAM_SRT_LATENCY_MS",
+        &mut config.livestream.srt.latency_ms,
+    )?;
+    env_override_opt_str(
+        "SYNCTV_LIVESTREAM_SRT_PASSPHRASE",
+        &mut config.livestream.srt.passphrase,
+    );
     env_override_parse(
         "SYNCTV_LIVESTREAM_GOP_CACHE_SIZE",
         &mut config.livestream.gop_cache_size,

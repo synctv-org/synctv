@@ -1860,6 +1860,10 @@ message CreateRoomPublishKeyResponse {
   // WHIP resource used with Authorization: Bearer <publish_key>.
   // This is origin-relative unless livestream.public_webrtc_base_url is set.
   string whip_url = 6;
+  // SRT URL that publishes this stream. Its StreamID is in the access control
+  // form `#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>`.
+  // Empty when this node does not take SRT publishers.
+  string srt_url = 7;
 }
 
 message GetRoomStreamInfoRequest {

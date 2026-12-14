@@ -54,6 +54,21 @@ spec:
         - protocol: TCP
           port: {{ .Values.config.livestream.rtmpPort }}
     {{- end }}
+    # Allow SRT ingest (external publishers, UDP)
+    {{- if and .Values.config.livestream.srt.enabled (or .Values.networkPolicy.allowAnySrtSource .Values.networkPolicy.srtSourceCIDRs) }}
+    - from:
+        {{- if .Values.networkPolicy.allowAnySrtSource }}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        {{- end }}
+        {{- range .Values.networkPolicy.srtSourceCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: {{ .Values.config.livestream.srt.port }}
+    {{- end }}
     # Allow STUN traffic (WebRTC NAT traversal, UDP)
     {{- if and .Values.config.webrtc.enableBuiltinStun (or .Values.networkPolicy.allowAnyStunSource .Values.networkPolicy.stunSourceCIDRs) }}
     - from:

@@ -249,7 +249,7 @@ impl SpsParser {
 }
 
 /// Removes the emulation-prevention bytes (`00 00 03`) from a NAL unit payload.
-fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
+pub(crate) fn unescape_rbsp(payload: &[u8]) -> Vec<u8> {
     let mut rbsp = Vec::with_capacity(payload.len());
     let mut zeros = 0usize;
     for &byte in payload {

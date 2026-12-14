@@ -229,6 +229,11 @@ Top-level `logging` receives logs from the database, Redis, caches, proxies, rea
 | `livestream.rtmp_port` | port | `1935` | RTMP ingest port |
 | `livestream.public_rtmp_host` | string | `""` | Public RTMP host returned to publishers |
 | `livestream.public_webrtc_base_url` | HTTP(S) origin or empty | `""` | Public WHIP origin in publish-key responses; empty returns a relative URL |
+| `livestream.srt.enabled` | boolean | `false` | Take SRT publishers. SRT is for publishing only; SRT playback is not offered |
+| `livestream.srt.port` | port | `9000` | UDP port the SRT listener takes publishers on; every SRT session shares it |
+| `livestream.srt.public_host` | string | `""` | SRT host returned to publishers; empty falls back to `livestream.public_rtmp_host` |
+| `livestream.srt.latency_ms` | milliseconds | `120` | Receive buffer of the SRT listener; higher absorbs more loss and jitter, and adds latency |
+| `livestream.srt.passphrase` | secret string | `""` | Passphrase that encrypts what SRT publishers send, 10 to 79 bytes; empty leaves it unencrypted |
 | `livestream.gop_cache_size` | integer | `2` | Number of GOPs cached per stream |
 | `livestream.stream_timeout_seconds` | seconds | `300` | Pull-stream idle timeout |
 | `livestream.cleanup_check_interval_seconds` | seconds | `60` | Cleanup check interval |

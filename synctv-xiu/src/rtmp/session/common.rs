@@ -30,7 +30,7 @@ use {
         utils::Uuid,
     },
     async_trait::async_trait,
-    bytes::{Buf, Bytes, BytesMut},
+    bytes::{Buf, BufMut, Bytes, BytesMut},
     parking_lot::RwLock,
     std::collections::VecDeque,
     std::fmt,
@@ -134,6 +134,39 @@ fn normalize_enhanced_video_data(data: &mut BytesMut) -> Result<bool, SessionErr
     Ok(true)
 }
 
+/// Restates an H.265 video message of the legacy format in the enhanced one (Enhanced RTMP
+/// v1), the only format the specification defines for the codec. Any other video message is
+/// returned unchanged. A frame without a composition time offset goes out as
+/// `CodedFramesX`, which carries none.
+fn enhance_hevc_video(data: Bytes) -> Bytes {
+    const EX_HEADER: u8 = 0x80;
+    const PACKET_TYPE_SEQUENCE_START: u8 = 0;
+    const PACKET_TYPE_CODED_FRAMES: u8 = 1;
+    const PACKET_TYPE_SEQUENCE_END: u8 = 2;
+    const PACKET_TYPE_CODED_FRAMES_X: u8 = 3;
+
+    let Some(&[flags, packet_type]) = data.get(..2) else {
+        return data;
+    };
+    if flags & EX_HEADER != 0 || flags & 0x0f != crate::flv::define::AvcCodecId::HEVC as u8 {
+        return data;
+    }
+    let (enhanced_packet_type, body) = match packet_type {
+        crate::flv::define::avc_packet_type::AVC_SEQHDR => (PACKET_TYPE_SEQUENCE_START, 5),
+        crate::flv::define::avc_packet_type::AVC_EOS => (PACKET_TYPE_SEQUENCE_END, 5),
+        crate::flv::define::avc_packet_type::AVC_NALU if data.get(2..5) == Some(&[0, 0, 0][..]) => {
+            (PACKET_TYPE_CODED_FRAMES_X, 5)
+        }
+        crate::flv::define::avc_packet_type::AVC_NALU => (PACKET_TYPE_CODED_FRAMES, 2),
+        _ => return data,
+    };
+    let mut enhanced = BytesMut::with_capacity(5 + data.len() - body);
+    enhanced.put_u8(flags & 0xf0 | EX_HEADER | enhanced_packet_type);
+    enhanced.extend_from_slice(b"hvc1");
+    enhanced.extend_from_slice(&data[body..]);
+    enhanced.freeze()
+}
+
 fn try_send_prior(
     sender: &FrameDataSender,
     data: FrameData,
@@ -182,6 +215,9 @@ pub struct Common {
     video_timestamps: VecDeque<Instant>,
     audio_timestamps: VecDeque<Instant>,
     metadata_timestamps: VecDeque<Instant>,
+    // Whether the peer decodes or forwards H.265 in the enhanced RTMP format, as it stated in
+    // its connect command or in the response to ours.
+    peer_takes_enhanced_hevc: bool,
 }
 
 impl Common {
@@ -208,6 +244,29 @@ impl Common {
             video_timestamps: VecDeque::with_capacity(MAX_VIDEO_FRAMES_PER_SECOND),
             audio_timestamps: VecDeque::with_capacity(MAX_AUDIO_FRAMES_PER_SECOND),
             metadata_timestamps: VecDeque::with_capacity(MAX_METADATA_FRAMES_PER_SECOND),
+            peer_takes_enhanced_hevc: false,
+        }
+    }
+
+    /// Records whether the peer takes H.265 in the enhanced RTMP format, from what it stated in
+    /// its `connect` command or in the `_result` that answered ours.
+    pub(crate) fn set_peer_takes_enhanced_hevc(&mut self, takes: bool) {
+        self.peer_takes_enhanced_hevc = takes;
+    }
+
+    /// Whether the peer takes H.265 in the enhanced RTMP format.
+    #[cfg(test)]
+    pub(crate) const fn takes_enhanced_hevc(&self) -> bool {
+        self.peer_takes_enhanced_hevc
+    }
+
+    /// A video message in the format the peer takes: H.265 goes to a peer that stated the
+    /// enhanced format in that format, as the legacy one has no definition for the codec.
+    fn video_for_peer(&self, data: Bytes) -> Bytes {
+        if self.peer_takes_enhanced_hevc {
+            enhance_hevc_video(data)
+        } else {
+            data
         }
     }
 
@@ -312,6 +371,7 @@ impl Common {
                         }
                     }
                     FrameData::Video { timestamp, data } => {
+                        let data = self.video_for_peer(data);
                         let data_size = data.len();
                         self.send_video(data, timestamp).await?;
 
@@ -807,10 +867,12 @@ impl fmt::Debug for Common {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytesio::{bytesio_errors::BytesIOError, net_io::NetType, net_io::TNetIO};
+    use crate::rtmp::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
     use crate::rtmp::session::define::SessionType;
     use crate::streamhub::define::FrameDataSender;
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::{Mutex, mpsc};
 
     fn send_publish_result(event: StreamHubEvent) {
         let StreamHubEvent::Publish { result_sender, .. } = event else {
@@ -918,6 +980,162 @@ mod tests {
             unknown.value,
             SessionErrorValue::InvalidEnhancedVideoData(_)
         ));
+    }
+
+    #[test]
+    fn hevc_video_is_restated_in_the_enhanced_format() {
+        // A sequence start.
+        assert_eq!(
+            &enhance_hevc_video(Bytes::from_static(b"\x1c\x00\x00\x00\x00\x01\x02\x03"))[..],
+            b"\x90hvc1\x01\x02\x03"
+        );
+        // A frame without a composition time offset becomes a CodedFramesX message.
+        assert_eq!(
+            &enhance_hevc_video(Bytes::from_static(
+                b"\x2c\x01\x00\x00\x00\x00\x00\x00\x02\x26\x01"
+            ))[..],
+            b"\xa3hvc1\x00\x00\x00\x02\x26\x01"
+        );
+        // A frame with one keeps its bytes in a CodedFrames message.
+        assert_eq!(
+            &enhance_hevc_video(Bytes::from_static(
+                b"\x1c\x01\xff\xff\xfe\x00\x00\x00\x02\x26\x01"
+            ))[..],
+            b"\x91hvc1\xff\xff\xfe\x00\x00\x00\x02\x26\x01"
+        );
+        assert_eq!(
+            &enhance_hevc_video(Bytes::from_static(b"\x2c\x02\x00\x00\x00"))[..],
+            b"\xa2hvc1"
+        );
+    }
+
+    #[test]
+    fn enhanced_hevc_round_trips_through_the_legacy_format() {
+        for (incoming, outgoing) in [
+            (&b"\x90hvc1\x01\x02\x03"[..], &b"\x90hvc1\x01\x02\x03"[..]),
+            (
+                &b"\xa3hvc1\x00\x00\x00\x02\x26\x01"[..],
+                &b"\xa3hvc1\x00\x00\x00\x02\x26\x01"[..],
+            ),
+            (
+                &b"\x91hev1\xff\xff\xfe\x00\x00\x00\x02\x26\x01"[..],
+                &b"\x91hvc1\xff\xff\xfe\x00\x00\x00\x02\x26\x01"[..],
+            ),
+        ] {
+            let mut legacy = BytesMut::from(incoming);
+            assert!(
+                normalize_enhanced_video_data(&mut legacy).expect("valid enhanced video"),
+                "an enhanced message is normalized"
+            );
+            assert_eq!(&enhance_hevc_video(legacy.freeze())[..], outgoing);
+        }
+    }
+
+    #[test]
+    fn other_video_messages_keep_their_format() {
+        // H.264 has a legacy format that every peer takes.
+        let avc = Bytes::from_static(b"\x17\x00\x00\x00\x00\x01\x02\x03\x04\x05");
+        assert_eq!(enhance_hevc_video(avc.clone()), avc);
+        // A message that is already enhanced.
+        let enhanced = Bytes::from_static(b"\x90hvc1\x01\x02\x03");
+        assert_eq!(enhance_hevc_video(enhanced.clone()), enhanced);
+        // A message too short to carry a header.
+        let truncated = Bytes::from_static(b"\x1c");
+        assert_eq!(enhance_hevc_video(truncated.clone()), truncated);
+    }
+
+    #[test]
+    fn video_for_peer_switches_on_what_the_peer_takes() {
+        let (event_sender, _event_receiver) = mpsc::channel(1);
+        let mut common = Common::new(None, event_sender, SessionType::Server, None);
+        let hevc = Bytes::from_static(b"\x2c\x01\x00\x00\x00\x00\x00\x00\x02\x26\x01");
+
+        assert_eq!(common.video_for_peer(hevc.clone()), hevc);
+        common.set_peer_takes_enhanced_hevc(true);
+        assert!(common.takes_enhanced_hevc());
+        assert_eq!(&common.video_for_peer(hevc)[..5], b"\xa3hvc1");
+
+        let avc = Bytes::from_static(b"\x17\x01\x00\x00\x00\x00\x00\x00\x65\x88");
+        assert_eq!(common.video_for_peer(avc.clone()), avc);
+    }
+
+    /// Keeps everything written to it.
+    struct RecordingNetIo(Arc<StdMutex<Vec<u8>>>);
+
+    #[async_trait]
+    impl TNetIO for RecordingNetIo {
+        async fn write(&mut self, bytes: Bytes) -> Result<(), BytesIOError> {
+            self.0.lock().expect("write lock").extend_from_slice(&bytes);
+            Ok(())
+        }
+
+        async fn read(&mut self) -> Result<BytesMut, BytesIOError> {
+            std::future::pending().await
+        }
+
+        async fn read_timeout(&mut self, _duration: Duration) -> Result<BytesMut, BytesIOError> {
+            self.read().await
+        }
+
+        async fn shutdown(&mut self) -> Result<(), BytesIOError> {
+            Ok(())
+        }
+
+        fn get_net_type(&self) -> NetType {
+            NetType::TCP
+        }
+    }
+
+    #[tokio::test]
+    async fn video_frames_reach_the_peer_in_the_format_it_takes() {
+        let written = Arc::new(StdMutex::new(Vec::new()));
+        let io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>> =
+            Arc::new(Mutex::new(Box::new(RecordingNetIo(Arc::clone(&written)))));
+        let (event_sender, _event_receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::channel(8);
+        let mut common = Common::new(
+            Some(ChunkPacketizer::new(Arc::clone(&io))),
+            event_sender,
+            SessionType::Server,
+            None,
+        );
+        common.data_receiver = Some(FrameDataReceiver::bounded(receiver));
+        common.set_peer_takes_enhanced_hevc(true);
+
+        let hevc = Bytes::from_static(b"\x2c\x01\x00\x00\x00\x00\x00\x00\x02\x26\x01");
+        let avc = Bytes::from_static(b"\x17\x01\x00\x00\x00\x00\x00\x00\x65\x88");
+        for data in [hevc, avc] {
+            sender
+                .send(FrameData::Video { timestamp: 0, data })
+                .await
+                .expect("the frame reaches the session");
+        }
+        drop(sender);
+        assert!(matches!(
+            common.send_channel_data().await,
+            Err(SessionError {
+                value: SessionErrorValue::NoMediaDataReceived
+            })
+        ));
+
+        let mut unpacketizer = ChunkUnpacketizer::new();
+        unpacketizer
+            .extend_data(&written.lock().expect("written bytes"))
+            .expect("a valid chunk stream");
+        let mut videos = Vec::new();
+        while let Ok(UnpackResult::Chunks(chunks)) = unpacketizer.read_chunks() {
+            videos.extend(chunks.into_iter().filter_map(|mut chunk| {
+                (chunk.message_header.msg_type_id == msg_type_id::VIDEO)
+                    .then(|| chunk.payload.copy_to_bytes(chunk.payload.remaining()))
+            }));
+        }
+        assert_eq!(
+            videos,
+            [
+                Bytes::from_static(b"\xa3hvc1\x00\x00\x00\x02\x26\x01"),
+                Bytes::from_static(b"\x17\x01\x00\x00\x00\x00\x00\x00\x65\x88"),
+            ]
+        );
     }
 
     #[test]

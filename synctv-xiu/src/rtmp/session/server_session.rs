@@ -25,6 +25,7 @@ use {
         messages::{define::RtmpMessageData, parser::MessageParser},
         netconnection::writer::{
             ConnectProperties, ConnectResponse, NetConnection, declares_enhanced_rtmp,
+            peer_takes_four_cc,
         },
         netstream::writer::NetStreamWriter,
         protocol_control_messages::writer::ProtocolControlMessagesWriter,
@@ -646,6 +647,8 @@ impl ServerSession {
             Some(Amf0ValueType::Number(encoding)) => encoding,
             _ => &define::OBJENCODING_AMF0,
         };
+        self.common
+            .set_peer_takes_enhanced_hevc(peer_takes_four_cc(command_obj, "hvc1"));
 
         let app_name = command_obj.get("app");
         self.app_name = match app_name {

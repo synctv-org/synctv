@@ -20,7 +20,7 @@ use {
         handshake,
         handshake::{define::ClientHandshakeState, handshake_client::SimpleHandshakeClient},
         messages::{define::RtmpMessageData, parser::MessageParser},
-        netconnection::writer::{ConnectProperties, NetConnection},
+        netconnection::writer::{ConnectProperties, NetConnection, peer_takes_four_cc},
         netstream::writer::NetStreamWriter,
         protocol_control_messages::writer::ProtocolControlMessagesWriter,
         user_control_messages::writer::EventMessagesWriter,
@@ -392,7 +392,7 @@ impl ClientSession {
         &mut self,
         command_name: &Amf0ValueType,
         transaction_id: &Amf0ValueType,
-        _command_object: &Amf0ValueType,
+        command_object: &Amf0ValueType,
         others: &mut Vec<Amf0ValueType>,
     ) -> Result<(), SessionError> {
         tracing::info!("[C <- S] on_amf0_command_message...");
@@ -411,6 +411,15 @@ impl ClientSession {
                     if is_transaction_id(*number, define::TRANSACTION_ID_CONNECT) =>
                 {
                     tracing::info!("[C <- S] on_result_connect...");
+                    // The server may state the Enhanced RTMP codecs it takes in either object.
+                    let takes_hevc = std::iter::once(command_object)
+                        .chain(others.first())
+                        .filter_map(|value| match value {
+                            Amf0ValueType::Object(object) => Some(object),
+                            _ => None,
+                        })
+                        .any(|object| peer_takes_four_cc(object, "hvc1"));
+                    self.common.set_peer_takes_enhanced_hevc(takes_hevc);
                     self.on_result_connect().await?;
                 }
                 Amf0ValueType::Number(number)
@@ -451,6 +460,8 @@ impl ClientSession {
 
         let mut netconnection = NetConnection::new(Arc::clone(&self.io));
         let mut properties = ConnectProperties::new_none();
+        // Both session types take the codecs the enhanced format defines.
+        properties.announce_enhanced = true;
 
         let url = format!(
             "rtmp://{domain_name}/{app_name}",
@@ -673,9 +684,14 @@ mod tests {
     use super::{
         ClientSession, ClientSessionConfig, ClientSessionType, RtmpStreamMode, should_forward_media,
     };
+    use crate::flv::amf0::Amf0ValueType;
     use crate::rtmp::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
     use crate::rtmp::handshake::define::RTMP_HANDSHAKE_SIZE;
-    use crate::rtmp::messages::{define::RtmpMessageData, parser::MessageParser};
+    use crate::rtmp::messages::define::{Amf0CommandMessage, RtmpMessageData};
+    use crate::rtmp::messages::parser::MessageParser;
+    use indexmap::IndexMap;
+
+    use super::define;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -849,5 +865,90 @@ mod tests {
 
         handshake.unwrap();
         assert!(session.handshaker.get_remaining_bytes().is_empty());
+    }
+
+    /// Reads what the session writes until its chunk stream yields a command message.
+    async fn read_command(
+        server: &mut TcpStream,
+        unpacketizer: &mut ChunkUnpacketizer,
+    ) -> Box<Amf0CommandMessage> {
+        loop {
+            // Each call takes messages out of the buffer up to a chunk size change, and an
+            // empty buffer is reported as an error: the session then needs more bytes.
+            while let Ok(UnpackResult::Chunks(chunks)) = unpacketizer.read_chunks() {
+                for chunk in chunks {
+                    match MessageParser::new(chunk).parse() {
+                        Ok(Some(RtmpMessageData::Amf0Command(command))) => return command,
+                        Ok(Some(RtmpMessageData::SetChunkSize { chunk_size })) => {
+                            unpacketizer.update_max_chunk_size(chunk_size as usize);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut buffer = [0_u8; 4096];
+            let read = server.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "the session closed the connection");
+            unpacketizer.extend_data(&buffer[..read]).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_announces_the_enhanced_codecs_the_session_takes() {
+        let (mut session, mut server) = connected_session().await;
+
+        let command = tokio::time::timeout(Duration::from_secs(5), async {
+            session.send_connect(&1.0).await.unwrap();
+            read_command(&mut server, &mut ChunkUnpacketizer::new()).await
+        })
+        .await
+        .expect("the connect command arrives");
+        assert_eq!(
+            command.command_name,
+            Amf0ValueType::UTF8String("connect".to_owned())
+        );
+        let Amf0ValueType::Object(properties) = command.command_object else {
+            panic!("the connect command carries its command object");
+        };
+        assert_eq!(
+            properties.get("fourCcList"),
+            Some(&Amf0ValueType::StrictArray(vec![
+                Amf0ValueType::UTF8String("avc1".to_owned()),
+                Amf0ValueType::UTF8String("hvc1".to_owned()),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_result_states_the_codecs_the_server_takes() {
+        let (mut session, _server) = connected_session().await;
+        let result = |server_properties: IndexMap<String, Amf0ValueType>| {
+            RtmpMessageData::Amf0Command(Box::new(Amf0CommandMessage {
+                command_name: Amf0ValueType::UTF8String("_result".to_owned()),
+                transaction_id: Amf0ValueType::Number(f64::from(define::TRANSACTION_ID_CONNECT)),
+                command_object: Amf0ValueType::Object(IndexMap::new()),
+                others: vec![Amf0ValueType::Object(server_properties)],
+            }))
+        };
+
+        // A server that states nothing takes the legacy format only.
+        let mut message = result(IndexMap::new());
+        session
+            .process_messages(&mut message, &0)
+            .await
+            .expect("the connect result is handled");
+        assert!(!session.common.takes_enhanced_hevc());
+
+        let mut properties = IndexMap::new();
+        properties.insert(
+            String::from("fourCcList"),
+            Amf0ValueType::StrictArray(vec![Amf0ValueType::UTF8String("hvc1".to_owned())]),
+        );
+        let mut message = result(properties);
+        session
+            .process_messages(&mut message, &0)
+            .await
+            .expect("the connect result is handled");
+        assert!(session.common.takes_enhanced_hevc());
     }
 }

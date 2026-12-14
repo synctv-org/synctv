@@ -331,6 +331,12 @@ livestream:
   rtmp_port: 1935
   public_rtmp_host: "stream.example.com"
   public_webrtc_base_url: "https://live.example.com"
+  srt:
+    enabled: false
+    port: 9000
+    public_host: "srt.example.com"
+    latency_ms: 120
+    # passphrase: "a-passphrase-of-10-to-79-bytes"
   logging:
     level: "info"
     format: "text"

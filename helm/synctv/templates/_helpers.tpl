@@ -162,6 +162,13 @@ Return the RTMP service name
 {{- end }}
 
 {{/*
+Return the SRT service name
+*/}}
+{{- define "synctv.srtServiceName" -}}
+{{- include "synctv.nameWithSuffix" (list (include "synctv.fullname" .) "srt") }}
+{{- end }}
+
+{{/*
 Return the STUN service name
 */}}
 {{- define "synctv.stunServiceName" -}}

@@ -188,6 +188,17 @@ rtmpService:
   sessionAffinity: ""
   nodePort: 31935
 
+## SRT ingest Service Configuration
+## Rendered only when config.livestream.srt.enabled=true. SRT is UDP: use a
+## LoadBalancer or NodePort that carries UDP.
+srtService:
+  enabled: true
+  type: ClusterIP
+  annotations: {}
+  loadBalancerIP: ""
+  loadBalancerSourceRanges: []
+  nodePort: 31900
+
 ## Built-in STUN Service Configuration
 ## Rendered only when config.webrtc.enableBuiltinStun=true. Many cloud
 ## providers handle UDP load balancers differently from TCP load balancers, so
@@ -530,6 +541,19 @@ config:
     ## Optional public HTTP(S) origin for absolute WHIP publish URLs. Leave empty
     ## to return origin-relative URLs that follow the API request origin.
     publicWebRtcBaseUrl: ""
+    ## SRT publishing on one UDP port. Off by default. SRT is for publishing
+    ## only; viewers keep using WHEP, HTTP-FLV and HLS.
+    srt:
+      enabled: false
+      port: 9000
+      ## Host publishers reach SRT at. Empty uses publicRtmpHost.
+      publicHost: ""
+      ## Receive buffer of the SRT listener in milliseconds.
+      latencyMs: 120
+      ## Optional passphrase that encrypts what publishers send (10 to 79
+      ## bytes). Prefer SYNCTV_LIVESTREAM_SRT_PASSPHRASE in extraEnvVars, read
+      ## from a Secret, over keeping it in the ConfigMap.
+      passphrase: ""
     logging:
       level: info
       format: text
@@ -999,6 +1023,11 @@ networkPolicy:
   # rtmpSourceCIDRs:
   #   - "10.0.0.0/8"
   #   - "192.168.0.0/16"
+  ## Allow SRT traffic from any IPv4 source. Applies when
+  ## config.livestream.srt.enabled=true.
+  allowAnySrtSource: false
+  ## CIDR ranges allowed to send SRT traffic.
+  srtSourceCIDRs: []
   ## Allow built-in STUN traffic from any IPv4 source. Set true when the STUN
   ## Service is intentionally reachable by arbitrary clients.
   allowAnyStunSource: false

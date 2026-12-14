@@ -104,6 +104,43 @@ spec:
   {{- end }}
 ---
 {{- end }}
+{{- if and .Values.config.livestream.srt.enabled .Values.srtService.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "synctv.srtServiceName" . }}
+  labels:
+    {{- include "synctv.labels" . | nindent 4 }}
+    app.kubernetes.io/component: srt
+  {{- with .Values.srtService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.srtService.type }}
+  {{- if eq .Values.srtService.type "LoadBalancer" }}
+  {{- with .Values.srtService.loadBalancerIP }}
+  {{- if ne . "" }}
+  loadBalancerIP: {{ . }}
+  {{- end }}
+  {{- end }}
+  {{- with .Values.srtService.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  ports:
+    - port: {{ .Values.config.livestream.srt.port }}
+      targetPort: srt
+      protocol: UDP
+      name: srt
+      {{- if and (or (eq .Values.srtService.type "NodePort") (eq .Values.srtService.type "LoadBalancer")) .Values.srtService.nodePort }}
+      nodePort: {{ .Values.srtService.nodePort }}
+      {{- end }}
+  selector:
+    {{- include "synctv.appSelectorLabels" . | nindent 4 }}
+---
+{{- end }}
 {{- if and .Values.config.webrtc.enableBuiltinStun .Values.stunService.enabled }}
 apiVersion: v1
 kind: Service

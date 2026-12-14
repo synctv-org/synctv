@@ -285,6 +285,16 @@ data:
       rtmp_port: {{ .Values.config.livestream.rtmpPort }}
       public_rtmp_host: {{ .Values.config.livestream.publicRtmpHost | default "" | quote }}
       public_webrtc_base_url: {{ .Values.config.livestream.publicWebRtcBaseUrl | default "" | quote }}
+      {{- if $livestream.srt.enabled }}
+      srt:
+        enabled: true
+        port: {{ $livestream.srt.port }}
+        public_host: {{ $livestream.srt.publicHost | default "" | quote }}
+        latency_ms: {{ $livestream.srt.latencyMs | default 120 }}
+        {{- if $livestream.srt.passphrase }}
+        passphrase: {{ $livestream.srt.passphrase | quote }}
+        {{- end }}
+      {{- end }}
       logging:
         level: {{ $livestream.logging.level | default "info" | quote }}
         format: {{ $livestream.logging.format | default "text" | quote }}

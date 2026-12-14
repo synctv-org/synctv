@@ -10,7 +10,7 @@ import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
 
 ## What This Config Controls
 
-`livestream` controls WHIP and RTMP publishing, external WHEP/RTMP/RTSP/HTTP-FLV pulls, WebRTC sessions, HLS segments, HTTP-FLV connections, and live caches.
+`livestream` controls WHIP, RTMP and SRT publishing, external WHEP/RTMP/RTSP/HTTP-FLV pulls, WebRTC sessions, HLS segments, HTTP-FLV connections, and live caches.
 
 If you only use on-demand media providers, most values can remain at their defaults.
 
@@ -28,6 +28,7 @@ The livestream subsystem handles ingest, RTP/frame distribution, WHEP/FLV playba
 - **WHIP ingest**: A publisher sends an SDP offer to the main HTTP service. SyncTV negotiates H.264/Opus, keeps RTP, and generates H.264/AAC frames.
 - **WHEP playback**: A client sends an SDP offer and receives WebRTC media. The source must provide RTP.
 - **RTMP ingest**: Publishers connect through RTMP. During authentication, the publisher is registered on the local node or shared registry.
+- **SRT ingest**: A publisher sends an MPEG-TS over SRT (UDP). After the authentication RTMP goes through, its H.264/H.265/AAC is demultiplexed into frames for the same StreamHub. SRT is for publishing only.
 - **RTSP ingest**: External sources are pulled through DESCRIBE/SETUP/PLAY and enter the same StreamHub after RTP depacketization.
 - **StreamHub**: RTP packets and remuxed frames use separate in-process channels. RTMP, RTSP, and HTTP-FLV sources provide frames only.
 - **HTTP-FLV**: Best for low latency. Clients hold long-lived responses, and write timeouts protect the server from slow readers.
@@ -42,7 +43,7 @@ The livestream subsystem handles ingest, RTP/frame distribution, WHEP/FLV playba
 | HLS | Broad player compatibility; playlist/segment pull model; works with shared storage | Higher latency and segment storage management | Mobile clients, generic players, multi-replica deployments, object storage |
 
 <Aside type="note">
-WHIP ingest supports WHEP, HLS, and HTTP-FLV playback. RTMP, RTSP, and HTTP-FLV inputs support HLS/HTTP-FLV. A WHEP request against one of these frame-only inputs returns a source-capability error.
+WHIP ingest supports WHEP, HLS, and HTTP-FLV playback. RTMP, SRT, RTSP, and HTTP-FLV inputs support HLS/HTTP-FLV. A WHEP request against one of these frame-only inputs returns a source-capability error.
 </Aside>
 
 ## WHIP Publishing and WHEP Playback
@@ -73,7 +74,7 @@ synctv media add <ROOM_ID> --username alice \
   --name "Livestream"
 ```
 
-The publish-key API returns `rtmp_url`, `stream_key`, and `whip_url`. Set the public HTTP(S) origin in production:
+The publish-key API returns `rtmp_url`, `stream_key`, and `whip_url`, and `srt_url` once SRT is on. Set the public HTTP(S) origin in production:
 
 ```yaml
 livestream:
@@ -117,6 +118,39 @@ In OBS, select the WHIP service and enter the returned `whip_url` and publish ke
 WHIP and external WHEP accept H.264 constrained baseline (`profile-level-id=42e01f`, `packetization-mode=1`) and Opus. Fixing the H.264 profile keeps untranscoded WHEP RTP output consistent with its SDP. SyncTV depacketizes H.264 into AVC frames and decodes Opus before encoding AAC, so the same input feeds HLS and HTTP-FLV.
 
 SyncTV implements standard WHIP resource semantics and WHEP draft resource semantics. Vendor-specific signatures, signaling APIs, simulcast controls, and ingest SDKs require a gateway that exposes a standard WHIP or WHEP endpoint.
+
+## SRT Publishing
+
+SRT carries an MPEG-TS over UDP and keeps the picture whole on lossy networks through retransmission, which suits publishing across the public internet, Wi-Fi or mobile networks. SRT in SyncTV is for publishing only: viewers keep using WHEP, HTTP-FLV or HLS, as with RTMP.
+
+SRT is off by default. Once on, the listener takes every SRT session on one UDP port, so a firewall or LoadBalancer has to pass that port alone:
+
+```yaml
+livestream:
+  srt:
+    enabled: true
+    port: 9000
+    # The host publishers reach this node at. Empty uses public_rtmp_host.
+    public_host: "srt.example.com"
+    # How long the listener holds what a publisher sends. Higher absorbs
+    # more loss and jitter, and adds latency.
+    latency_ms: 120
+```
+
+The `srt_url` of a publish-key response carries the room, the media and the key. Its StreamID is in the access control form of SRT:
+
+```text
+srt://srt.example.com:9000?streamid=#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>
+```
+
+In OBS, choose the SRT output, enter `srt://srt.example.com:9000` as the server and `#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>` as the stream key. FFmpeg needs a build whose `ffmpeg -protocols` lists `srt`:
+
+```bash
+ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac -f mpegts \
+  "srt://srt.example.com:9000?streamid=#!::r=<room_id>/<media_id>,m=publish,s=<publish_key>"
+```
+
+A publisher can send H.264 or H.265 video and AAC audio; other codecs are passed over. With `livestream.srt.passphrase` set, publishers have to state the same passphrase: FFmpeg takes it as `&passphrase=...` at the end of the URL, OBS in its Passphrase field. A handshake without the passphrase, or with a wrong one, is refused.
 
 ## External WHEP Sources
 

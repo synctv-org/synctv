@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod errors;
 pub mod handshake;
 pub mod packet;
+pub(crate) mod publisher;
 pub mod stream_key;
 pub mod streamid;
 #[cfg(test)]

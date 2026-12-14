@@ -15,15 +15,18 @@ use synctv_xiu::{
     },
     streamhub::{
         define::{
-            NotifyInfo, PubDataType, PublishType, PublisherInfo, StreamHubEvent,
-            StreamHubEventSender, SubDataType, SubscribeType, SubscriberInfo,
+            NotifyInfo, PacketDataReceiver, PubDataType, PublishType, PublisherInfo,
+            StreamHubEvent, StreamHubEventSender, SubDataType, SubscribeType, SubscriberInfo,
         },
         errors::StreamHubErrorValue,
         send_event_with_backpressure_timeout_for,
         stream::StreamIdentifier,
         utils::Uuid,
     },
-    webrtc::{PeerSession, WebRtcConfig, WebRtcError, create_whep_session, create_whip_session},
+    webrtc::{
+        BridgeError, PeerSession, RtpBridge, RtpBridgeRegistry, VideoCodec, WebRtcConfig,
+        WebRtcError, WhepMedia, create_whep_session, create_whip_session,
+    },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -84,8 +87,32 @@ enum SessionKind {
     Whep {
         room_id: String,
         media_id: String,
-        subscriber: SubscriberInfo,
+        source: WhepSource,
     },
+}
+
+/// Where a WHEP session gets the packets it sends a viewer.
+enum WhepSource {
+    /// The stream is published over WHIP, and provides its RTP packets itself.
+    Packets(SubscriberInfo),
+    /// The stream reaches the hub as frames, which a bridge converts for its viewers.
+    Frames {
+        bridge: Arc<RtpBridge>,
+        viewer: Uuid,
+    },
+}
+
+/// Why a stream could not be subscribed to for its RTP packets.
+enum PacketSubscription {
+    /// The stream reaches the hub as frames, and provides no packets of its own.
+    NoRtp,
+    Failed(StreamError),
+}
+
+impl PacketSubscription {
+    fn failed(error: impl Into<StreamError>) -> Self {
+        Self::Failed(error.into())
+    }
 }
 
 impl SessionKind {
@@ -148,6 +175,8 @@ pub struct WebRtcSessionManager {
     capacity: Arc<Semaphore>,
     cancel_token: CancellationToken,
     session_directory: Option<WebRtcSessionDirectory>,
+    /// Converts the frames of the streams that have WebRTC viewers into RTP packets.
+    bridges: Arc<RtpBridgeRegistry>,
 }
 
 impl WebRtcSessionManager {
@@ -159,13 +188,14 @@ impl WebRtcSessionManager {
     ) -> Self {
         let max_sessions = config.max_sessions;
         Self {
-            event_sender,
+            event_sender: event_sender.clone(),
             auth,
             config,
             sessions: Arc::new(DashMap::new()),
             capacity: Arc::new(Semaphore::new(max_sessions)),
             cancel_token: CancellationToken::new(),
             session_directory: None,
+            bridges: RtpBridgeRegistry::new(event_sender),
         }
     }
 
@@ -200,7 +230,8 @@ impl WebRtcSessionManager {
             | WebRtcError::SdpTooLarge { .. }
             | WebRtcError::InvalidSdp(_)
             | WebRtcError::IncompatibleWhipVideoCodec
-            | WebRtcError::NoCompatibleWhipMedia => StreamError::InvalidInput(error.to_string()),
+            | WebRtcError::NoCompatibleWhipMedia
+            | WebRtcError::NoCompatibleWhepMedia => StreamError::InvalidInput(error.to_string()),
             WebRtcError::Negotiation(_)
             | WebRtcError::IceGatheringTimeout(_)
             | WebRtcError::MissingLocalDescription => {
@@ -470,19 +501,14 @@ impl WebRtcSessionManager {
         })
     }
 
-    async fn subscribe_stream(
+    /// Subscribes to the packets of a stream published over WHIP.
+    async fn subscribe_packets(
         &self,
         session_id: Uuid,
         room_id: &str,
         media_id: &str,
         remote_addr: &str,
-    ) -> Result<
-        (
-            synctv_xiu::streamhub::define::PacketDataReceiver,
-            SubscriberInfo,
-        ),
-        StreamError,
-    > {
+    ) -> Result<(PacketDataReceiver, SubscriberInfo), PacketSubscription> {
         let subscriber = SubscriberInfo {
             id: session_id,
             sub_type: SubscribeType::WhepPull,
@@ -501,24 +527,31 @@ impl WebRtcSessionManager {
             info: subscriber.clone(),
             result_sender,
         })
-        .await?;
-        let (receiver, _) = tokio::time::timeout(STREAMHUB_RESULT_TIMEOUT, result_receiver)
+        .await
+        .map_err(PacketSubscription::failed)?;
+        let subscribe = async {
+            let (receiver, _) = result_receiver
+                .await
+                .map_err(|_| {
+                    PacketSubscription::failed(StreamError::StreamHubError(
+                        "WHEP subscribe result channel closed".to_string(),
+                    ))
+                })?
+                .map_err(|error| match error.value {
+                    StreamHubErrorValue::NotCorrectDataSenderType => PacketSubscription::NoRtp,
+                    other => {
+                        PacketSubscription::failed(StreamError::StreamHubError(other.to_string()))
+                    }
+                })?;
+            receiver.packet_receiver.ok_or(PacketSubscription::NoRtp)
+        };
+        let packet_receiver = tokio::time::timeout(STREAMHUB_RESULT_TIMEOUT, subscribe)
             .await
-            .map_err(|_| StreamError::StreamHubError("WHEP subscribe timed out".to_string()))?
             .map_err(|_| {
-                StreamError::StreamHubError("WHEP subscribe result channel closed".to_string())
-            })?
-            .map_err(|error| match error.value {
-                StreamHubErrorValue::NotCorrectDataSenderType => StreamError::InvalidState(
-                    "Active stream does not provide RTP packets for WHEP".to_string(),
-                ),
-                other => StreamError::StreamHubError(other.to_string()),
-            })?;
-        let packet_receiver = receiver.packet_receiver.ok_or_else(|| {
-            StreamError::InvalidState(
-                "Active stream does not provide RTP packets for WHEP".to_string(),
-            )
-        })?;
+                PacketSubscription::failed(StreamError::StreamHubError(
+                    "WHEP subscribe timed out".to_string(),
+                ))
+            })??;
         Ok((packet_receiver, subscriber))
     }
 
@@ -542,23 +575,59 @@ impl WebRtcSessionManager {
         }
         let capacity_permit = self.acquire_capacity()?;
         let session_id = Uuid::new();
-        let (packet_receiver, subscriber) = self
-            .subscribe_stream(session_id, room_id, media_id, remote_addr)
-            .await?;
-        let peer = match create_whep_session(offer_sdp, packet_receiver, &self.config.peer).await {
-            Ok(peer) => peer,
-            Err(error) => {
-                self.unsubscribe_stream(room_id, media_id, subscriber).await;
-                return Err(Self::map_peer_error(&error));
+        // The packets a session sends, the media they belong to, and where they come from.
+        let (packet_receiver, media, queued, source) = match self
+            .subscribe_packets(session_id, room_id, media_id, remote_addr)
+            .await
+        {
+            Ok((packet_receiver, subscriber)) => (
+                packet_receiver,
+                WhepMedia {
+                    video: Some(VideoCodec::H264),
+                    audio: true,
+                },
+                0,
+                WhepSource::Packets(subscriber),
+            ),
+            Err(PacketSubscription::NoRtp) => {
+                // The stream reaches the hub as frames: a bridge converts them for its viewers.
+                let viewer = self
+                    .bridges
+                    .attach(room_id, media_id, remote_addr)
+                    .await
+                    .map_err(Self::map_bridge_error)?;
+                (
+                    viewer.receiver,
+                    WhepMedia {
+                        video: viewer.media.video,
+                        audio: viewer.media.audio,
+                    },
+                    viewer.queued,
+                    WhepSource::Frames {
+                        bridge: Arc::clone(&viewer.bridge),
+                        viewer: viewer.id,
+                    },
+                )
             }
+            Err(PacketSubscription::Failed(error)) => return Err(error),
         };
+        let peer =
+            match create_whep_session(offer_sdp, packet_receiver, media, queued, &self.config.peer)
+                .await
+            {
+                Ok(peer) => peer,
+                Err(error) => {
+                    self.release_whep_source(room_id, media_id, &source).await;
+                    return Err(Self::map_peer_error(&error));
+                }
+            };
         let answer_sdp = peer.answer_sdp.clone();
         let session = Arc::new(ManagedSession::new(
             peer,
             SessionKind::Whep {
                 room_id: room_id.to_string(),
                 media_id: media_id.to_string(),
-                subscriber,
+                source,
             },
             Some(stream_guard),
             capacity_permit,
@@ -578,6 +647,36 @@ impl WebRtcSessionManager {
             session_id: session_id.to_string(),
             answer_sdp,
         })
+    }
+
+    fn map_bridge_error(error: BridgeError) -> StreamError {
+        match error {
+            BridgeError::Hub(error) => StreamError::StreamHubError(error.to_string()),
+            BridgeError::Timeout => {
+                StreamError::StreamHubError("WebRTC bridge subscription timed out".to_string())
+            }
+            BridgeError::StreamEnded => StreamError::InvalidState("Stream ended".to_string()),
+            BridgeError::UnsupportedVideo => StreamError::InvalidState(
+                "Stream video codec cannot be carried over WebRTC".to_string(),
+            ),
+            BridgeError::ReorderedVideo => StreamError::InvalidState(
+                "Stream video reorders its frames, which WebRTC players cannot follow".to_string(),
+            ),
+            BridgeError::NoMedia => {
+                StreamError::InvalidState("Stream carries no media WebRTC can carry".to_string())
+            }
+        }
+    }
+
+    /// Gives back what a WHEP session subscribed to when it sends no more packets.
+    async fn release_whep_source(&self, room_id: &str, media_id: &str, source: &WhepSource) {
+        match source {
+            WhepSource::Packets(subscriber) => {
+                self.unsubscribe_stream(room_id, media_id, subscriber.clone())
+                    .await;
+            }
+            WhepSource::Frames { bridge, viewer } => bridge.detach(*viewer).await,
+        }
     }
 
     async fn unsubscribe_stream(&self, room_id: &str, media_id: &str, subscriber: SubscriberInfo) {
@@ -694,21 +793,24 @@ impl WebRtcSessionManager {
             SessionKind::Whep {
                 room_id,
                 media_id,
-                subscriber,
-            } => {
-                let _ = send_event_with_backpressure_timeout_for(
-                    event_sender,
-                    StreamHubEvent::UnSubscribe {
-                        identifier: StreamIdentifier::Rtmp {
-                            app_name: room_id.clone(),
-                            stream_name: media_id.clone(),
+                source,
+            } => match source {
+                WhepSource::Packets(subscriber) => {
+                    let _ = send_event_with_backpressure_timeout_for(
+                        event_sender,
+                        StreamHubEvent::UnSubscribe {
+                            identifier: StreamIdentifier::Rtmp {
+                                app_name: room_id.clone(),
+                                stream_name: media_id.clone(),
+                            },
+                            info: subscriber.clone(),
                         },
-                        info: subscriber.clone(),
-                    },
-                    STREAMHUB_EVENT_TIMEOUT,
-                )
-                .await;
-            }
+                        STREAMHUB_EVENT_TIMEOUT,
+                    )
+                    .await;
+                }
+                WhepSource::Frames { bridge, viewer } => bridge.detach(*viewer).await,
+            },
         }
         session.stream_guard.lock().take();
         if let Some(directory) = session_directory

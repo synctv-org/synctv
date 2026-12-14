@@ -1271,13 +1271,6 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[1] - pair[0] == OPUS_SAMPLES_PER_PACKET as u32)
         );
-        let rms: f64 = (decoded_all
-            .iter()
-            .map(|sample| f64::from(*sample))
-            .map(|value| value * value)
-            .sum::<f64>()
-            / decoded_all.len() as f64)
-            .sqrt();
         // The left channel, from the first sample the encoder let through: the encoder
         // holds back its first frames.
         let left: Vec<i16> = decoded_all

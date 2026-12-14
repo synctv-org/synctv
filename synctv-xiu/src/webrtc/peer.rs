@@ -1,6 +1,7 @@
 use std::{future::Future, io::Cursor, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use rtc::{
     interceptor::Registry,
     media_stream::MediaStreamTrack,
@@ -50,7 +51,7 @@ use crate::{
     },
 };
 
-use super::media::TrackFrameEncoder;
+use super::media::{TrackFrameEncoder, sprop_parameter_sets};
 
 const MIME_TYPE_H264: &str = "video/H264";
 const MIME_TYPE_OPUS: &str = "audio/opus";
@@ -58,6 +59,9 @@ const H264_BRIDGE_FMTP: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 const OPUS_BRIDGE_FMTP: &str = "minptime=10;useinbandfec=1";
 const PLI_INTERVAL: Duration = Duration::from_secs(3);
+/// How long after the first request for a keyframe the second one goes out. The publisher
+/// may still be completing its handshake when the connection reports connected on this side.
+const KEYFRAME_REQUEST_REPEAT: Duration = Duration::from_millis(200);
 const FRAME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default)]
@@ -119,6 +123,8 @@ pub enum WebRtcError {
 
 type RemoteTrackFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type RemoteTrackHandler = Arc<dyn Fn(Arc<dyn TrackRemote>) -> RemoteTrackFuture + Send + Sync>;
+/// Called whenever the connection reports connected.
+type ConnectedHandler = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 struct SyncTvPeerHandler {
@@ -126,6 +132,7 @@ struct SyncTvPeerHandler {
     gathering_complete: watch::Sender<bool>,
     connection_state: watch::Sender<RTCPeerConnectionState>,
     remote_track_handler: Option<RemoteTrackHandler>,
+    on_connected: Option<ConnectedHandler>,
 }
 
 #[async_trait::async_trait]
@@ -144,6 +151,11 @@ impl PeerConnectionEventHandler for SyncTvPeerHandler {
             }
             RTCPeerConnectionState::Disconnected => {
                 debug!("WebRTC peer disconnected and may still recover");
+            }
+            RTCPeerConnectionState::Connected => {
+                if let Some(on_connected) = &self.on_connected {
+                    on_connected();
+                }
             }
             _ => {}
         }
@@ -457,7 +469,7 @@ fn remote_sends_media(
     true
 }
 
-fn fmtp_parameter<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
+pub(super) fn fmtp_parameter<'a>(fmtp: &'a str, name: &str) -> Option<&'a str> {
     fmtp.split(';').find_map(|parameter| {
         let (key, value) = parameter.trim().split_once('=')?;
         key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
@@ -507,6 +519,9 @@ struct ValidatedWhipOffer {
     session: SessionDescription,
     /// The H.264 formats the offer asks for, registered before the offer is answered.
     h264_formats: Vec<H264Format>,
+    /// The SPS and PPS the offer states out of band, for the sequence header of a publisher
+    /// that sends none in band.
+    parameter_sets: Option<(Bytes, Bytes)>,
 }
 
 fn validate_whip_offer(
@@ -517,6 +532,7 @@ fn validate_whip_offer(
     let session = validate_offer(offer_sdp, config)?;
     let mut has_compatible_media = false;
     let mut h264_formats = Vec::new();
+    let mut parameter_sets = None;
     for media in session
         .media_descriptions
         .iter()
@@ -555,6 +571,9 @@ fn validate_whip_offer(
                     if !h264_formats.contains(&format) {
                         h264_formats.push(format);
                     }
+                    if parameter_sets.is_none() {
+                        parameter_sets = sprop_parameter_sets(&codec.fmtp);
+                    }
                 }
             } else if codec.name.eq_ignore_ascii_case("opus") {
                 let channels = codec.encoding_parameters.parse::<u16>().unwrap_or(0);
@@ -576,6 +595,7 @@ fn validate_whip_offer(
     Ok(ValidatedWhipOffer {
         session,
         h264_formats,
+        parameter_sets,
     })
 }
 
@@ -601,6 +621,8 @@ struct PeerOptions {
     answering_dtls_role: RTCDtlsRole,
     /// H.264 formats of the remote offer that the answer has to accept.
     offered_h264_formats: Vec<H264Format>,
+    /// Called whenever the connection reports connected.
+    on_connected: Option<ConnectedHandler>,
 }
 
 /// Registers every H.264 format of the remote offer, so that the negotiation keeps the
@@ -653,6 +675,7 @@ async fn create_peer_connection(
         gathering_complete: gathering_complete_tx,
         connection_state: connection_state_tx,
         remote_track_handler: options.remote_track_handler,
+        on_connected: options.on_connected,
     });
     let mut builder = PeerConnectionBuilder::new()
         .with_configuration(peer_configuration(config))
@@ -799,6 +822,8 @@ pub async fn create_whep_client_session(
         packet_sender,
         cancel_token.clone(),
         None,
+        None,
+        None,
     );
     let peer = Box::pin(create_peer_connection(
         config,
@@ -856,16 +881,49 @@ pub async fn create_whep_client_session(
     })
 }
 
+/// The video tracks a publisher sends, to ask them for keyframes.
+type KeyframeTargets = Arc<Mutex<Vec<(Arc<dyn TrackRemote>, u32)>>>;
+
+/// Asks every video track of a publisher for a keyframe. The keyframes it sent while the
+/// connection was coming up can have been lost, and a stream is decodable only from one, so
+/// the publisher's next keyframe is requested rather than waited for. The request goes out
+/// twice: a publisher that is still completing its handshake drops the first one.
+fn request_keyframes(targets: &KeyframeTargets) {
+    let targets = targets.lock().clone();
+    tokio::spawn(async move {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(KEYFRAME_REQUEST_REPEAT).await;
+            }
+            for (track, media_ssrc) in &targets {
+                if let Err(error) = track
+                    .write_rtcp(vec![Box::new(PictureLossIndication {
+                        sender_ssrc: 0,
+                        media_ssrc: *media_ssrc,
+                    })])
+                    .await
+                {
+                    debug!(%error, "failed to request a keyframe from a WebRTC publisher");
+                }
+            }
+        }
+    });
+}
+
 fn bridge_remote_track_handler(
     frame_sender: FrameDataSender,
     packet_sender: PacketDataSender,
     cancel_token: CancellationToken,
     media_mode: Option<RtmpStreamMode>,
+    parameter_sets: Option<(Bytes, Bytes)>,
+    keyframe_targets: Option<KeyframeTargets>,
 ) -> RemoteTrackHandler {
     Arc::new(move |track| {
         let frame_sender = frame_sender.clone();
         let packet_sender = packet_sender.clone();
         let cancel_token = cancel_token.clone();
+        let parameter_sets = parameter_sets.clone();
+        let keyframe_targets = keyframe_targets.clone();
         Box::pin(async move {
             let kind = track.kind().await;
             if media_mode.is_some_and(|mode| !whip_accepts_track(mode, kind)) {
@@ -877,6 +935,9 @@ fn bridge_remote_track_handler(
             };
             if kind == RtpCodecKind::Video {
                 spawn_pli_loop(Arc::clone(&track), media_ssrc, cancel_token.clone());
+                if let Some(targets) = keyframe_targets {
+                    targets.lock().push((track.clone(), media_ssrc));
+                }
             }
             spawn_track_reader(
                 track,
@@ -885,6 +946,7 @@ fn bridge_remote_track_handler(
                 packet_sender,
                 frame_sender,
                 cancel_token,
+                parameter_sets,
             );
         })
     })
@@ -918,6 +980,7 @@ fn spawn_track_reader(
     packet_sender: PacketDataSender,
     frame_sender: FrameDataSender,
     cancel_token: CancellationToken,
+    parameter_sets: Option<(Bytes, Bytes)>,
 ) {
     tokio::spawn(async move {
         if kind == RtpCodecKind::Unspecified {
@@ -928,15 +991,15 @@ fn spawn_track_reader(
             warn!("ignoring WebRTC track without a negotiated codec");
             return;
         };
-        let mut frame_encoder = match TrackFrameEncoder::new(kind, &codec.mime_type, codec.channels)
-        {
-            Ok(encoder) => encoder,
-            Err(error) => {
-                warn!(%error, "ignoring unsupported WebRTC media track");
-                cancel_token.cancel();
-                return;
-            }
-        };
+        let mut frame_encoder =
+            match TrackFrameEncoder::new(kind, &codec.mime_type, codec.channels, parameter_sets) {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    warn!(%error, "ignoring unsupported WebRTC media track");
+                    cancel_token.cancel();
+                    return;
+                }
+            };
         loop {
             let event = tokio::select! {
                 () = cancel_token.cancelled() => break,
@@ -1037,14 +1100,22 @@ pub async fn create_whip_session(
     let ValidatedWhipOffer {
         session: offer,
         h264_formats,
+        parameter_sets,
     } = validate_whip_offer(offer_sdp, config, media_mode)?;
     let offer_sdp = offer.to_string();
     let cancel_token = CancellationToken::new();
+    let keyframe_targets: KeyframeTargets = Arc::new(Mutex::new(Vec::new()));
+    let on_connected: ConnectedHandler = {
+        let keyframe_targets = Arc::clone(&keyframe_targets);
+        Arc::new(move || request_keyframes(&keyframe_targets))
+    };
     let remote_track_handler = bridge_remote_track_handler(
         frame_sender.clone(),
         packet_sender,
         cancel_token.clone(),
         Some(media_mode),
+        parameter_sets,
+        Some(keyframe_targets),
     );
     let peer = Box::pin(create_peer_connection(
         config,
@@ -1053,6 +1124,7 @@ pub async fn create_whip_session(
             remote_track_handler: Some(remote_track_handler),
             answering_dtls_role: whip_answering_dtls_role(&offer),
             offered_h264_formats: h264_formats,
+            on_connected: Some(on_connected),
         },
     ))
     .await?;
@@ -1613,6 +1685,70 @@ a=rtpmap:111 opus/48000/2\r\n";
     }
 
     #[test]
+    fn whip_offer_yields_the_parameter_sets_it_states_out_of_band() {
+        const WITH_SPROP: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+a=sendonly\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;sprop-parameter-sets=Z0IAH5WoFAFuQA==,aM4G4g==\r\n";
+
+        let validated = validate_whip_offer(
+            WITH_SPROP,
+            &WebRtcConfig::default(),
+            RtmpStreamMode::Default,
+        )
+        .expect("the offer is accepted");
+        // `Z0IAH5WoFAFuQA==` and `aM4G4g==` are the SPS and the PPS of an encoder.
+        assert_eq!(
+            validated.parameter_sets,
+            Some((
+                Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f, 0x95, 0xa8, 0x14, 0x01, 0x6e, 0x40]),
+                Bytes::from_static(&[0x68, 0xce, 0x06, 0xe2])
+            ))
+        );
+
+        let without = validate_whip_offer(
+            &WITH_SPROP.replace(";sprop-parameter-sets=Z0IAH5WoFAFuQA==,aM4G4g==", ""),
+            &WebRtcConfig::default(),
+            RtmpStreamMode::Default,
+        )
+        .expect("the offer is accepted");
+        assert_eq!(without.parameter_sets, None);
+    }
+
+    #[tokio::test]
+    async fn connection_reports_connected_whenever_the_state_becomes_connected() {
+        let (connection_state, _receiver) = watch::channel(RTCPeerConnectionState::New);
+        let connected = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = SyncTvPeerHandler {
+            cancel_token: CancellationToken::new(),
+            gathering_complete: watch::channel(false).0,
+            connection_state,
+            remote_track_handler: None,
+            on_connected: Some({
+                let connected = Arc::clone(&connected);
+                Arc::new(move || {
+                    connected.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            }),
+        };
+
+        for state in [
+            RTCPeerConnectionState::New,
+            RTCPeerConnectionState::Connecting,
+            RTCPeerConnectionState::Connected,
+            RTCPeerConnectionState::Disconnected,
+            RTCPeerConnectionState::Connected,
+        ] {
+            handler.on_connection_state_change(state).await;
+        }
+        assert_eq!(connected.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn builds_configured_ice_server() {
         let config = WebRtcConfig {
             ice_servers: vec![WebRtcIceServer {
@@ -2002,6 +2138,97 @@ a=rtpmap:111 opus/48000/2\r\n";
             Some("0"),
             "the video section stays open: {answer:#?}"
         );
+
+        whip.close().await?;
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whip_session_emits_the_sequence_header_a_publisher_states_out_of_band() -> Result<()> {
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (publisher, track, ssrc, payload_type, offer) = video_publisher_offer(&config).await?;
+        // The parameter sets of the offer are those of an encoder.
+        let offer = offer
+            .lines()
+            .map(|line| {
+                if line.starts_with("a=fmtp:") {
+                    format!("{line};sprop-parameter-sets=Z0IAH5WoFAFuQA==,aM4G4g==")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let (frame_sender, mut frame_receiver) = mpsc::channel(256);
+        let (packet_sender, _packet_receiver) = mpsc::channel(16);
+        let whip = create_whip_session(
+            &offer,
+            FrameDataSender::bounded(frame_sender),
+            packet_sender,
+            RtmpStreamMode::Default,
+            &config,
+        )
+        .await?;
+        publisher
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whip.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&publisher, Duration::from_secs(5)).await?;
+
+        // The publisher sends keyframes without any parameter set, repeated until the
+        // session has produced both a sequence header and a keyframe.
+        let (sequence, keyframe) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut sequence = None;
+            loop {
+                track
+                    .write_sample(
+                        ssrc,
+                        payload_type,
+                        &Sample {
+                            data: Bytes::from_static(&[0x65, 0x88, 0x84, 0x21]),
+                            duration: Duration::from_millis(33),
+                            ..Sample::new(Instant::now())
+                        },
+                        &[],
+                    )
+                    .await?;
+                while let Ok(Some(frame)) =
+                    tokio::time::timeout(Duration::from_millis(100), frame_receiver.recv()).await
+                {
+                    let FrameData::Video { data, .. } = frame else {
+                        continue;
+                    };
+                    match data.get(1).copied() {
+                        Some(avc_packet_type::AVC_SEQHDR) => sequence = Some(data),
+                        Some(avc_packet_type::AVC_NALU) => {
+                            if let Some(sequence) = sequence.take() {
+                                return Ok::<_, anyhow::Error>((sequence, data));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the sequence header and a keyframe"))??;
+        assert_eq!(&sequence[..5], &[0x17, 0, 0, 0, 0]);
+        let sps = [0x67, 0x42, 0x00, 0x1f, 0x95, 0xa8, 0x14, 0x01, 0x6e, 0x40];
+        let pps = [0x68, 0xce, 0x06, 0xe2];
+        assert!(
+            sequence.windows(sps.len()).any(|window| window == sps),
+            "{sequence:02x?}"
+        );
+        assert!(
+            sequence.windows(pps.len()).any(|window| window == pps),
+            "{sequence:02x?}"
+        );
+        assert_eq!(&keyframe[..5], &[0x17, 1, 0, 0, 0]);
 
         whip.close().await?;
         publisher.connection.close().await?;

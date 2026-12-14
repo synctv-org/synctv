@@ -41,11 +41,15 @@ them for all of its viewers, and starts each viewer from the cached GOP.
 ## RTMP ingest
 
 A publisher that states Enhanced RTMP support in `connect` is offered `avc1`,
-`hvc1`, and `av01`. H.264 and H.265 that arrive in the Enhanced RTMP form are
-rewritten to the classic FLV video header at ingest, so every viewer gets the
-same bytes whichever form the publisher used. AV1 has no classic form: its
-messages stay in the Enhanced RTMP form through StreamHub, HTTP-FLV, and RTMP
-playback, so those players read them as they came in.
+`hvc1`, `av01`, `mp4a`, and `Opus`. H.264 and H.265 that arrive in the Enhanced
+RTMP form are rewritten to the classic FLV video header at ingest, so every
+viewer gets the same bytes whichever form the publisher used. AV1 has no
+classic form: its messages stay in the Enhanced RTMP form through StreamHub,
+HTTP-FLV, and RTMP playback, so those players read them as they came in.
+
+Audio that arrives in the Enhanced RTMP form goes on as AAC, the one audio
+format the outputs carry: `mp4a` in the classic FLV form, `Opus` decoded and
+encoded to AAC, as it is from a WebRTC publisher.
 
 Supported mappings:
 
@@ -55,6 +59,7 @@ Supported mappings:
 | H.265 | HEVC FLV codec ID 12 | MPEG-TS H.265 |
 | AV1 | Enhanced RTMP `av01` messages | Fragmented MP4 |
 | AAC | AAC FLV tags | MPEG-TS AAC, or MP4 in a stream with AV1 video |
+| Opus | AAC FLV tags, transcoded | MPEG-TS AAC |
 
 HLS carries AV1 in fragmented MP4: the playlist names an initialization
 segment that states the tracks, followed by `.mp4` fragments cut at key frames.

@@ -3,6 +3,9 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub enum SoundFormat {
+    /// The Enhanced RTMP form of an audio message: a packet type in the low
+    /// four bits of the first byte, a FourCC after it, then the body.
+    EXTENDED = 9,
     #[default]
     AAC = 10,
     OPUS = 13,

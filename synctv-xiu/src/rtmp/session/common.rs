@@ -1,10 +1,12 @@
+use crate::flv::define::SoundFormat;
 use crate::streamhub::define::{DataSender, StatisticData, StatisticDataSender};
+use crate::webrtc::media::AudioFrameEncoder;
 use tokio::sync::oneshot;
 
 use {
     super::{
         define::SessionType,
-        enhanced::VideoHeader,
+        enhanced::{AUDIO_HEADER_LEN, AudioHeader, VideoHeader, invalid_audio},
         errors::{SessionError, SessionErrorValue},
     },
     crate::rtmp::{
@@ -68,6 +70,14 @@ impl FrameType {
             Self::Metadata => "metadata",
         }
     }
+}
+
+/// The channel count that `OpusHead`, the identification header a sequence
+/// start of Opus carries, states.
+fn opus_head_channels(head: &[u8]) -> Option<u16> {
+    // The magic, the version, then the channel count.
+    let channels = *head.get(9)?;
+    (head.starts_with(b"OpusHead") && channels > 0).then_some(u16::from(channels))
 }
 
 fn usize_to_u32_saturating(value: usize) -> u32 {
@@ -250,6 +260,11 @@ pub struct Common {
     // Whether the peer decodes or forwards H.265 in the enhanced RTMP format, as it stated in
     // its connect command or in the response to ours.
     peer_takes_enhanced_hevc: bool,
+    // Turns the Opus of a publisher that sends it in the enhanced RTMP form
+    // into AAC, the audio the hub carries.
+    opus_to_aac: Option<AudioFrameEncoder>,
+    // The audio FourCC the peer sent that the server passes over, reported once.
+    passed_over_audio: Option<[u8; 4]>,
 }
 
 impl Common {
@@ -278,6 +293,8 @@ impl Common {
             metadata_timestamps: VecDeque::with_capacity(MAX_METADATA_FRAMES_PER_SECOND),
             rate_limit_warnings: [None; FRAME_TYPES],
             peer_takes_enhanced_hevc: false,
+            opus_to_aac: None,
+            passed_over_audio: None,
         }
     }
 
@@ -526,6 +543,10 @@ impl Common {
             return Ok(());
         }
 
+        if let Some(header) = super::enhanced::audio_header(data)? {
+            return self.on_extended_audio(&header, data, timestamp);
+        }
+
         let frame = data.split().freeze();
         let channel_data = FrameData::Audio {
             timestamp,
@@ -533,6 +554,87 @@ impl Common {
         };
 
         self.send_frame_to_channel(channel_data, "Audio")
+    }
+
+    /// An audio message in the enhanced RTMP form. AAC goes on in the classic
+    /// form. Opus goes on as AAC, as it does from a WebRTC publisher, so that
+    /// every output carries the sound.
+    fn on_extended_audio(
+        &mut self,
+        header: &AudioHeader,
+        data: &mut BytesMut,
+        timestamp: u32,
+    ) -> Result<(), SessionError> {
+        use crate::flv::define::aac_packet_type as aac;
+        use crate::flv::define::enhanced_video as enhanced;
+
+        let packet_type = header.packet_type;
+        match (&header.four_cc, packet_type) {
+            (b"mp4a", aac::AAC_SEQHDR | aac::AAC_RAW) => {
+                // The classic header: AAC, any rate, 16 bits, stereo.
+                let body = data.split_off(AUDIO_HEADER_LEN);
+                data.clear();
+                data.put_u8((SoundFormat::AAC as u8) << 4 | 0x0f);
+                data.put_u8(packet_type);
+                data.extend_from_slice(&body);
+                let frame = data.split().freeze();
+                self.send_frame_to_channel(
+                    FrameData::Audio {
+                        timestamp,
+                        data: frame,
+                    },
+                    "Audio",
+                )
+            }
+            (b"Opus", enhanced::PACKET_TYPE_SEQUENCE_START) => {
+                // An empty identification header leaves the channel count to
+                // the decoder, which reads mono in stereo.
+                let channels = opus_head_channels(&data[AUDIO_HEADER_LEN..]).unwrap_or(2);
+                let mut opus_to_aac = AudioFrameEncoder::new(channels).map_err(|error| {
+                    invalid_audio(format!("the Opus decoder cannot start: {error}"))
+                })?;
+                // The AAC sequence header goes out where the publisher sent its
+                // own, ahead of any sound, as it does from an AAC publisher.
+                let sequence_header = opus_to_aac.take_sequence_header();
+                self.opus_to_aac = Some(opus_to_aac);
+                match sequence_header {
+                    Some(frame) => self.send_frame_to_channel(frame, "Audio"),
+                    None => Ok(()),
+                }
+            }
+            (
+                b"Opus",
+                enhanced::PACKET_TYPE_CODED_FRAMES | enhanced::PACKET_TYPE_CODED_FRAMES_X,
+            ) => {
+                let Some(opus_to_aac) = self.opus_to_aac.as_mut() else {
+                    // The audio that comes before a sequence start waits for it.
+                    return Ok(());
+                };
+                // Opus runs on a clock of 48 000 ticks a second.
+                let frames = opus_to_aac
+                    .push_opus(&data[AUDIO_HEADER_LEN..], timestamp.wrapping_mul(48))
+                    .map_err(|error| {
+                        invalid_audio(format!("the Opus audio cannot be decoded: {error}"))
+                    })?;
+                for frame in frames {
+                    self.send_frame_to_channel(frame, "Audio")?;
+                }
+                Ok(())
+            }
+            // The metadata and the end of a sequence carry no sound.
+            (b"Opus", _) => Ok(()),
+            (four_cc, packet_type) => {
+                if self.passed_over_audio != Some(*four_cc) {
+                    self.passed_over_audio = Some(*four_cc);
+                    tracing::warn!(
+                        four_cc = ?four_cc,
+                        packet_type,
+                        "passing over audio of a FourCC the server does not take"
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     pub(crate) fn on_meta_data(
@@ -1486,5 +1588,136 @@ mod tests {
             .await
             .expect("timed-out subscribe should emit rollback unsubscribe");
         assert_unsubscribe_event(rollback, "live", "room/stream");
+    }
+
+    /// A session whose frames go to a channel the test reads.
+    fn publisher_frames(capacity: usize) -> (Common, FrameDataReceiver) {
+        let (event_sender, _event_rx) = mpsc::channel(1);
+        let mut common = Common::new(None, event_sender, SessionType::Server, None);
+        let (sender, receiver) = FrameDataSender::budgeted(capacity, 1 << 20);
+        common.data_sender = Some(sender);
+        (common, receiver)
+    }
+
+    /// The audio frames the channel holds, with their timestamps.
+    fn audio_frames(receiver: &mut FrameDataReceiver) -> Vec<(u32, Bytes)> {
+        let mut frames = Vec::new();
+        while let Ok(FrameData::Audio { timestamp, data }) = receiver.try_recv() {
+            frames.push((timestamp, data));
+        }
+        frames
+    }
+
+    /// An audio message in the enhanced RTMP form.
+    fn enhanced_audio(packet_type: u8, four_cc: &[u8; 4], body: &[u8]) -> BytesMut {
+        let mut message = BytesMut::from(&[(SoundFormat::EXTENDED as u8) << 4 | packet_type][..]);
+        message.extend_from_slice(four_cc);
+        message.extend_from_slice(body);
+        message
+    }
+
+    #[tokio::test]
+    async fn enhanced_aac_goes_on_in_the_classic_form() {
+        let (mut common, mut receiver) = publisher_frames(16);
+        common
+            .on_audio_data(&mut enhanced_audio(0, b"mp4a", &[0x12, 0x10]), 0)
+            .expect("sequence start");
+        common
+            .on_audio_data(&mut enhanced_audio(1, b"mp4a", &[0x11, 0x22]), 40)
+            .expect("coded frames");
+
+        assert_eq!(
+            audio_frames(&mut receiver),
+            vec![
+                (0, Bytes::from_static(&[0xaf, 0x00, 0x12, 0x10])),
+                (40, Bytes::from_static(&[0xaf, 0x01, 0x11, 0x22])),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn opus_over_enhanced_rtmp_goes_on_as_aac() -> anyhow::Result<()> {
+        let (mut common, mut receiver) = publisher_frames(1_024);
+        let mut opus = opus::Encoder::new(48_000, opus::Channels::Mono, opus::Application::Audio)?;
+
+        // Sound that arrives before the sequence start waits for it, and the
+        // metadata of Opus carries none.
+        let mut payload = vec![0_u8; 1_000];
+        let silence = vec![0_i16; 960];
+        let written = opus.encode(&silence, &mut payload)?;
+        common
+            .on_audio_data(&mut enhanced_audio(1, b"Opus", &payload[..written]), 0)
+            .expect("coded frames before the sequence start");
+        common
+            .on_audio_data(&mut enhanced_audio(4, b"Opus", &[0, 4]), 0)
+            .expect("metadata");
+        assert!(audio_frames(&mut receiver).is_empty());
+
+        // The identification header states one channel; then half a second of
+        // a 440 Hz tone in packets of 20 ms.
+        let head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, 0x80, 0x0b, 0x80, 0xbb, 0, 0, 0,
+            0, 0,
+        ];
+        common
+            .on_audio_data(&mut enhanced_audio(0, b"Opus", &head), 0)
+            .expect("sequence start");
+        let mut pcm = vec![0_i16; 960];
+        for packet in 0..25_u32 {
+            for (index, sample) in pcm.iter_mut().enumerate() {
+                let phase = f64::from(index as u32) / 48_000.0 * 440.0 * std::f64::consts::TAU;
+                *sample = (phase.sin() * 8_000.0) as i16;
+            }
+            let written = opus.encode(&pcm, &mut payload)?;
+            common
+                .on_audio_data(
+                    &mut enhanced_audio(1, b"Opus", &payload[..written]),
+                    packet * 20,
+                )
+                .expect("coded frames");
+        }
+
+        let frames = audio_frames(&mut receiver);
+        let Some((first_timestamp, first)) = frames.first() else {
+            anyhow::bail!("no audio went out");
+        };
+        assert_eq!(
+            &first[..],
+            &[0xaf, 0x00, 0x11, 0x90],
+            "the AAC sequence header comes first"
+        );
+        assert_eq!(*first_timestamp, 0);
+        let coded = &frames[1..];
+        // An AAC frame holds 1024 samples, so half a second makes fewer frames than the 25 packets of 960 samples.
+        assert!(
+            (20..25).contains(&coded.len()),
+            "{} AAC frames went out",
+            coded.len()
+        );
+        assert!(
+            coded
+                .iter()
+                .all(|(_, frame)| frame.starts_with(&[0xaf, 0x01]) && frame.len() > 2)
+        );
+        let timestamps = coded
+            .iter()
+            .map(|(timestamp, _)| *timestamp)
+            .collect::<Vec<_>>();
+        assert_eq!(timestamps, {
+            let mut sorted = timestamps.clone();
+            sorted.sort_unstable();
+            sorted
+        });
+        assert!(timestamps.last().is_some_and(|last| *last < 500));
+
+        // A FourCC the server does not take goes nowhere, and is reported once.
+        common
+            .on_audio_data(&mut enhanced_audio(1, b"vorb", &[0, 1]), 600)
+            .expect("an unsupported FourCC");
+        common
+            .on_audio_data(&mut enhanced_audio(1, b"vorb", &[0, 1]), 620)
+            .expect("an unsupported FourCC again");
+        assert_eq!(audio_frames(&mut receiver).len(), 0);
+        Ok(())
     }
 }

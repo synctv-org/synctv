@@ -916,6 +916,8 @@ mod tests {
                 Amf0ValueType::UTF8String("avc1".to_owned()),
                 Amf0ValueType::UTF8String("hvc1".to_owned()),
                 Amf0ValueType::UTF8String("av01".to_owned()),
+                Amf0ValueType::UTF8String("mp4a".to_owned()),
+                Amf0ValueType::UTF8String("Opus".to_owned()),
             ]))
         );
     }

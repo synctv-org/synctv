@@ -360,7 +360,8 @@ pub(crate) struct AudioFrameEncoder {
 }
 
 impl AudioFrameEncoder {
-    fn new(channels: u16) -> Result<Self, MediaConversionError> {
+    /// `channels` is the channel count of the Opus stream to decode.
+    pub(crate) fn new(channels: u16) -> Result<Self, MediaConversionError> {
         let (opus_channels, input_channels) = if channels == 1 {
             (Channels::Mono, 1)
         } else {
@@ -408,15 +409,31 @@ impl AudioFrameEncoder {
     }
 
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
-        let mut frames = Vec::new();
-        if !self.sequence_header_sent {
-            frames.push(FrameData::Audio {
-                timestamp: 0,
-                data: audio_tag_body(aac_packet_type::AAC_SEQHDR, &[0x11, 0x90]),
-            });
-            self.sequence_header_sent = true;
+        self.push_opus(&packet.payload, packet.header.timestamp)
+    }
+
+    /// The AAC sequence header of the output, the first time it is asked for.
+    pub(crate) fn take_sequence_header(&mut self) -> Option<FrameData> {
+        if self.sequence_header_sent {
+            return None;
         }
-        let packet_timestamp = packet.header.timestamp;
+        self.sequence_header_sent = true;
+        Some(FrameData::Audio {
+            timestamp: 0,
+            data: audio_tag_body(aac_packet_type::AAC_SEQHDR, &[0x11, 0x90]),
+        })
+    }
+
+    /// Decodes one Opus packet, `payload`, that plays from `timestamp` on the 48 kHz
+    /// clock of Opus, and encodes what it decoded as AAC.
+    pub(crate) fn push_opus(
+        &mut self,
+        payload: &[u8],
+        timestamp: u32,
+    ) -> Result<Vec<FrameData>, MediaConversionError> {
+        let mut frames = Vec::new();
+        frames.extend(self.take_sequence_header());
+        let packet_timestamp = timestamp;
         self.base_timestamp.get_or_insert(packet_timestamp);
         if self
             .next_packet_timestamp
@@ -427,7 +444,7 @@ impl AudioFrameEncoder {
         } else if self.pcm_start_timestamp.is_none() {
             self.pcm_start_timestamp = Some(packet_timestamp);
         }
-        let decoded_samples = self.decode(&packet.payload)?;
+        let decoded_samples = self.decode(payload)?;
         self.next_packet_timestamp = Some(packet_timestamp.wrapping_add(decoded_samples));
 
         let samples_per_frame = AAC_SAMPLES_PER_FRAME * AAC_CHANNELS;

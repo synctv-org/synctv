@@ -2098,6 +2098,97 @@ async fn real_avc_aac_rtmp_pipeline_is_decodable_through_play_flv_and_hls() -> R
 }
 
 #[tokio::test]
+async fn opus_over_enhanced_rtmp_plays_as_aac_through_flv_and_hls() -> Result<()> {
+    use opus::{Application, Channels, Encoder as OpusEncoder};
+
+    let video = avc_fixture()?;
+    let server = start_server().await?;
+    let mut publisher = RtmpPublisher::connect(server.address, APP, STREAM).await?;
+    let state = wait_for_playlist(&server).await;
+    // The playlist registers before its processor subscribes to the stream.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (flv_rx, flv_task) = start_flv_capture(&server).await?;
+
+    publisher.send_raw_video(0, &video.sequence_header).await?;
+    // The sequence start of Opus: the identification header of a mono stream.
+    publisher
+        .send_raw_audio(
+            0,
+            &[
+                0x90, b'O', b'p', b'u', b's', b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1,
+                0x80, 0x0b, 0x80, 0xbb, 0, 0, 0, 0, 0,
+            ],
+        )
+        .await?;
+    // 3 s of a 440 Hz tone in packets of 20 ms, with pictures over it.
+    let mut opus = OpusEncoder::new(48_000, Channels::Mono, Application::Audio)?;
+    let mut pcm = vec![0_i16; 960];
+    let mut payload = vec![0_u8; 1_000];
+    for packet in 0..150_u32 {
+        let timestamp = packet * 20;
+        if packet % 25 == 0 {
+            publisher
+                .send_raw_video(timestamp, &video.access_units[0].flv_tag)
+                .await?;
+        }
+        for (index, sample) in pcm.iter_mut().enumerate() {
+            *sample = tone_sample(index);
+        }
+        let written = opus.encode(&pcm, &mut payload)?;
+        let mut message = vec![0x91, b'O', b'p', b'u', b's'];
+        message.extend_from_slice(&payload[..written]);
+        publisher.send_raw_audio(timestamp, &message).await?;
+        // Under the 200 audio packets a second the server takes.
+        tokio::time::sleep(Duration::from_millis(6)).await;
+    }
+    publisher.close();
+
+    let segments = wait_for_ended_segments(&server, &state).await?;
+    let mut hls_video = Vec::new();
+    let mut hls_audio = Vec::new();
+    for segment in &segments {
+        let inspection = inspect_ts(segment)?;
+        assert_ts_tracks(&inspection, &[(0x101, 0x1b, 0xe0), (0x102, 0x0f, 0xc0)]);
+        hls_video.extend_from_slice(&extract_ts_elementary_stream(segment, 0x101)?);
+        hls_audio.extend_from_slice(&extract_ts_elementary_stream(segment, 0x102)?);
+    }
+    anyhow::ensure!(
+        AvcDecoder::new().decode_stream(&hls_video)?.len() >= 2,
+        "HLS decoded too few pictures"
+    );
+    let (audio_samples, non_silent) = decode_adts_stream(&hls_audio)?;
+    anyhow::ensure!(
+        audio_samples > 20_000 && non_silent,
+        "the HLS output holds {audio_samples} AAC samples that carry sound: {non_silent}"
+    );
+
+    // HTTP-FLV carries the sound as AAC, in the classic form every player reads.
+    let flv_tags = finish_flv_capture(flv_rx, flv_task).await?;
+    let mut sequence_headers = 0;
+    let mut frames = 0;
+    for tag in &flv_tags {
+        if tag.first() != Some(&8) {
+            continue;
+        }
+        let body = flv_tag_body(tag, 8)?;
+        match body.get(1) {
+            Some(0) if body.starts_with(&[0xaf, 0x00]) => sequence_headers += 1,
+            Some(1) if body.starts_with(&[0xaf, 0x01]) => frames += 1,
+            _ => anyhow::bail!("HTTP-FLV carries audio that is not AAC: {body:02x?}"),
+        }
+    }
+    // The capture takes the start of the stream only, by its bounded channel.
+    anyhow::ensure!(
+        sequence_headers == 1,
+        "{sequence_headers} AAC sequence headers"
+    );
+    anyhow::ensure!(frames >= 10, "HTTP-FLV carries {frames} AAC frames");
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn ffmpeg_libavformat_rtmp_avc_aac_is_decodable_through_flv_and_hls() -> Result<()> {
     let video = avc_fixture()?;
     let audio = aac_fixture()?;
@@ -2308,6 +2399,13 @@ async fn real_av1_rtmp_pipeline_reaches_play_and_http_flv_as_it_came() -> Result
 
     server.stop().await;
     Ok(())
+}
+
+/// A sample of a 440 Hz tone on the 48 kHz clock, at a third of full scale.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn tone_sample(index: usize) -> i16 {
+    let phase = f64::from(index as u32) / 48_000.0 * 440.0 * std::f64::consts::TAU;
+    (phase.sin() * 8_000.0) as i16
 }
 
 /// The bodies of the top-level boxes of an ISO base media file that go by
@@ -4368,60 +4466,53 @@ async fn ffmpeg_cli_rtmp_hevc_is_decodable_through_flv_and_hls() -> Result<()> {
     Ok(())
 }
 
-/// A 12 s fixture of AV1 and AAC in FLV, the way Enhanced RTMP carries them,
-/// written by the host `ffmpeg` CLI. `None` when that ffmpeg cannot write AV1
-/// to FLV and read it back: Ubuntu 24.04's stock ffmpeg 6.1 predates the muxer
-/// side, so the AV1 CLI interop test skips there instead of reporting a false
-/// failure, while the in-process AV1 tests keep covering the server path on
+/// A 12 s fixture in FLV of a 64x64 test pattern and a 440 Hz tone, encoded
+/// with `codecs` by the host `ffmpeg` CLI; `marker` is what tells that the
+/// result carries `what`. `None` when that ffmpeg cannot write `what` to FLV
+/// and read it back: Ubuntu 24.04's stock ffmpeg 6.1 predates Enhanced RTMP on
+/// the muxer side, so the interop tests skip there instead of reporting a
+/// false failure, while the in-process tests keep covering the server path on
 /// every host.
-async fn host_av1_aac_flv_fixture() -> Option<tempfile::NamedTempFile> {
+async fn host_flv_fixture(
+    codecs: &[&str],
+    marker: &[u8],
+    what: &str,
+) -> Option<tempfile::NamedTempFile> {
     let make = async {
         let output = tempfile::NamedTempFile::new()?;
-        let encoded = tokio::process::Command::new("ffmpeg")
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x64:rate=10",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000",
-                "-t",
-                "12",
-                "-c:v",
-                "libsvtav1",
-                "-preset",
-                "12",
-                "-crf",
-                "50",
-                "-pix_fmt",
-                "yuv420p",
-                "-g",
-                "10",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "32k",
-                "-f",
-                "flv",
-            ])
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "12",
+        ]);
+        command.args(codecs);
+        let encoded = command
+            .arg("-f")
+            .arg("flv")
             .arg(output.path())
             .output()
             .await?;
         anyhow::ensure!(
             encoded.status.success(),
-            "ffmpeg cannot encode AV1 into FLV: {}",
+            "ffmpeg cannot encode {what} into FLV: {}",
             String::from_utf8_lossy(&encoded.stderr)
         );
         let fixture = std::fs::read(output.path())?;
         anyhow::ensure!(
-            fixture.windows(4).any(|window| window == b"av01"),
-            "ffmpeg wrote no Enhanced RTMP AV1"
+            fixture.windows(marker.len()).any(|window| window == marker),
+            "ffmpeg wrote no {what}"
         );
 
         let mut child = tokio::process::Command::new("ffmpeg")
@@ -4453,18 +4544,18 @@ async fn host_av1_aac_flv_fixture() -> Option<tempfile::NamedTempFile> {
         }
         anyhow::ensure!(
             child.wait().await?.success(),
-            "ffmpeg cannot read AV1 from FLV"
+            "ffmpeg cannot read {what} from FLV"
         );
         Ok(output)
     };
     match tokio::time::timeout(Duration::from_secs(120), make).await {
         Ok(Ok(output)) => Some(output),
         Ok(Err(error)) => {
-            eprintln!("host ffmpeg AV1-in-FLV probe cannot run: {error:#}");
+            eprintln!("host ffmpeg {what} probe cannot run: {error:#}");
             None
         }
         Err(_) => {
-            eprintln!("host ffmpeg AV1-in-FLV probe timed out");
+            eprintln!("host ffmpeg {what} probe timed out");
             None
         }
     }
@@ -4497,7 +4588,28 @@ async fn ffprobe_frames(path: &std::path::Path, stream: &str) -> Result<usize> {
 
 #[tokio::test]
 async fn ffmpeg_libavformat_rtmp_av1_aac_is_decodable_through_fragmented_hls() -> Result<()> {
-    let Some(input) = host_av1_aac_flv_fixture().await else {
+    let Some(input) = host_flv_fixture(
+        &[
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            "12",
+            "-crf",
+            "50",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "32k",
+        ],
+        b"av01",
+        "Enhanced RTMP AV1",
+    )
+    .await
+    else {
         eprintln!(
             "skipping: host ffmpeg cannot write AV1 to FLV the Enhanced RTMP \
              way (stock Ubuntu 24.04 ffmpeg 6.1); the in-process AV1 tests \
@@ -4545,6 +4657,75 @@ async fn ffmpeg_libavformat_rtmp_av1_aac_is_decodable_through_fragmented_hls() -
     anyhow::ensure!(
         pictures >= 100 && sound >= 400,
         "the HLS output decodes to {pictures} pictures and {sound} audio packets"
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ffmpeg_libavformat_rtmp_h264_opus_is_carried_as_aac_through_hls() -> Result<()> {
+    let Some(input) = host_flv_fixture(
+        &[
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "10",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "32k",
+        ],
+        b"Opus",
+        "Enhanced RTMP Opus",
+    )
+    .await
+    else {
+        eprintln!(
+            "skipping: host ffmpeg cannot write Opus to FLV the Enhanced RTMP \
+             way (stock Ubuntu 24.04 ffmpeg 6.1); the in-process Opus test \
+             still covers the server path"
+        );
+        return Ok(());
+    };
+    let server = start_server().await?;
+    let url = format!("rtmp://{}/{APP}/{STREAM}", server.address);
+    let input_path = input.path().to_path_buf();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let publisher = tokio::task::spawn_blocking(move || {
+        ffmpeg_publish(&input_path, &url, "flv", ready_tx, release_rx)
+    });
+    ready_rx
+        .await
+        .context("FFmpeg Opus RTMP publisher closed before writing its header")?;
+
+    let state = wait_for_playlist(&server).await;
+    let _ = release_tx.send(());
+    publisher.await??;
+
+    // The sound reaches HLS as AAC, in MPEG-TS beside the H.264 pictures.
+    let segments = wait_for_ended_segments(&server, &state).await?;
+    let mut hls_video = Vec::new();
+    let mut hls_audio = Vec::new();
+    for segment in &segments {
+        let inspection = inspect_ts(segment)?;
+        assert_ts_tracks(&inspection, &[(0x101, 0x1b, 0xe0), (0x102, 0x0f, 0xc0)]);
+        hls_video.extend_from_slice(&extract_ts_elementary_stream(segment, 0x101)?);
+        hls_audio.extend_from_slice(&extract_ts_elementary_stream(segment, 0x102)?);
+    }
+    anyhow::ensure!(
+        AvcDecoder::new().decode_stream(&hls_video)?.len() >= 50,
+        "the HLS output decodes too few pictures"
+    );
+    let (audio_samples, non_silent) = decode_adts_stream(&hls_audio)?;
+    anyhow::ensure!(
+        audio_samples > 100_000 && non_silent,
+        "the HLS output holds {audio_samples} AAC samples that carry sound: {non_silent}"
     );
 
     server.stop().await;

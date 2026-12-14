@@ -1,11 +1,14 @@
-//! The extended video tag header of Enhanced RTMP (v1 and v2), as a
-//! publisher sends it.
+//! The extended tag headers of Enhanced RTMP (v1 and v2), as a publisher
+//! sends them.
 
 use {
     super::errors::{SessionError, SessionErrorValue},
-    crate::flv::define::enhanced_video::{
-        FRAME_TYPE_COMMAND, FRAME_TYPE_MASK, IS_EX_HEADER, PACKET_TYPE_MASK, PACKET_TYPE_METADATA,
-        PACKET_TYPE_MODEX, PACKET_TYPE_MULTITRACK,
+    crate::flv::define::{
+        SoundFormat,
+        enhanced_video::{
+            FRAME_TYPE_COMMAND, FRAME_TYPE_MASK, IS_EX_HEADER, PACKET_TYPE_MASK,
+            PACKET_TYPE_METADATA, PACKET_TYPE_MODEX, PACKET_TYPE_MULTITRACK,
+        },
     },
 };
 
@@ -24,6 +27,44 @@ pub(crate) fn invalid(reason: impl Into<String>) -> SessionError {
     SessionError {
         value: SessionErrorValue::InvalidEnhancedVideoData(reason.into()),
     }
+}
+
+pub(crate) fn invalid_audio(reason: impl Into<String>) -> SessionError {
+    SessionError {
+        value: SessionErrorValue::InvalidEnhancedAudioData(reason.into()),
+    }
+}
+
+/// The header of an audio message in the Enhanced RTMP form: the sound format
+/// 9, the packet type in the low four bits of its byte, then the FourCC.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AudioHeader {
+    pub packet_type: u8,
+    pub four_cc: [u8; 4],
+}
+
+/// The length of the header of an audio message in the Enhanced RTMP form.
+pub(crate) const AUDIO_HEADER_LEN: usize = 5;
+
+/// Reads the header of an audio message in the Enhanced RTMP form, the one
+/// Enhanced RTMP publishers send Opus and AAC in. `None` for a message in the
+/// classic form.
+pub(crate) fn audio_header(message: &[u8]) -> Result<Option<AudioHeader>, SessionError> {
+    let Some((flags, rest)) = message.split_first() else {
+        return Err(invalid_audio("empty audio message"));
+    };
+    if flags >> 4 != SoundFormat::EXTENDED as u8 {
+        return Ok(None);
+    }
+    let Some(&four_cc) = rest.first_chunk::<4>() else {
+        return Err(invalid_audio(
+            "the extended audio header is shorter than the FourCC",
+        ));
+    };
+    Ok(Some(AudioHeader {
+        packet_type: flags & PACKET_TYPE_MASK,
+        four_cc,
+    }))
 }
 
 /// Whether the flags of a video message carry the extended header.

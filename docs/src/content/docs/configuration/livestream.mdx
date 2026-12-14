@@ -366,7 +366,9 @@ managed live Provider 的媒体 source config 也支持相同的 `mode` 字段�
 
 如果服务器已经有其他 RTMP 服务占用 1935，可以改成别的端口。
 
-RTMP 推流支持 H.264、H.265、AV1 视频和 AAC 音频。H.264 和 H.265 走传统 RTMP 或 Enhanced RTMP，取决于推流端使用哪一种；AV1 只走 Enhanced RTMP，FFmpeg 7.1 及以上版本在服务端声明支持后会使用它，不支持 Enhanced RTMP 的推流端照旧推 H.264 或 H.265。
+RTMP 推流支持 H.264、H.265、AV1 视频和 AAC、Opus 音频。H.264 和 H.265 走传统 RTMP 或 Enhanced RTMP，取决于推流端使用哪一种，AAC 两种都可以；Opus 和 AV1 只走 Enhanced RTMP，FFmpeg 7.1 及以上版本在服务端声明支持后会使用它，不支持 Enhanced RTMP 的推流端照旧推 H.264 或 H.265 加 AAC。
+
+Opus 音频会转为 AAC 下发，观看端不需要支持在 FLV 里读 Opus 就能听到声音。
 
 AV1 的 HLS 播放不依赖播放器是否支持 Enhanced RTMP：SyncTV 以 fMP4 分片下发（`.mp4` 分片，前面是播放列表里 `EXT-X-MAP` 指向的初始化段），能解码 AV1 的播放器都可以播放。HTTP-FLV 和 RTMP 播放则按 Enhanced RTMP 的原始格式下发，需要播放器支持。
 

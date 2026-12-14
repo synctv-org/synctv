@@ -75,12 +75,15 @@ impl InMemoryStreamRegistry {
             .map(|(key, _)| key.clone())
             .collect();
         for (room_id, media_id, generation_id) in expired {
-            state
-                .active_generations
-                .remove(&(room_id.clone(), media_id.clone()));
+            let stream_key = (room_id, media_id);
+            // A stream that was published again points at its newer run, which
+            // the run that ended knows nothing about.
+            if state.active_generations.get(&stream_key) == Some(&generation_id) {
+                state.active_generations.remove(&stream_key);
+            }
             state
                 .generations
-                .remove(&(room_id, media_id, generation_id));
+                .remove(&(stream_key.0, stream_key.1, generation_id));
         }
         state
             .webrtc_sessions
@@ -674,6 +677,95 @@ mod tests {
                 .is_none()
         );
         assert!(registry.state.lock().await.generations.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_memory_registry_keeps_a_stream_republished_before_the_ended_one_expires()
+    -> TestResult {
+        const NEXT_GENERATION_ID: &str = "00000000-0000-4000-8000-000000000002";
+        let registry = InMemoryStreamRegistry::new();
+        registry
+            .try_activate_generation(
+                "room1",
+                "media1",
+                "node1",
+                "user1",
+                "localhost:50051",
+                TEST_GENERATION_ID,
+            )
+            .await?;
+        let lease_epoch = registry
+            .get_active_generation("room1", "media1")
+            .await?
+            .expect("active generation should exist")
+            .lease_epoch;
+        registry
+            .deactivate_generation_preserving_hls_if_lease_matches(
+                "room1",
+                "media1",
+                TEST_GENERATION_ID,
+                lease_epoch,
+            )
+            .await?;
+
+        // The stream comes back while the run that ended is kept for its HLS.
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node1",
+                    "user1",
+                    "localhost:50051",
+                    NEXT_GENERATION_ID,
+                )
+                .await?
+        );
+
+        {
+            let mut state = registry.state.lock().await;
+            state
+                .generations
+                .get_mut(&(
+                    "room1".to_string(),
+                    "media1".to_string(),
+                    TEST_GENERATION_ID.to_string(),
+                ))
+                .expect("retained generation should exist")
+                .expires_at = Some(Instant::now() - Duration::from_secs(1));
+        }
+
+        let active = registry
+            .get_active_generation("room1", "media1")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the stream that came back should be active"))?;
+        assert_eq!(active.generation_id, NEXT_GENERATION_ID);
+        assert!(
+            registry
+                .get_generation("room1", "media1", TEST_GENERATION_ID)
+                .await?
+                .is_none()
+        );
+        assert!(registry.is_stream_active("room1", "media1").await?);
+        assert_eq!(registry.list_streams_for_room("room1").await?, ["media1"]);
+        assert_eq!(
+            registry.get_user_publishers("user1").await?,
+            [("room1".to_string(), "media1".to_string())]
+        );
+        assert_eq!(
+            registry
+                .refresh_generation_lease(
+                    "room1",
+                    "media1",
+                    NEXT_GENERATION_ID,
+                    "user1",
+                    "node1",
+                    active.lease_epoch,
+                )
+                .await?,
+            LeaseRefreshOutcome::Refreshed
+        );
         Ok(())
     }
 

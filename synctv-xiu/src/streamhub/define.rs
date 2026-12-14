@@ -30,6 +30,8 @@ pub enum SubscribeType {
     RtmpRelay,
     /// WHEP player consumes RTP packets from a local stream.
     WhepPull,
+    /// The WebRTC bridge converts the frames of a local stream into RTP packets.
+    RtmpRemux2Webrtc,
 }
 
 /// How a producer publishes a stream into `StreamsHub`.

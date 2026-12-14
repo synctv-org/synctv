@@ -4,10 +4,14 @@
 //! application layer. This module owns only WebRTC negotiation and bounded RTP
 //! transfer to and from `StreamHub`.
 
+mod bridge;
 mod media;
+mod packetizer;
 mod peer;
 
+pub use bridge::{BridgeError, BridgeMedia, BridgeViewer, RtpBridge, RtpBridgeRegistry};
+pub use packetizer::VideoCodec;
 pub use peer::{
-    PeerSession, WebRtcConfig, WebRtcError, WebRtcIceServer, WhepClientSession,
+    PeerSession, WebRtcConfig, WebRtcError, WebRtcIceServer, WhepClientSession, WhepMedia,
     create_whep_client_session, create_whep_session, create_whip_session,
 };

@@ -41,6 +41,7 @@ use webrtc::{
         RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
         RTCPeerConnectionState, RTCSessionDescription,
     },
+    rtp_transceiver::RtpSender,
 };
 
 use crate::{
@@ -51,9 +52,13 @@ use crate::{
     },
 };
 
-use super::media::{TrackFrameEncoder, sprop_parameter_sets};
+use super::{
+    media::{TrackFrameEncoder, sprop_parameter_sets},
+    packetizer::VideoCodec,
+};
 
 const MIME_TYPE_H264: &str = "video/H264";
+const MIME_TYPE_H265: &str = "video/H265";
 const MIME_TYPE_OPUS: &str = "audio/opus";
 const H264_BRIDGE_FMTP: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
@@ -113,6 +118,8 @@ pub enum WebRtcError {
     IncompatibleWhipVideoCodec,
     #[error("WHIP offer has no sendable Opus or H.264 media compatible with the livestream bridge")]
     NoCompatibleWhipMedia,
+    #[error("WHEP offer cannot receive the video codec of the stream")]
+    NoCompatibleWhepMedia,
     #[error("WebRTC negotiation failed: {0}")]
     Negotiation(String),
     #[error("ICE gathering timed out after {0:?}")]
@@ -615,12 +622,15 @@ fn peer_configuration(config: &WebRtcConfig) -> RTCConfiguration {
 }
 
 /// What a peer connection negotiates.
-#[derive(Default)]
 struct PeerOptions {
     remote_track_handler: Option<RemoteTrackHandler>,
     answering_dtls_role: RTCDtlsRole,
     /// H.264 formats of the remote offer that the answer has to accept.
     offered_h264_formats: Vec<H264Format>,
+    /// The video codec the session negotiates, registered with the media engine. A
+    /// session that receives video into the bridge negotiates H.264, the codec only the
+    /// bridge can ingest; one that sends the video of a stream negotiates its codec.
+    video_codec: Option<VideoCodec>,
     /// Called whenever the connection reports connected.
     on_connected: Option<ConnectedHandler>,
 }
@@ -664,7 +674,7 @@ async fn create_peer_connection(
 ) -> Result<ManagedPeer, WebRtcError> {
     synctv_common::install_process_crypto_provider();
     let mut media_engine = MediaEngine::default();
-    register_streaming_codecs(&mut media_engine)?;
+    register_streaming_codecs(&mut media_engine, options.video_codec)?;
     register_offered_h264_formats(&mut media_engine, &options.offered_h264_formats)?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
@@ -701,7 +711,10 @@ async fn create_peer_connection(
     })
 }
 
-fn register_streaming_codecs(media_engine: &mut MediaEngine) -> Result<(), WebRtcError> {
+fn register_streaming_codecs(
+    media_engine: &mut MediaEngine,
+    video_codec: Option<VideoCodec>,
+) -> Result<(), WebRtcError> {
     media_engine
         .register_codec(
             RTCRtpCodecParameters {
@@ -711,15 +724,20 @@ fn register_streaming_codecs(media_engine: &mut MediaEngine) -> Result<(), WebRt
             RtpCodecKind::Audio,
         )
         .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
-    media_engine
-        .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: streaming_codec_capability(RtpCodecKind::Video),
-                payload_type: 102,
-            },
-            RtpCodecKind::Video,
-        )
-        .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
+    if let Some(codec) = video_codec {
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    rtp_codec: video_codec_capability(codec),
+                    payload_type: match codec {
+                        VideoCodec::H264 => 102,
+                        VideoCodec::H265 => 101,
+                    },
+                },
+                RtpCodecKind::Video,
+            )
+            .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
+    }
     media_engine
         .register_header_extension(
             RTCRtpHeaderExtensionCapability {
@@ -830,6 +848,7 @@ pub async fn create_whep_client_session(
         cancel_token.clone(),
         PeerOptions {
             remote_track_handler: Some(remote_track_handler),
+            video_codec: Some(VideoCodec::H264),
             ..PeerOptions::default()
         },
     ))
@@ -882,6 +901,19 @@ pub async fn create_whep_client_session(
 }
 
 /// The video tracks a publisher sends, to ask them for keyframes.
+impl Default for PeerOptions {
+    /// A session negotiates H.264, unless it sends the video of a stream.
+    fn default() -> Self {
+        Self {
+            remote_track_handler: None,
+            answering_dtls_role: RTCDtlsRole::Unspecified,
+            offered_h264_formats: Vec::new(),
+            video_codec: Some(VideoCodec::H264),
+            on_connected: None,
+        }
+    }
+}
+
 type KeyframeTargets = Arc<Mutex<Vec<(Arc<dyn TrackRemote>, u32)>>>;
 
 /// Asks every video track of a publisher for a keyframe. The keyframes it sent while the
@@ -1124,6 +1156,7 @@ pub async fn create_whip_session(
             remote_track_handler: Some(remote_track_handler),
             answering_dtls_role: whip_answering_dtls_role(&offer),
             offered_h264_formats: h264_formats,
+            video_codec: Some(VideoCodec::H264),
             on_connected: Some(on_connected),
         },
     ))
@@ -1191,7 +1224,7 @@ fn whip_transceiver_direction(
     }
 }
 
-fn outgoing_track(kind: RtpCodecKind) -> (Arc<TrackLocalStaticRTP>, u32) {
+fn outgoing_track(kind: RtpCodecKind, video_codec: VideoCodec) -> (Arc<TrackLocalStaticRTP>, u32) {
     let id = match kind {
         RtpCodecKind::Audio => "audio",
         RtpCodecKind::Video | RtpCodecKind::Unspecified | _ => "video",
@@ -1207,21 +1240,85 @@ fn outgoing_track(kind: RtpCodecKind) -> (Arc<TrackLocalStaticRTP>, u32) {
                 ssrc: Some(ssrc),
                 ..Default::default()
             },
-            codec: streaming_codec_capability(kind),
+            codec: match kind {
+                RtpCodecKind::Video => video_codec_capability(video_codec),
+                RtpCodecKind::Audio | RtpCodecKind::Unspecified | _ => {
+                    streaming_codec_capability(kind)
+                }
+            },
             ..Default::default()
         }],
     )));
     (track, ssrc)
 }
 
+/// The track a kind of RTP packets goes out on, as negotiated with the viewer.
+struct OutgoingTrack {
+    track: Arc<TrackLocalStaticRTP>,
+    ssrc: u32,
+    payload_type: u8,
+}
+
+/// The payload type the viewer and the session agreed on for a codec. Every packet
+/// carries the payload type of the publisher's own negotiation, which this one need not
+/// share; the RTP stack drops packets of a payload type that was not negotiated.
+async fn negotiated_payload_type(
+    sender: &Arc<dyn RtpSender>,
+    mime_type: &str,
+) -> Result<u8, WebRtcError> {
+    let parameters = sender
+        .get_parameters()
+        .await
+        .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
+    parameters
+        .rtp_parameters
+        .codecs
+        .iter()
+        .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(mime_type))
+        .map(|codec| codec.payload_type)
+        .ok_or_else(|| WebRtcError::Negotiation(format!("no {mime_type} was negotiated")))
+}
+
+/// Packets between two pauses while the burst a viewer starts with goes out.
+const PACED_PACKETS: usize = 12;
+const PACE_INTERVAL: Duration = Duration::from_millis(1);
+
+/// Spreads the burst a viewer starts with, the frames since the last keyframe, over
+/// time: sent at once, it could overflow the buffers on the way to the viewer.
+#[derive(Default)]
+struct BurstPacer {
+    /// Packets of the burst still to write.
+    remaining: usize,
+}
+
+impl BurstPacer {
+    const fn new(queued: usize) -> Self {
+        Self { remaining: queued }
+    }
+
+    /// How long to wait after a packet was written, before the next one goes out.
+    const fn pause_after_packet(&mut self) -> Option<Duration> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        if self.remaining > 0 && self.remaining.is_multiple_of(PACED_PACKETS) {
+            Some(PACE_INTERVAL)
+        } else {
+            None
+        }
+    }
+}
+
 fn spawn_packet_writer(
     mut receiver: PacketDataReceiver,
-    audio_track: Arc<TrackLocalStaticRTP>,
-    audio_ssrc: u32,
-    video_track: Arc<TrackLocalStaticRTP>,
-    video_ssrc: u32,
+    audio: Option<OutgoingTrack>,
+    video: Option<OutgoingTrack>,
+    // The packets queued before the session existed: the frames since the last keyframe.
+    queued: usize,
     cancel_token: CancellationToken,
 ) {
+    let mut pacer = BurstPacer::new(queued);
     tokio::spawn(async move {
         loop {
             let packet = tokio::select! {
@@ -1231,11 +1328,14 @@ fn spawn_packet_writer(
             let Some(packet) = packet else {
                 break;
             };
-            let (raw, track, ssrc) = match packet {
-                PacketData::Audio { data, .. } => (data, &audio_track, audio_ssrc),
-                PacketData::Video { data, .. } => (data, &video_track, video_ssrc),
+            let (data, target) = match packet {
+                PacketData::Audio { data, .. } => (data, audio.as_ref()),
+                PacketData::Video { data, .. } => (data, video.as_ref()),
             };
-            let mut raw = raw;
+            let Some(target) = target else {
+                continue;
+            };
+            let mut raw = data;
             let mut packet = match Packet::unmarshal(&mut raw) {
                 Ok(packet) => packet,
                 Err(error) => {
@@ -1243,40 +1343,215 @@ fn spawn_packet_writer(
                     continue;
                 }
             };
-            packet.header.ssrc = ssrc;
-            if let Err(error) = track.write_rtp(packet).await {
+            packet.header.ssrc = target.ssrc;
+            packet.header.payload_type = target.payload_type;
+            if let Err(error) = target.track.write_rtp(packet).await {
                 debug!(%error, "stopped WebRTC RTP writer");
                 break;
+            }
+            if let Some(pause) = pacer.pause_after_packet() {
+                tokio::select! {
+                    () = cancel_token.cancelled() => break,
+                    () = tokio::time::sleep(pause) => {}
+                }
             }
         }
         cancel_token.cancel();
     });
 }
 
+/// The media a WHEP session sends to a viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhepMedia {
+    /// The video codec of the stream, for a stream that has video WebRTC can carry.
+    pub video: Option<VideoCodec>,
+    /// Whether the stream has audio.
+    pub audio: bool,
+}
+
+/// The media of the stream an offer can receive. The offer has to state the video
+/// codec of the stream: a viewer that cannot decode the video is told so, and can play
+/// the stream another way.
+fn validate_whep_offer(
+    offer_sdp: &str,
+    media: WhepMedia,
+    config: &WebRtcConfig,
+) -> Result<(SessionDescription, WhepMedia, Vec<H264Format>), WebRtcError> {
+    let session = validate_offer(offer_sdp, config)?;
+    let mut receivable = WhepMedia {
+        video: None,
+        audio: false,
+    };
+    let mut h264_formats = Vec::new();
+    for description in session.media_descriptions.iter().filter(|description| {
+        description.media_name.port.value != 0 && viewer_receives_media(&session, description)
+    }) {
+        let kind = if description.media_name.media.eq_ignore_ascii_case("audio") {
+            RtpCodecKind::Audio
+        } else if description.media_name.media.eq_ignore_ascii_case("video") {
+            RtpCodecKind::Video
+        } else {
+            continue;
+        };
+        let media_session = SessionDescription {
+            media_descriptions: vec![description.clone()],
+            ..Default::default()
+        };
+        for payload in &description.media_name.formats {
+            let payload_type = payload
+                .parse::<u8>()
+                .map_err(|error| WebRtcError::InvalidSdp(error.to_string()))?;
+            let codec = media_session
+                .get_codec_for_payload_type(payload_type)
+                .map_err(|error| WebRtcError::InvalidSdp(error.to_string()))?;
+            match kind {
+                RtpCodecKind::Video => {
+                    if codec.clock_rate != 90_000 {
+                        continue;
+                    }
+                    if codec.name.eq_ignore_ascii_case("H264")
+                        && media.video == Some(VideoCodec::H264)
+                    {
+                        // Registered before the answer, so that the negotiation keeps the
+                        // payload type the viewer asked for, whatever the profile.
+                        if let Some(format) = h264_fmtp_format(&codec.fmtp)
+                            && !h264_formats.contains(&format)
+                        {
+                            h264_formats.push(format);
+                        }
+                        receivable.video = Some(VideoCodec::H264);
+                    } else if codec.name.eq_ignore_ascii_case("H265")
+                        && media.video == Some(VideoCodec::H265)
+                    {
+                        receivable.video = Some(VideoCodec::H265);
+                    }
+                }
+                RtpCodecKind::Audio => {
+                    let channels = codec.encoding_parameters.parse::<u16>().unwrap_or(0);
+                    if media.audio
+                        && codec.name.eq_ignore_ascii_case("opus")
+                        && codec.clock_rate == 48_000
+                        && matches!(channels, 1 | 2)
+                    {
+                        receivable.audio = true;
+                    }
+                }
+                RtpCodecKind::Unspecified | _ => {}
+            }
+        }
+    }
+    if media.video.is_some() && receivable.video.is_none()
+        || media.video.is_none() && !receivable.audio
+    {
+        return Err(WebRtcError::NoCompatibleWhepMedia);
+    }
+    Ok((session, receivable, h264_formats))
+}
+
+/// Whether the media description asks to receive media: it is neither `inactive` nor
+/// one the remote only sends on.
+fn viewer_receives_media(
+    session: &SessionDescription,
+    media: &sdp::description::media::MediaDescription,
+) -> bool {
+    for (key, receives) in [
+        (ATTR_KEY_INACTIVE, false),
+        (ATTR_KEY_RECV_ONLY, true),
+        (ATTR_KEY_SEND_ONLY, false),
+        (ATTR_KEY_SEND_RECV, true),
+    ] {
+        if media.has_attribute(key) {
+            return receives;
+        }
+    }
+    for (key, receives) in [
+        (ATTR_KEY_INACTIVE, false),
+        (ATTR_KEY_RECV_ONLY, true),
+        (ATTR_KEY_SEND_ONLY, false),
+        (ATTR_KEY_SEND_RECV, true),
+    ] {
+        if session.has_attribute(key) {
+            return receives;
+        }
+    }
+    true
+}
+
+/// The answer with the lines the stream sends nothing on marked `inactive`. The
+/// negotiation calls them `sendonly`, which promises media that never comes.
+fn mark_silent_media_inactive(answer_sdp: &str, mut is_silent: impl FnMut(&str) -> bool) -> String {
+    let mut media: Option<&str> = None;
+    let mut marked: Vec<&str> = Vec::new();
+    for line in answer_sdp.split("\r\n") {
+        if let Some(kind) = line.strip_prefix("m=") {
+            media = kind.split(' ').next();
+        }
+        let direction = matches!(
+            line,
+            "a=sendonly" | "a=recvonly" | "a=sendrecv" | "a=inactive"
+        );
+        if direction && media.is_some_and(&mut is_silent) {
+            marked.push("a=inactive");
+        } else {
+            marked.push(line);
+        }
+    }
+    marked.join("\r\n")
+}
+
+fn video_codec_capability(codec: VideoCodec) -> RTCRtpCodec {
+    let mut capability = streaming_codec_capability(RtpCodecKind::Video);
+    capability.mime_type = match codec {
+        VideoCodec::H264 => MIME_TYPE_H264.to_string(),
+        VideoCodec::H265 => MIME_TYPE_H265.to_string(),
+    };
+    if codec == VideoCodec::H265 {
+        capability.sdp_fmtp_line = String::new();
+    }
+    capability
+}
+
+/// Answers a WHEP offer with the media of a stream. `queued` is the number of RTP
+/// packets the viewer has waiting, which go out spread over time.
 pub async fn create_whep_session(
     offer_sdp: &str,
     packet_receiver: PacketDataReceiver,
+    media: WhepMedia,
+    queued: usize,
     config: &WebRtcConfig,
 ) -> Result<PeerSession, WebRtcError> {
-    let offer = validate_offer(offer_sdp, config)?;
+    let (offer, media, h264_formats) = validate_whep_offer(offer_sdp, media, config)?;
     let offer_sdp = offer.to_string();
     let cancel_token = CancellationToken::new();
     let peer = Box::pin(create_peer_connection(
         config,
         cancel_token.clone(),
-        PeerOptions::default(),
+        PeerOptions {
+            offered_h264_formats: h264_formats,
+            video_codec: media.video,
+            ..PeerOptions::default()
+        },
     ))
     .await?;
 
-    let (audio_track, audio_ssrc) = outgoing_track(RtpCodecKind::Audio);
-    let (video_track, video_ssrc) = outgoing_track(RtpCodecKind::Video);
-    for track in [&audio_track, &video_track] {
-        peer.connection
-            .add_track(Arc::clone(track) as Arc<dyn TrackLocal>)
+    let mut tracks = Vec::new();
+    if media.audio {
+        tracks.push((RtpCodecKind::Audio, VideoCodec::H264));
+    }
+    if let Some(video_codec) = media.video {
+        tracks.push((RtpCodecKind::Video, video_codec));
+    }
+    let mut senders = Vec::new();
+    for (kind, video_codec) in tracks {
+        let (track, ssrc) = outgoing_track(kind, video_codec);
+        let sender = peer
+            .connection
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
             .await
             .map_err(|error| WebRtcError::Negotiation(error.to_string()))?;
         let rtcp_cancel = cancel_token.clone();
-        let rtcp_track = Arc::clone(track);
+        let rtcp_track = Arc::clone(&track) as Arc<dyn TrackLocal>;
+        senders.push((kind, sender, track, ssrc));
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1290,7 +1565,6 @@ pub async fn create_whep_session(
             }
         });
     }
-
     let answer_sdp = match negotiate_answer(&peer, &offer_sdp, config).await {
         Ok(answer) => answer,
         Err(error) => {
@@ -1299,14 +1573,44 @@ pub async fn create_whep_session(
             return Err(error);
         }
     };
-    spawn_packet_writer(
-        packet_receiver,
-        audio_track,
-        audio_ssrc,
-        video_track,
-        video_ssrc,
-        cancel_token.clone(),
-    );
+    let answer_sdp = mark_silent_media_inactive(&answer_sdp, |kind| {
+        kind.eq_ignore_ascii_case("audio") && !media.audio
+            || kind.eq_ignore_ascii_case("video") && media.video.is_none()
+    });
+    let mut audio = None;
+    let mut video = None;
+    for (kind, sender, track, ssrc) in senders {
+        let payload_type = match kind {
+            RtpCodecKind::Audio => negotiated_payload_type(&sender, MIME_TYPE_OPUS).await,
+            RtpCodecKind::Video => {
+                let mime_type = match media.video {
+                    Some(VideoCodec::H264) => MIME_TYPE_H264,
+                    Some(VideoCodec::H265) | None => MIME_TYPE_H265,
+                };
+                negotiated_payload_type(&sender, mime_type).await
+            }
+            RtpCodecKind::Unspecified | _ => continue,
+        };
+        let payload_type = match payload_type {
+            Ok(payload_type) => payload_type,
+            Err(error) => {
+                cancel_token.cancel();
+                let _ = peer.connection.close().await;
+                return Err(error);
+            }
+        };
+        let outgoing = OutgoingTrack {
+            track,
+            ssrc,
+            payload_type,
+        };
+        match kind {
+            RtpCodecKind::Audio => audio = Some(outgoing),
+            RtpCodecKind::Video => video = Some(outgoing),
+            RtpCodecKind::Unspecified | _ => {}
+        }
+    }
+    spawn_packet_writer(packet_receiver, audio, video, queued, cancel_token.clone());
     Ok(PeerSession {
         answer_sdp,
         peer_connection: peer.connection,
@@ -1801,7 +2105,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             (RtpCodecKind::Video, H264_BRIDGE_FMTP),
             (RtpCodecKind::Audio, OPUS_BRIDGE_FMTP),
         ] {
-            let (track, ssrc) = outgoing_track(kind);
+            let (track, ssrc) = outgoing_track(kind, VideoCodec::H264);
             let codec = track.codec(ssrc).await.expect("track should have a codec");
             assert_eq!(codec.sdp_fmtp_line, expected_fmtp);
         }
@@ -1960,7 +2264,17 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         }
         let viewer_offer = viewer.connection.create_offer(None).await?;
         let viewer_offer = gather_local_description(&viewer, viewer_offer, &config).await?;
-        let whep = create_whep_session(&viewer_offer, packet_receiver, &config).await?;
+        let whep = create_whep_session(
+            &viewer_offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::H264),
+                audio: true,
+            },
+            0,
+            &config,
+        )
+        .await?;
         viewer
             .connection
             .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
@@ -2452,5 +2766,350 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         whip.close().await?;
         publisher.connection.close().await?;
         Ok(())
+    }
+
+    /// A viewer that offers to receive audio and video, and collects the RTP it is sent.
+    async fn whep_viewer(
+        config: &WebRtcConfig,
+        video_codec: VideoCodec,
+    ) -> Result<(
+        ManagedPeer,
+        String,
+        mpsc::Receiver<Packet>,
+        mpsc::Receiver<Packet>,
+    )> {
+        let (video_sender, video_receiver) = mpsc::channel(256);
+        let (audio_sender, audio_receiver) = mpsc::channel(256);
+        let video = packet_collector(video_sender, Some(RtpCodecKind::Video));
+        let audio = packet_collector(audio_sender, Some(RtpCodecKind::Audio));
+        let viewer = create_peer_connection(
+            config,
+            CancellationToken::new(),
+            PeerOptions {
+                remote_track_handler: Some(Arc::new(move |track| {
+                    let video = video(track.clone());
+                    let audio = audio(track);
+                    Box::pin(async move {
+                        video.await;
+                        audio.await;
+                    })
+                })),
+                video_codec: Some(video_codec),
+                ..PeerOptions::default()
+            },
+        )
+        .await?;
+        for kind in [RtpCodecKind::Audio, RtpCodecKind::Video] {
+            viewer
+                .connection
+                .add_transceiver_from_kind(
+                    kind,
+                    Some(RTCRtpTransceiverInit {
+                        direction: RTCRtpTransceiverDirection::Recvonly,
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+        }
+        let offer = viewer.connection.create_offer(None).await?;
+        let offer = gather_local_description(&viewer, offer, config).await?;
+        Ok((viewer, offer, video_receiver, audio_receiver))
+    }
+
+    /// The lines of the media section of a description that is of a kind, from its
+    /// `m=` line to the next one.
+    fn media_section_of<'a>(description: &'a str, kind: &str) -> Option<&'a str> {
+        let start = description.find(&format!("m={kind} ")[..])?;
+        let rest = &description[start..];
+        let end = rest[1..].find("\nm=").map_or(rest.len(), |end| end + 1);
+        Some(&rest[..end])
+    }
+
+    /// The payload types a description maps a codec to.
+    fn payload_types_of(description: &str, codec: &str) -> Vec<u8> {
+        description
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=rtpmap:"))
+            .filter_map(|mapping| {
+                let (payload_type, encoding) = mapping.split_once(' ')?;
+                let name = encoding.split('/').next()?;
+                name.eq_ignore_ascii_case(codec)
+                    .then(|| payload_type.parse::<u8>().ok())
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// A packet as the bridge leaves it: its payload type is the negotiation's to set.
+    fn bridge_packet(audio: bool, sequence: u16, payload: &[u8]) -> PacketData {
+        let packet = Packet {
+            header: rtc::rtp::header::Header {
+                version: 2,
+                sequence_number: sequence,
+                timestamp: 0,
+                ..Default::default()
+            },
+            payload: Bytes::copy_from_slice(payload),
+        };
+        let data = packet.marshal();
+        let data = match data {
+            Ok(data) => data.freeze(),
+            Err(_) => Bytes::new(),
+        };
+        if audio {
+            PacketData::Audio { timestamp: 0, data }
+        } else {
+            PacketData::Video { timestamp: 0, data }
+        }
+    }
+
+    /// Feeds packets of consecutive sequence numbers to a session until the viewer has
+    /// sent `count` of them back.
+    async fn send_until_received(
+        packets: &mpsc::Sender<PacketData>,
+        receiver: &mut mpsc::Receiver<Packet>,
+        audio: bool,
+        payload: &[u8],
+        count: usize,
+    ) -> Result<Vec<Packet>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received = Vec::new();
+            let mut sequence = 0_u16;
+            while received.len() < count {
+                packets
+                    .send(bridge_packet(audio, sequence, payload))
+                    .await?;
+                sequence = sequence.wrapping_add(1);
+                if let Ok(Some(packet)) =
+                    tokio::time::timeout(Duration::from_millis(20), receiver.recv()).await
+                {
+                    received.push(packet);
+                }
+            }
+            Ok(received)
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the viewer to receive RTP"))?
+    }
+
+    #[tokio::test]
+    async fn whep_session_answers_a_viewer_that_receives_the_stream_media() -> Result<()> {
+        let config = WebRtcConfig {
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (viewer, offer, mut video_receiver, mut audio_receiver) =
+            whep_viewer(&config, VideoCodec::H264).await?;
+        let (packets, packet_receiver) = mpsc::channel(256);
+        let whep = create_whep_session(
+            &offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::H264),
+                audio: true,
+            },
+            0,
+            &config,
+        )
+        .await?;
+        viewer
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&viewer, Duration::from_secs(5)).await?;
+
+        // The payload types are the viewer's own: the bridge leaves them at zero, and a
+        // publisher's negotiation need not match the viewer's.
+        let h264 = payload_types_of(&whep.answer_sdp, "H264");
+        let opus = payload_types_of(&whep.answer_sdp, "opus");
+        assert!(!h264.is_empty(), "{}", whep.answer_sdp);
+        assert!(!opus.is_empty(), "{}", whep.answer_sdp);
+        for packet in
+            send_until_received(&packets, &mut video_receiver, false, &[0x65, 0x88, 0x84], 3)
+                .await?
+        {
+            assert!(h264.contains(&packet.header.payload_type), "{packet:?}");
+            assert_ne!(packet.header.ssrc, 0);
+            assert_eq!(packet.payload, &[0x65, 0x88, 0x84][..]);
+        }
+        for packet in
+            send_until_received(&packets, &mut audio_receiver, true, &[0xf8, 0xff, 0xfe], 3).await?
+        {
+            assert!(opus.contains(&packet.header.payload_type), "{packet:?}");
+            assert_ne!(packet.header.ssrc, 0);
+            assert_eq!(packet.payload, &[0xf8, 0xff, 0xfe][..]);
+        }
+        whep.close().await?;
+        viewer.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_h265_stream_is_sent_on_an_h265_track() -> Result<()> {
+        let config = WebRtcConfig {
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (viewer, offer, mut video_receiver, _) = whep_viewer(&config, VideoCodec::H265).await?;
+        // A viewer whose media engine states no H.265 has nothing to negotiate.
+        assert!(!payload_types_of(&offer, "H265").is_empty(), "{offer}");
+        let (packets, packet_receiver) = mpsc::channel(256);
+        let whep = create_whep_session(
+            &offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::H265),
+                audio: false,
+            },
+            0,
+            &config,
+        )
+        .await?;
+        viewer
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&viewer, Duration::from_secs(5)).await?;
+
+        let h265 = payload_types_of(&whep.answer_sdp, "H265");
+        assert!(!h265.is_empty(), "{}", whep.answer_sdp);
+        // The session states only the codec of the stream.
+        assert!(payload_types_of(&whep.answer_sdp, "H264").is_empty());
+        // The viewer is promised no audio the stream does not have.
+        let audio = media_section_of(&whep.answer_sdp, "audio").unwrap_or_default();
+        assert!(audio.contains("a=inactive"), "{}", whep.answer_sdp);
+        assert!(
+            media_section_of(&whep.answer_sdp, "video")
+                .is_some_and(|section| section.contains("a=sendonly")),
+            "{}",
+            whep.answer_sdp
+        );
+        let received = send_until_received(
+            &packets,
+            &mut video_receiver,
+            false,
+            &[0x26, 0x01, 0xaa, 0xbb],
+            3,
+        )
+        .await?;
+        for received in received {
+            assert!(h265.contains(&received.header.payload_type));
+            assert_eq!(received.payload, &[0x26, 0x01, 0xaa, 0xbb][..]);
+        }
+        whep.close().await?;
+        viewer.connection.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_packets_a_viewer_starts_with_are_spread_over_time() {
+        let queued = PACED_PACKETS * 10;
+        let mut pacer = BurstPacer::new(queued);
+        let pauses = (0..queued)
+            .filter(|_| pacer.pause_after_packet().is_some())
+            .count();
+        // Ten chunks of packets, a pause between each two of them.
+        assert_eq!(pauses, 9);
+        // The packets of the live stream that follow go out without a pause.
+        assert!(pacer.pause_after_packet().is_none());
+
+        // A burst shorter than the pause interval goes out at once.
+        let mut pacer = BurstPacer::new(PACED_PACKETS - 1);
+        assert!(
+            (0..PACED_PACKETS - 1).all(|_| pacer.pause_after_packet().is_none()),
+            "a short burst is not paused"
+        );
+        assert!(BurstPacer::new(0).pause_after_packet().is_none());
+    }
+
+    #[test]
+    fn whep_offer_has_to_receive_the_video_codec_of_the_stream() {
+        const H264_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+a=recvonly\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
+        const H265_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 100\r\n\
+a=recvonly\r\n\
+a=rtpmap:100 H265/90000\r\n\
+a=fmtp:100 level-id=150;profile-id=1;tier-flag=0;tx-mode=SRST\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
+        const VP8_ONLY_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 100\r\n\
+a=recvonly\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:100 AV1/90000\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
+        let config = WebRtcConfig::default();
+        let h264 = WhepMedia {
+            video: Some(VideoCodec::H264),
+            audio: true,
+        };
+        let h265 = WhepMedia {
+            video: Some(VideoCodec::H265),
+            audio: true,
+        };
+        let audio_only = WhepMedia {
+            video: None,
+            audio: true,
+        };
+        let video_only = WhepMedia {
+            video: Some(VideoCodec::H264),
+            audio: false,
+        };
+        let inactive_audio =
+            H264_OFFER.replace("a=recvonly\r\na=rtpmap:111", "a=inactive\r\na=rtpmap:111");
+        let telephone_audio = H264_OFFER.replace("opus/48000/2", "PCMU/8000");
+        let receivable = |media, offer: &str| {
+            validate_whep_offer(offer, media, &config).map(|(_, media, _)| media)
+        };
+
+        // A stream is played by an offer that receives its video codec.
+        for (media, offer, expected) in [
+            (h264, H264_OFFER, h264),
+            (h265, H265_OFFER, h265),
+            (audio_only, H264_OFFER, audio_only),
+            (video_only, H264_OFFER, video_only),
+            // A viewer that takes no audio still gets the video.
+            (h264, inactive_audio.as_str(), video_only),
+        ] {
+            assert_eq!(
+                receivable(media, offer).expect("the offer is accepted"),
+                expected,
+                "{offer}"
+            );
+        }
+        // A viewer that cannot decode the video is refused, whatever else it receives.
+        for (media, offer) in [
+            (h264, VP8_ONLY_OFFER),
+            (h264, H265_OFFER),
+            (h265, H264_OFFER),
+            (audio_only, telephone_audio.as_str()),
+        ] {
+            assert!(
+                matches!(
+                    receivable(media, offer),
+                    Err(WebRtcError::NoCompatibleWhepMedia)
+                ),
+                "{offer}"
+            );
+        }
     }
 }

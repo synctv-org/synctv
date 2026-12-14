@@ -37,6 +37,7 @@ anyhow.workspace = true
 # Async runtime
 tokio.workspace = true
 tokio-util.workspace = true
+socket2.workspace = true
 futures.workspace = true
 async-trait.workspace = true
 retina.workspace = true

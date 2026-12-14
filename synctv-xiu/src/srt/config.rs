@@ -43,18 +43,8 @@ fn default_max_flow_window() -> u32 {
     DEFAULT_MAX_FLOW_WINDOW
 }
 
-fn default_initial_gops() -> usize {
-    1
-}
-
-fn default_ring_capacity() -> usize {
-    2048
-}
-
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SrtConfig {
-    #[serde(default)]
-    pub enabled: bool,
     #[serde(default = "default_bind")]
     pub bind: String,
     #[serde(default = "default_port")]
@@ -69,16 +59,11 @@ pub struct SrtConfig {
     pub max_packet_size: u32,
     #[serde(default = "default_max_flow_window")]
     pub max_flow_window: u32,
-    #[serde(default = "default_initial_gops")]
-    pub initial_gops: usize,
-    #[serde(default = "default_ring_capacity")]
-    pub ring_capacity: usize,
 }
 
 impl Default for SrtConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
             bind: default_bind(),
             port: default_port(),
             latency_ms: default_latency_ms(),
@@ -86,8 +71,6 @@ impl Default for SrtConfig {
             pbkeylen: None,
             max_packet_size: default_max_packet_size(),
             max_flow_window: default_max_flow_window(),
-            initial_gops: default_initial_gops(),
-            ring_capacity: default_ring_capacity(),
         }
     }
 }

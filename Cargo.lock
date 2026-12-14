@@ -9174,6 +9174,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "smallvec",
+ "socket2 0.5.10",
  "synctv-common",
  "synctv-core-testing",
  "tempfile",

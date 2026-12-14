@@ -83,24 +83,26 @@ struct AacTrack {
 struct Timeline {
     /// Where the clock of the stream stood, in microseconds, when it started.
     origin_us: Option<i64>,
-    /// The time of the payload that was there when the stream started.
-    origin_payload_us: Option<u32>,
+    /// The time of the payload that was there when the stream started. The
+    /// times of payloads count microseconds without wrapping.
+    origin_payload_us: Option<u64>,
 }
 
 impl Timeline {
     /// Notes the time of the first payload of the stream.
-    fn first_payload(&mut self, time_us: u32) {
+    fn first_payload(&mut self, time_us: u64) {
         self.origin_payload_us.get_or_insert(time_us);
     }
 
     /// Where a payload of the stream sits on its timeline.
-    fn payload_position(&self, time_us: u32) -> i64 {
-        i64::from(time_us) - i64::from(self.origin_payload_us.unwrap_or(time_us))
+    fn payload_position(&self, time_us: u64) -> i64 {
+        let origin = self.origin_payload_us.unwrap_or(time_us);
+        i64::try_from(time_us.saturating_sub(origin)).unwrap_or(i64::MAX)
     }
 
     /// Where a timestamp of the stream, in ticks of the MPEG clock, sits on
     /// its timeline. It arrives in a payload at `time_us`.
-    fn timestamp_position(&mut self, ticks: i64, time_us: u32) -> i64 {
+    fn timestamp_position(&mut self, ticks: i64, time_us: u64) -> i64 {
         let micros = i128::from(ticks) * i128::from(MICROSECONDS_PER_SECOND)
             / i128::from(MPEG_TICKS_PER_SECOND);
         let Ok(micros) = i64::try_from(micros) else {
@@ -150,19 +152,19 @@ pub(crate) struct SrtPublisher {
 impl SrtPublisher {
     /// Feeds one payload of the publisher, which the stream places at
     /// `time_us` microseconds, and appends the frames it carried.
-    pub(crate) fn push(&mut self, time_us: u32, chunk: &[u8], frames: &mut Vec<FrameData>) {
+    pub(crate) fn push(&mut self, time_us: u64, chunk: &[u8], frames: &mut Vec<FrameData>) {
         self.timeline.first_payload(time_us);
         self.demuxer.push(chunk, &mut self.elementary_streams);
         self.drain_elementary_streams(time_us, frames);
     }
 
     /// Appends the frames the last payloads still held back.
-    pub(crate) fn flush(&mut self, time_us: u32, frames: &mut Vec<FrameData>) {
+    pub(crate) fn flush(&mut self, time_us: u64, frames: &mut Vec<FrameData>) {
         self.demuxer.flush(&mut self.elementary_streams);
         self.drain_elementary_streams(time_us, frames);
     }
 
-    fn drain_elementary_streams(&mut self, time_us: u32, frames: &mut Vec<FrameData>) {
+    fn drain_elementary_streams(&mut self, time_us: u64, frames: &mut Vec<FrameData>) {
         for stream in std::mem::take(&mut self.elementary_streams) {
             self.on_elementary_stream(&stream, time_us, frames);
         }
@@ -171,7 +173,7 @@ impl SrtPublisher {
     fn on_elementary_stream(
         &mut self,
         stream: &DemuxedEsPacket,
-        time_us: u32,
+        time_us: u64,
         frames: &mut Vec<FrameData>,
     ) {
         self.packets = self.packets.saturating_add(1);
@@ -195,7 +197,7 @@ impl SrtPublisher {
     /// can start decoding at went out, and the sound stated its format or a
     /// few packets followed without any. A stream that shows no picture
     /// states its sound on its own.
-    fn describe_when_ready(&mut self, time_us: u32, frames: &mut Vec<FrameData>) {
+    fn describe_when_ready(&mut self, time_us: u64, frames: &mut Vec<FrameData>) {
         if self.described {
             return;
         }
@@ -211,7 +213,7 @@ impl SrtPublisher {
 
     /// The decoding time of a packet in milliseconds, and how far its
     /// presentation follows it.
-    fn times(&mut self, stream: &DemuxedEsPacket, time_us: u32) -> (u32, u32) {
+    fn times(&mut self, stream: &DemuxedEsPacket, time_us: u64) -> (u32, u32) {
         let (decoding, presentation) = self.positions(stream, time_us);
         let decoding_ms = Timeline::millis(decoding);
         let presentation_ms = Timeline::millis(presentation);
@@ -220,7 +222,7 @@ impl SrtPublisher {
 
     /// Where a packet decodes and shows on the timeline of the stream, in
     /// microseconds. A packet that states no time sits where its payload is.
-    fn positions(&mut self, stream: &DemuxedEsPacket, time_us: u32) -> (i64, i64) {
+    fn positions(&mut self, stream: &DemuxedEsPacket, time_us: u64) -> (i64, i64) {
         if let Some(decoding) = stream.dts_90k.or(stream.pts_90k) {
             let decoding = self.timeline.timestamp_position(decoding, time_us);
             let presentation = stream.pts_90k.map_or(decoding, |ticks| {
@@ -233,7 +235,7 @@ impl SrtPublisher {
         }
     }
 
-    fn on_avc(&mut self, stream: &DemuxedEsPacket, time_us: u32, frames: &mut Vec<FrameData>) {
+    fn on_avc(&mut self, stream: &DemuxedEsPacket, time_us: u64, frames: &mut Vec<FrameData>) {
         let (timestamp, composition) = self.times(stream, time_us);
         if !matches!(self.video, Some(VideoTrack::Avc(_))) {
             self.video = Some(VideoTrack::Avc(AvcTrack::default()));
@@ -306,7 +308,7 @@ impl SrtPublisher {
         );
     }
 
-    fn on_hevc(&mut self, stream: &DemuxedEsPacket, time_us: u32, frames: &mut Vec<FrameData>) {
+    fn on_hevc(&mut self, stream: &DemuxedEsPacket, time_us: u64, frames: &mut Vec<FrameData>) {
         let (timestamp, composition) = self.times(stream, time_us);
         if !matches!(self.video, Some(VideoTrack::Hevc(_))) {
             self.video = Some(VideoTrack::Hevc(HevcTrack::default()));
@@ -428,7 +430,7 @@ impl SrtPublisher {
     /// A payload states one time for all the frames in it. The frames after
     /// the first follow the one before by the sound each of them carries, so
     /// that the clock of the sound stays whole when a payload loses its time.
-    fn on_aac(&mut self, stream: &DemuxedEsPacket, time_us: u32, frames: &mut Vec<FrameData>) {
+    fn on_aac(&mut self, stream: &DemuxedEsPacket, time_us: u64, frames: &mut Vec<FrameData>) {
         let mut position = match stream.dts_90k.or(stream.pts_90k) {
             Some(ticks) => self.timeline.timestamp_position(ticks, time_us),
             None => self.aac.as_ref().map_or_else(
@@ -918,7 +920,7 @@ mod tests {
         let mut frames = Vec::new();
         let mut now = 0;
         for (index, chunk) in transport_stream.chunks(PAYLOAD / 3).enumerate() {
-            now = u32::try_from(index).expect("a test stream has few payloads") * 2_500;
+            now = index as u64 * 2_500;
             publisher.push(now, chunk, &mut frames);
         }
         publisher.flush(now, &mut frames);
@@ -1328,7 +1330,7 @@ mod tests {
         ];
         let mut publisher = SrtPublisher::default();
         let mut frames = Vec::new();
-        for index in 0..=u32::from(SOUND_ONLY_PACKETS) {
+        for index in 0..=u64::from(SOUND_ONLY_PACKETS) {
             publisher.on_elementary_stream(
                 &DemuxedEsPacket {
                     pid: 257,

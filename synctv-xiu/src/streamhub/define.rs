@@ -41,6 +41,8 @@ pub enum PublishType {
     RtmpPush,
     /// Standards-based WHIP client pushes into this node.
     WhipPush,
+    /// Remote SRT client pushes into this node.
+    SrtPush,
     /// This node pulls a remote RTMP stream and republishes it locally.
     RtmpRelay,
     /// This node owns an external RTMP, RTSP, or HTTP-FLV pull and republishes it locally.
@@ -52,7 +54,7 @@ pub enum PublishType {
 impl PublishType {
     #[must_use]
     pub const fn is_user_push(&self) -> bool {
-        matches!(self, Self::RtmpPush | Self::WhipPush)
+        matches!(self, Self::RtmpPush | Self::WhipPush | Self::SrtPush)
     }
 }
 

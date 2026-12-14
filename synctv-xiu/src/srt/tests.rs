@@ -537,7 +537,6 @@ fn execute_full_handshake(
 #[test]
 fn memory_handshake_cleartext_caller_listener_round_trip() {
     let cfg = SrtConfig {
-        enabled: true,
         latency_ms: 120,
         passphrase: None,
         ..SrtConfig::default()
@@ -600,7 +599,6 @@ fn memory_handshake_aes128_and_aes256_with_encrypted_data_plane() {
     for key_size in [KeySize::Aes128, KeySize::Aes256] {
         let secret = "super-secret-srt-passphrase-2026";
         let cfg = SrtConfig {
-            enabled: true,
             latency_ms: 120,
             passphrase: Some(secret.to_string()),
             pbkeylen: None, // Listener dynamically adapts to Caller's AES-128 or AES-256
@@ -693,7 +691,6 @@ fn memory_handshake_aes128_and_aes256_with_encrypted_data_plane() {
 #[test]
 fn memory_handshake_rejects_badsecret_and_unsecure_and_forged_cookie() {
     let cfg = SrtConfig {
-        enabled: true,
         latency_ms: 120,
         passphrase: Some("listener-correct-passphrase".to_string()),
         ..SrtConfig::default()

@@ -591,6 +591,11 @@ pub enum StatisticData {
         width: u32,
         height: u32,
     },
+    Av1Codec {
+        codec: AvcCodecId,
+        width: u32,
+        height: u32,
+    },
     Audio {
         uuid: Option<Uuid>,
         data_size: usize,

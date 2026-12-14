@@ -30,7 +30,9 @@ pub struct ConnectProperties {
 }
 
 /// The Enhanced RTMP video codecs the server accepts and forwards, by FourCC.
-pub const ENHANCED_VIDEO_FOUR_CCS: [&str; 2] = ["avc1", "hvc1"];
+/// AV1 comes in the enhanced format only, so a publisher sends it at all only
+/// when the server names it here.
+pub const ENHANCED_VIDEO_FOUR_CCS: [&str; 3] = ["avc1", "hvc1", "av01"];
 
 /// Capability flags of a FourCC in the `[audio|video]FourCcInfoMap` properties of a
 /// `connect` command.
@@ -633,6 +635,7 @@ mod tests {
             .expect("the connect command is written");
 
         let mut unpacketizer = ChunkUnpacketizer::new();
+        unpacketizer.update_max_chunk_size(CHUNK_SIZE as usize);
         unpacketizer
             .extend_data(&written.lock().expect("written bytes"))
             .expect("a valid chunk stream");

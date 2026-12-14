@@ -202,10 +202,15 @@ impl SplitCache {
     /// Save video data (high frequency operation).
     /// Uses separate locks for video_seq and gops to minimize contention.
     pub fn save_video_data(&self, chunk_body: &Bytes, timestamp: u32) -> Result<(), CacheError> {
-        // Parse header first (before acquiring GOP lock)
-        let mut reader = BytesReader::new(BytesMut::from(&chunk_body[..chunk_body.len().min(5)]));
+        // Parse header first (before acquiring GOP lock). The header of an
+        // enhanced message takes at most eight bytes.
+        let mut reader = BytesReader::new(BytesMut::from(&chunk_body[..chunk_body.len().min(8)]));
         let tag_header = VideoTagHeader::unmarshal(&mut reader)?;
         let is_key_frame = tag_header.frame_type == define::frame_type::KEY_FRAME;
+        // The sequence start of a legacy message is a key frame; an enhanced
+        // one goes by its packet type alone.
+        let is_sequence_start = tag_header.avc_packet_type == define::avc_packet_type::AVC_SEQHDR
+            && (tag_header.enhanced || is_key_frame);
 
         // Save to GOP cache (most frequent operation)
         let channel_data = FrameData::Video {
@@ -217,7 +222,7 @@ impl SplitCache {
             .save_frame_data(channel_data, is_key_frame);
 
         // Update video sequence header if this is a sequence header (infrequent)
-        if is_key_frame && tag_header.avc_packet_type == define::avc_packet_type::AVC_SEQHDR {
+        if is_sequence_start {
             // Only acquire write lock for sequence header updates
             let mut video_seq = self.video_seq.write();
             video_seq.data = chunk_body.clone();
@@ -226,46 +231,57 @@ impl SplitCache {
 
             // Send codec statistics (non-blocking)
             if let Some(sender) = &self.statistic_data_sender {
-                let header_len = if tag_header.codec_id == define::AvcCodecId::H264 as u8
-                    || tag_header.codec_id == define::AvcCodecId::HEVC as u8
-                {
-                    5
-                } else {
-                    1
-                };
-                let mut reader = BytesReader::new(BytesMut::from(&chunk_body[header_len..]));
-                // Check codec type and use appropriate processor
-                if tag_header.codec_id == define::AvcCodecId::HEVC as u8 {
-                    // HEVC (H.265) codec
-                    let mut hevc_processor = Mpeg4HevcProcessor::default();
-                    hevc_processor.decoder_configuration_record_load(&mut reader)?;
-
-                    let statistic_hevc_codec = StatisticData::HevcCodec {
-                        codec: define::AvcCodecId::HEVC,
-                        profile: define::u8_2_hevc_profile(
-                            hevc_processor.mpeg4_hevc.general_profile_idc,
-                        ),
-                        level: define::u8_2_hevc_level(hevc_processor.mpeg4_hevc.general_level_idc),
-                        width: hevc_processor.mpeg4_hevc.width,
-                        height: hevc_processor.mpeg4_hevc.height,
-                    };
-                    if let Err(err) = sender.send(statistic_hevc_codec) {
-                        tracing::error!("send statistic_data err: {err}");
+                if tag_header.codec_id == define::AvcCodecId::AV1 as u8 {
+                    // The sequence start of AV1 is its AV1CodecConfigurationRecord.
+                    let record = &chunk_body[tag_header.header_len()..];
+                    if let Some((_, width, height)) = crate::av1::parse_av1c(record) {
+                        let statistic_av1_codec = StatisticData::Av1Codec {
+                            codec: define::AvcCodecId::AV1,
+                            width,
+                            height,
+                        };
+                        if let Err(err) = sender.send(statistic_av1_codec) {
+                            tracing::error!("send statistic_data err: {err}");
+                        }
                     }
                 } else {
-                    // H.264 (AVC) codec (default)
-                    let mut avc_processor = Mpeg4AvcProcessor::default();
-                    avc_processor.decoder_configuration_record_load(&mut reader)?;
+                    let mut reader =
+                        BytesReader::new(BytesMut::from(&chunk_body[tag_header.header_len()..]));
+                    // Check codec type and use appropriate processor
+                    if tag_header.codec_id == define::AvcCodecId::HEVC as u8 {
+                        // HEVC (H.265) codec
+                        let mut hevc_processor = Mpeg4HevcProcessor::default();
+                        hevc_processor.decoder_configuration_record_load(&mut reader)?;
 
-                    let statistic_video_codec = StatisticData::VideoCodec {
-                        codec: define::AvcCodecId::H264,
-                        profile: define::u8_2_avc_profile(avc_processor.mpeg4_avc.profile),
-                        level: define::u8_2_avc_level(avc_processor.mpeg4_avc.level),
-                        width: avc_processor.mpeg4_avc.width,
-                        height: avc_processor.mpeg4_avc.height,
-                    };
-                    if let Err(err) = sender.send(statistic_video_codec) {
-                        tracing::error!("send statistic_data err: {err}");
+                        let statistic_hevc_codec = StatisticData::HevcCodec {
+                            codec: define::AvcCodecId::HEVC,
+                            profile: define::u8_2_hevc_profile(
+                                hevc_processor.mpeg4_hevc.general_profile_idc,
+                            ),
+                            level: define::u8_2_hevc_level(
+                                hevc_processor.mpeg4_hevc.general_level_idc,
+                            ),
+                            width: hevc_processor.mpeg4_hevc.width,
+                            height: hevc_processor.mpeg4_hevc.height,
+                        };
+                        if let Err(err) = sender.send(statistic_hevc_codec) {
+                            tracing::error!("send statistic_data err: {err}");
+                        }
+                    } else {
+                        // H.264 (AVC) codec (default)
+                        let mut avc_processor = Mpeg4AvcProcessor::default();
+                        avc_processor.decoder_configuration_record_load(&mut reader)?;
+
+                        let statistic_video_codec = StatisticData::VideoCodec {
+                            codec: define::AvcCodecId::H264,
+                            profile: define::u8_2_avc_profile(avc_processor.mpeg4_avc.profile),
+                            level: define::u8_2_avc_level(avc_processor.mpeg4_avc.level),
+                            width: avc_processor.mpeg4_avc.width,
+                            height: avc_processor.mpeg4_avc.height,
+                        };
+                        if let Err(err) = sender.send(statistic_video_codec) {
+                            tracing::error!("send statistic_data err: {err}");
+                        }
                     }
                 }
             }
@@ -310,7 +326,9 @@ mod tests {
 
     fn assert_no_codec_statistics(msg: &StatisticData) {
         match msg {
-            StatisticData::HevcCodec { .. } | StatisticData::VideoCodec { .. } => {
+            StatisticData::HevcCodec { .. }
+            | StatisticData::VideoCodec { .. }
+            | StatisticData::Av1Codec { .. } => {
                 panic!("unexpected codec statistics for non-keyframe: {msg:?}")
             }
             _ => {}
@@ -466,6 +484,51 @@ mod tests {
             }
         }
         assert!(found_avc, "Expected VideoCodec statistics to be sent");
+    }
+
+    #[test]
+    fn test_save_video_data_av1_keeps_the_enhanced_message_and_sends_its_size() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cache = SplitCache::new(1, None, Some(tx));
+
+        // The sequence start of AV1 in the enhanced header, carrying its record.
+        let mut data = BytesMut::new();
+        data.extend_from_slice(&[0x90, b'a', b'v', b'0', b'1', 0x81, 0x08, 0x0c, 0x00]);
+        data.extend_from_slice(&[(crate::av1::OBU_SEQUENCE_HEADER << 3) | 0x02, 11]);
+        data.extend_from_slice(&[
+            0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
+        ]);
+        let message = data.clone().freeze();
+        cache
+            .save_video_data(&message, 7)
+            .expect("the sequence start is saved");
+
+        // A new subscriber gets the message as it came.
+        let FrameData::Video { timestamp, data } =
+            cache.get_video_seq().expect("the sequence start is kept")
+        else {
+            panic!("the sequence start is a video message");
+        };
+        assert_eq!(timestamp, 7);
+        assert_eq!(data, message);
+
+        // The statistics learn the codec, its size, and the frame.
+        let statistics: Vec<StatisticData> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(statistics.iter().any(|msg| matches!(
+            msg,
+            StatisticData::Av1Codec {
+                codec: AvcCodecId::AV1,
+                width: 1920,
+                height: 1080
+            }
+        )));
+        assert!(statistics.iter().any(|msg| matches!(
+            msg,
+            StatisticData::Video {
+                is_key_frame: Some(true),
+                ..
+            }
+        )));
     }
 
     #[test]

@@ -134,10 +134,12 @@ impl FlvVideoTagDemuxer {
                 }
                 _ => {}
             }
+        } else if tag_header.codec_id == AvcCodecId::AV1 as u8 {
+            // AV1 has no place in an MPEG-TS stream; it is muxed elsewhere.
         } else {
             tracing::warn!(
                 codec_id = tag_header.codec_id,
-                "Unsupported video codec; only H.264 and H.265/HEVC are supported, dropping frame"
+                "Unsupported video codec; only H.264, H.265/HEVC and AV1 are supported, dropping frame"
             );
         }
 

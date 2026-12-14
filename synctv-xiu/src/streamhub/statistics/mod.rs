@@ -223,6 +223,20 @@ impl StatisticsStream {
                 video_codec_data.width = width;
                 video_codec_data.height = height;
             }
+            StatisticData::Av1Codec {
+                codec,
+                width,
+                height,
+            } => {
+                let video_codec_data = &mut self.publisher.video;
+                video_codec_data.codec = codec;
+                video_codec_data.profile = AvcProfile::UNKNOWN;
+                video_codec_data.level = AvcLevel::UNKNOWN;
+                video_codec_data.hevc_profile = None;
+                video_codec_data.hevc_level = None;
+                video_codec_data.width = width;
+                video_codec_data.height = height;
+            }
             StatisticData::Publisher {
                 id,
                 remote_addr,

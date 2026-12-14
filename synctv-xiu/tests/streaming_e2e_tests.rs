@@ -2260,6 +2260,60 @@ async fn real_hevc_rtmp_pipeline_is_decodable_through_play_flv_and_hls() -> Resu
 }
 
 #[tokio::test]
+async fn real_av1_rtmp_pipeline_reaches_play_and_http_flv_as_it_came() -> Result<()> {
+    // The sequence start of AV1, its record with a 1920x1080 sequence header,
+    // and two temporal units in the low-overhead form.
+    let sequence_start: &[u8] = &[
+        0x90, b'a', b'v', b'0', b'1', 0x81, 0x08, 0x0c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00,
+        0x42, 0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
+    ];
+    let key_frame: &[u8] = &[0x91, b'a', b'v', b'0', b'1', 0x32, 0x03, 0x10, 0xaa, 0xbb];
+    let inter_frame: &[u8] = &[0x81, b'a', b'v', b'0', b'1', 0x32, 0x02, 0x30, 0xcc];
+
+    let server = start_server().await?;
+    let mut publisher = RtmpPublisher::connect(server.address, APP, STREAM).await?;
+    let (flv_rx, flv_task) = start_flv_capture(&server).await?;
+
+    publisher.send_raw_video(0, sequence_start).await?;
+    publisher.send_raw_video(0, key_frame).await?;
+    publisher.send_raw_video(40, inter_frame).await?;
+    let mut player = RtmpPlayer::connect(server.address, APP, STREAM).await?;
+    // A player that joins gets the cached sequence start twice, once on its
+    // own and once at the head of the cached group of pictures, then the
+    // key frame and the frame that follows.
+    let player_task =
+        tokio::spawn(async move { player.receive_media(4, Duration::from_secs(3)).await });
+
+    let played = player_task.await??;
+    for message in [sequence_start, key_frame, inter_frame] {
+        anyhow::ensure!(
+            played
+                .iter()
+                .any(|received| &received.payload[..] == message),
+            "{message:02x?} reaches the player; it got {played:02x?}"
+        );
+    }
+    publisher.close();
+
+    // So does a viewer over HTTP-FLV.
+    let flv_tags = finish_flv_capture(flv_rx, flv_task).await?;
+    let video: Vec<&[u8]> = flv_tags
+        .iter()
+        .filter(|tag| tag.first() == Some(&9))
+        .map(|tag| flv_tag_body(tag, 9))
+        .collect::<Result<_>>()?;
+    for message in [sequence_start, key_frame, inter_frame] {
+        anyhow::ensure!(
+            video.iter().any(|body| *body == message),
+            "{message:02x?} reaches HTTP-FLV"
+        );
+    }
+
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rtmp_hls_flv_pipeline_runs_on_file_storage() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let server = start_server_with_storage(Arc::new(FileStorage::new(directory.path()))).await?;

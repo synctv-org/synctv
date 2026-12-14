@@ -5,9 +5,12 @@
 // - Uses xiu-storage's HlsStorage trait for segment/playlist storage
 // - Generates M3U8 dynamically in memory, no file writes
 
+use crate::bytesio::bytes_reader::BytesReader;
 use crate::flv::{
+    Unmarshal,
     define::{AvcCodecId, FlvData, SoundFormat, avc_packet_type, frame_type},
     demuxer::{FlvAudioTagDemuxer, FlvVideoTagDemuxer},
+    flv_tag_header::VideoTagHeader,
 };
 use crate::hls::playlist::{HlsPlaylist, SegmentInfo};
 use crate::hls::segment_manager::SegmentManager;
@@ -37,6 +40,13 @@ const STREAM_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RECV_TIMEOUT_MS: u64 = 65000;
 const DTS_REGRESSION_THRESHOLD_MS: i64 = 1000;
 const RTMP_TIMESTAMP_MODULUS_MS: i64 = 1_i64 << 32;
+
+/// The header of a video message of the hub, when it reads as one.
+fn video_header(data: impl AsRef<[u8]>) -> Option<VideoTagHeader> {
+    let data = data.as_ref();
+    let mut reader = BytesReader::new(BytesMut::from(&data[..data.len().min(8)]));
+    VideoTagHeader::unmarshal(&mut reader).ok()
+}
 
 #[derive(Default)]
 struct TimestampUnwrapper {
@@ -911,9 +921,14 @@ impl StreamProcessor {
             FlvData::Video { timestamp, data } => {
                 let timestamp_offset =
                     self.timestamp_unwrapper.unwrap(timestamp) - i64::from(timestamp);
-                let detected_codec = data.first().map(|header| header & 0x0f).filter(|codec| {
-                    *codec == AvcCodecId::H264 as u8 || *codec == AvcCodecId::HEVC as u8
-                });
+                let header = video_header(&data);
+                let detected_codec =
+                    header
+                        .as_ref()
+                        .map(|header| header.codec_id)
+                        .filter(|codec| {
+                            *codec == AvcCodecId::H264 as u8 || *codec == AvcCodecId::HEVC as u8
+                        });
                 // A re-sent video sequence header whose bytes changed means
                 // the publisher switched decoder parameters (e.g.
                 // resolution) without reconnecting. Cut the current segment
@@ -922,8 +937,9 @@ impl StreamProcessor {
                 // sets into the old decoder state. Identical re-sends (some
                 // encoders repeat the header per keyframe) change nothing.
                 if detected_codec.is_some()
-                    && data.len() > 1
-                    && data[1] == avc_packet_type::AVC_SEQHDR
+                    && header
+                        .as_ref()
+                        .is_some_and(|header| header.avc_packet_type == avc_packet_type::AVC_SEQHDR)
                 {
                     let header = data.clone().freeze();
                     if self

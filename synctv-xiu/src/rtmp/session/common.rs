@@ -4,6 +4,7 @@ use tokio::sync::oneshot;
 use {
     super::{
         define::SessionType,
+        enhanced::VideoHeader,
         errors::{SessionError, SessionErrorValue},
     },
     crate::rtmp::{
@@ -73,35 +74,57 @@ fn usize_to_u32_saturating(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn invalid_enhanced_video_data(reason: impl Into<String>) -> SessionError {
-    SessionError {
-        value: SessionErrorValue::InvalidEnhancedVideoData(reason.into()),
+/// An AV1 message, which goes into the hub in the enhanced format it came in:
+/// the legacy header has no form for the codec. A message that carried
+/// extension headers or other tracks goes on as the default track alone.
+fn take_av1_message(header: &VideoHeader, data: &mut BytesMut) -> bool {
+    use crate::flv::define::enhanced_video as enhanced;
+
+    let taken = matches!(
+        header.packet_type,
+        enhanced::PACKET_TYPE_SEQUENCE_START
+            | enhanced::PACKET_TYPE_CODED_FRAMES
+            | enhanced::PACKET_TYPE_SEQUENCE_END
+            | enhanced::PACKET_TYPE_CODED_FRAMES_X
+    );
+    if !taken {
+        tracing::warn!(
+            packet_type = header.packet_type,
+            "dropping an AV1 message of an unsupported packet type"
+        );
+        return false;
     }
+    if header.body > 5 {
+        let mut message = BytesMut::with_capacity(5 + data.len() - header.body);
+        message.put_u8(enhanced::IS_EX_HEADER | header.frame_type << 4 | header.packet_type);
+        message.put(&header.four_cc[..]);
+        message.extend_from_slice(&data[header.body..]);
+        *data = message;
+    }
+    true
 }
 
+/// Restates the video message of the extended header of Enhanced RTMP in the
+/// legacy one, which the hub carries. H.264 and H.265 have a legacy header;
+/// AV1 keeps the extended one. Returns whether the message goes on.
 fn normalize_enhanced_video_data(data: &mut BytesMut) -> Result<bool, SessionError> {
-    const EX_HEADER: u8 = 0x80;
-    const PACKET_TYPE_SEQUENCE_START: u8 = 0;
-    const PACKET_TYPE_CODED_FRAMES: u8 = 1;
-    const PACKET_TYPE_SEQUENCE_END: u8 = 2;
-    const PACKET_TYPE_CODED_FRAMES_X: u8 = 3;
-    const PACKET_TYPE_METADATA: u8 = 4;
+    use super::enhanced::{invalid, is_enhanced, video_header};
+    use crate::flv::define::enhanced_video as enhanced;
 
     let Some(&flags) = data.first() else {
-        return Err(invalid_enhanced_video_data("empty video message"));
+        return Err(invalid("empty video message"));
     };
-    if flags & EX_HEADER == 0 {
+    if !is_enhanced(flags) {
         return Ok(true);
     }
-    if data.len() < 5 {
-        return Err(invalid_enhanced_video_data(
-            "extended header is shorter than the FourCC",
-        ));
-    }
+    let Some(header) = video_header(data)? else {
+        return Ok(false);
+    };
 
-    let packet_type = flags & 0x0f;
-    let frame_type = (flags >> 4) & 0x07;
-    let codec_id = match &data[1..5] {
+    if header.four_cc == enhanced::FOUR_CC_AV1 {
+        return Ok(take_av1_message(&header, data));
+    }
+    let codec_id = match &header.four_cc {
         b"avc1" => crate::flv::define::AvcCodecId::H264 as u8,
         b"hvc1" | b"hev1" => crate::flv::define::AvcCodecId::HEVC as u8,
         fourcc => {
@@ -110,32 +133,29 @@ fn normalize_enhanced_video_data(data: &mut BytesMut) -> Result<bool, SessionErr
         }
     };
 
-    let legacy_packet_type = match packet_type {
-        PACKET_TYPE_SEQUENCE_START => crate::flv::define::avc_packet_type::AVC_SEQHDR,
-        PACKET_TYPE_CODED_FRAMES | PACKET_TYPE_CODED_FRAMES_X => {
+    let legacy_packet_type = match header.packet_type {
+        enhanced::PACKET_TYPE_SEQUENCE_START => crate::flv::define::avc_packet_type::AVC_SEQHDR,
+        enhanced::PACKET_TYPE_CODED_FRAMES | enhanced::PACKET_TYPE_CODED_FRAMES_X => {
             crate::flv::define::avc_packet_type::AVC_NALU
         }
-        PACKET_TYPE_SEQUENCE_END => crate::flv::define::avc_packet_type::AVC_EOS,
-        PACKET_TYPE_METADATA => return Ok(false),
+        enhanced::PACKET_TYPE_SEQUENCE_END => crate::flv::define::avc_packet_type::AVC_EOS,
+        enhanced::PACKET_TYPE_METADATA => return Ok(false),
         unsupported => {
-            return Err(invalid_enhanced_video_data(format!(
-                "packet type {unsupported} is unsupported"
-            )));
+            return Err(invalid(format!("packet type {unsupported} is unsupported")));
         }
     };
 
-    if packet_type == PACKET_TYPE_CODED_FRAMES {
-        if data.len() < 8 {
-            return Err(invalid_enhanced_video_data(
-                "coded frame is missing its composition time",
-            ));
+    if header.packet_type == enhanced::PACKET_TYPE_CODED_FRAMES {
+        if data.len() < header.body + 3 {
+            return Err(invalid("coded frame is missing its composition time"));
         }
         // Keep the composition time and payload in place after the legacy header.
-        data.advance(3);
+        data.advance(header.body - 2);
     } else {
+        data.advance(header.body - 5);
         data[2..5].fill(0);
     }
-    data[0] = frame_type << 4 | codec_id;
+    data[0] = header.frame_type << 4 | codec_id;
     data[1] = legacy_packet_type;
     Ok(true)
 }
@@ -145,29 +165,33 @@ fn normalize_enhanced_video_data(data: &mut BytesMut) -> Result<bool, SessionErr
 /// returned unchanged. A frame without a composition time offset goes out as
 /// `CodedFramesX`, which carries none.
 fn enhance_hevc_video(data: Bytes) -> Bytes {
-    const EX_HEADER: u8 = 0x80;
-    const PACKET_TYPE_SEQUENCE_START: u8 = 0;
-    const PACKET_TYPE_CODED_FRAMES: u8 = 1;
-    const PACKET_TYPE_SEQUENCE_END: u8 = 2;
-    const PACKET_TYPE_CODED_FRAMES_X: u8 = 3;
+    use crate::flv::define::enhanced_video;
 
     let Some(&[flags, packet_type]) = data.get(..2) else {
         return data;
     };
-    if flags & EX_HEADER != 0 || flags & 0x0f != crate::flv::define::AvcCodecId::HEVC as u8 {
+    if flags & enhanced_video::IS_EX_HEADER != 0
+        || flags & 0x0f != crate::flv::define::AvcCodecId::HEVC as u8
+    {
         return data;
     }
     let (enhanced_packet_type, body) = match packet_type {
-        crate::flv::define::avc_packet_type::AVC_SEQHDR => (PACKET_TYPE_SEQUENCE_START, 5),
-        crate::flv::define::avc_packet_type::AVC_EOS => (PACKET_TYPE_SEQUENCE_END, 5),
-        crate::flv::define::avc_packet_type::AVC_NALU if data.get(2..5) == Some(&[0, 0, 0][..]) => {
-            (PACKET_TYPE_CODED_FRAMES_X, 5)
+        crate::flv::define::avc_packet_type::AVC_SEQHDR => {
+            (enhanced_video::PACKET_TYPE_SEQUENCE_START, 5)
         }
-        crate::flv::define::avc_packet_type::AVC_NALU => (PACKET_TYPE_CODED_FRAMES, 2),
+        crate::flv::define::avc_packet_type::AVC_EOS => {
+            (enhanced_video::PACKET_TYPE_SEQUENCE_END, 5)
+        }
+        crate::flv::define::avc_packet_type::AVC_NALU if data.get(2..5) == Some(&[0, 0, 0][..]) => {
+            (enhanced_video::PACKET_TYPE_CODED_FRAMES_X, 5)
+        }
+        crate::flv::define::avc_packet_type::AVC_NALU => {
+            (enhanced_video::PACKET_TYPE_CODED_FRAMES, 2)
+        }
         _ => return data,
     };
     let mut enhanced = BytesMut::with_capacity(5 + data.len() - body);
-    enhanced.put_u8(flags & 0xf0 | EX_HEADER | enhanced_packet_type);
+    enhanced.put_u8(flags & 0xf0 | enhanced_video::IS_EX_HEADER | enhanced_packet_type);
     enhanced.extend_from_slice(b"hvc1");
     enhanced.extend_from_slice(&data[body..]);
     enhanced.freeze()
@@ -974,6 +998,63 @@ mod tests {
         let mut data = BytesMut::from(&b"\x91hev1\xff\xff\xfe\x00\x00\x00\x02\x26\x01"[..]);
         assert!(normalize_enhanced_video_data(&mut data).expect("valid coded frame"));
         assert_eq!(&data[..], b"\x1c\x01\xff\xff\xfe\x00\x00\x00\x02\x26\x01");
+    }
+
+    #[test]
+    fn enhanced_av1_goes_to_the_hub_in_the_format_it_came_in() {
+        // A sequence start carries the AV1CodecConfigurationRecord.
+        let sequence_start = &b"\x90av01\x81\x08\x0c\x00\x0a\x0a\x00\x00\x00"[..];
+        let mut data = BytesMut::from(sequence_start);
+        assert!(normalize_enhanced_video_data(&mut data).expect("a sequence start"));
+        assert_eq!(&data[..], sequence_start);
+
+        // Coded frames carry their OBUs right after the FourCC, in either packet type.
+        for frames in [&b"\x92av01\x12\x00\x0a"[..], &b"\x93av01\x12\x00"[..]] {
+            let mut data = BytesMut::from(frames);
+            assert!(normalize_enhanced_video_data(&mut data).expect("coded frames"));
+            assert_eq!(&data[..], frames);
+        }
+
+        // So does a sequence end.
+        let end = &b"\x82av01"[..];
+        let mut data = BytesMut::from(end);
+        assert!(normalize_enhanced_video_data(&mut data).expect("a sequence end"));
+        assert_eq!(&data[..], end);
+    }
+
+    #[test]
+    fn enhanced_av1_goes_on_as_its_default_track_without_its_extensions() {
+        // A multitrack message of two tracks, the default one second.
+        let message = b"\x96\x13av01\x02\x00\x00\x02\xaa\xbb\x00\x00\x00\x03\x11\x22\x33";
+        let mut data = BytesMut::from(&message[..]);
+        assert!(normalize_enhanced_video_data(&mut data).expect("a multitrack message"));
+        assert_eq!(&data[..], b"\x93av01\x11\x22\x33");
+
+        // A ModEx extension that states a nanosecond offset.
+        let message = b"\x97\x02\x01\x38\x80\x01av01\x12\x00";
+        let mut data = BytesMut::from(&message[..]);
+        assert!(normalize_enhanced_video_data(&mut data).expect("a message with an extension"));
+        assert_eq!(&data[..], b"\x91av01\x12\x00");
+    }
+
+    #[test]
+    fn enhanced_av1_metadata_and_commands_go_nowhere() {
+        // The color info of a sequence travels in a metadata packet, which
+        // the hub does not carry.
+        let mut data = BytesMut::from(&b"\x84av01\x00"[..]);
+        assert!(!normalize_enhanced_video_data(&mut data).expect("a metadata packet"));
+
+        // A command frame carries a command in the place of video.
+        let mut data = BytesMut::from(&b"\xd0av01\x00"[..]);
+        assert!(!normalize_enhanced_video_data(&mut data).expect("a command frame"));
+    }
+
+    #[test]
+    fn enhanced_h264_frames_behind_an_extension_keep_their_composition_time() {
+        let message = b"\x97\x00\x00\x01avc1\x00\x00\x2a\x26\x01";
+        let mut data = BytesMut::from(&message[..]);
+        assert!(normalize_enhanced_video_data(&mut data).expect("a message with an extension"));
+        assert_eq!(&data[..], b"\x17\x01\x00\x00\x2a\x26\x01");
     }
 
     #[test]

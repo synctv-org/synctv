@@ -1,3 +1,4 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{BufMut as _, Bytes, BytesMut};
 use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder as AacEncoder, EncoderParams};
 use opus::{Channels, Decoder as OpusDecoder};
@@ -25,6 +26,27 @@ const H264_NAL_PPS: u8 = 8;
 const H264_NAL_FUA: u8 = 28;
 const FUA_START: u8 = 0x80;
 
+/// The SPS and PPS NAL units an H.264 `fmtp` line states with `sprop-parameter-sets`
+/// (RFC 6184 section 8.1), when it states both in a shape the sequence header can carry.
+pub(crate) fn sprop_parameter_sets(fmtp: &str) -> Option<(Bytes, Bytes)> {
+    let parameter = super::peer::fmtp_parameter(fmtp, "sprop-parameter-sets")?;
+    let mut sps = None;
+    let mut pps = None;
+    for encoded in parameter.split(',') {
+        let Ok(nalu) = BASE64.decode(encoded.trim()) else {
+            continue;
+        };
+        match nalu.first().map(|first| first & H264_NAL_TYPE_MASK) {
+            Some(H264_NAL_SPS) if nalu.len() >= 4 && sps.is_none() => sps = Some(Bytes::from(nalu)),
+            Some(H264_NAL_PPS) if !nalu.is_empty() && pps.is_none() => {
+                pps = Some(Bytes::from(nalu));
+            }
+            _ => {}
+        }
+    }
+    Some((sps?, pps?))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MediaConversionError {
     #[error("unsupported WebRTC codec: {0}")]
@@ -45,13 +67,21 @@ pub(crate) enum TrackFrameEncoder {
 }
 
 impl TrackFrameEncoder {
+    /// `parameter_sets` are the SPS and PPS the publisher stated out of band, when it did. The
+    /// encoder emits them as the sequence header before the first frame, so that a publisher
+    /// which sends its parameter sets in band only with later keyframes, or never, still
+    /// produces a stream that can be decoded from its start.
     pub(crate) fn new(
         kind: RtpCodecKind,
         mime_type: &str,
         channels: u16,
+        parameter_sets: Option<(Bytes, Bytes)>,
     ) -> Result<Self, MediaConversionError> {
         match (kind, mime_type.to_ascii_lowercase().as_str()) {
-            (RtpCodecKind::Video, "video/h264") => Ok(Self::Video(VideoFrameEncoder::default())),
+            (RtpCodecKind::Video, "video/h264") => Ok(Self::Video(match parameter_sets {
+                Some((sps, pps)) => VideoFrameEncoder::with_parameter_sets(sps, pps),
+                None => VideoFrameEncoder::default(),
+            })),
             (RtpCodecKind::Audio, "audio/opus") => {
                 AudioFrameEncoder::new(channels).map(Self::Audio)
             }
@@ -216,6 +246,16 @@ pub(crate) struct VideoFrameEncoder {
 }
 
 impl VideoFrameEncoder {
+    /// An encoder that starts from the SPS and PPS an offer stated out of band. Parameter sets
+    /// that arrive in band replace them.
+    fn with_parameter_sets(sps: Bytes, pps: Bytes) -> Self {
+        Self {
+            sps: Some(sps),
+            pps: Some(pps),
+            ..Self::default()
+        }
+    }
+
     fn flush_access_unit(&mut self) -> Result<Option<FrameData>, MediaConversionError> {
         let Some(timestamp) = self.access_unit_timestamp.take() else {
             return Ok(None);
@@ -441,6 +481,108 @@ mod tests {
         let frame = avc_access_unit(&[Bytes::from_static(&[0x65, 1, 2])])?;
         assert_eq!(&frame[..5], &[0x17, 1, 0, 0, 0]);
         assert_eq!(&frame[5..9], &[0, 0, 0, 3]);
+        Ok(())
+    }
+
+    const SPS: [u8; 5] = [0x67, 0x42, 0x00, 0x1f, 0xe5];
+    const PPS: [u8; 4] = [0x68, 0xce, 0x06, 0xe2];
+
+    #[test]
+    fn reads_the_parameter_sets_an_fmtp_line_states_out_of_band() {
+        // `Z0IAH5WoFAFuQA==` and `aM4G4g==` are the SPS and the PPS of an encoder.
+        const ENCODED_SPS: [u8; 10] = [0x67, 0x42, 0x00, 0x1f, 0x95, 0xa8, 0x14, 0x01, 0x6e, 0x40];
+        const ENCODED_PPS: [u8; 4] = [0x68, 0xce, 0x06, 0xe2];
+        let stated = Some((
+            Bytes::from_static(&ENCODED_SPS),
+            Bytes::from_static(&ENCODED_PPS),
+        ));
+        assert_eq!(
+            sprop_parameter_sets(
+                "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;sprop-parameter-sets=Z0IAH5WoFAFuQA==,aM4G4g=="
+            ),
+            stated
+        );
+        // Spaces and further parameter sets are tolerated.
+        assert_eq!(
+            sprop_parameter_sets("sprop-parameter-sets=Z0IAH5WoFAFuQA== , aM4G4g==, aM4G4g=="),
+            stated
+        );
+        // Both parameter sets have to be there, and in a shape the sequence header carries.
+        for fmtp in [
+            "packetization-mode=1",
+            "sprop-parameter-sets=Z0IAH5WoFAFuQA==",
+            "sprop-parameter-sets=aM4G4g==",
+            "sprop-parameter-sets=!not base64,aM4G4g==",
+            "sprop-parameter-sets=Z0A=,aM4G4g==",
+        ] {
+            assert_eq!(sprop_parameter_sets(fmtp), None, "{fmtp}");
+        }
+    }
+
+    #[test]
+    fn publishes_the_sequence_header_from_the_parameter_sets_of_the_offer()
+    -> Result<(), MediaConversionError> {
+        let sps = Bytes::from_static(&SPS);
+        let pps = Bytes::from_static(&PPS);
+        let mut encoder = TrackFrameEncoder::new(
+            RtpCodecKind::Video,
+            "video/H264",
+            0,
+            Some((sps.clone(), pps.clone())),
+        )?;
+
+        // A keyframe that carries no parameter set: the header comes from the offer.
+        let frames = encoder.push(&video_packet(0, 1_000, true, &[0x65, 0x88, 0x84, 0x21]))?;
+        assert_eq!(frames.len(), 2);
+        let [
+            FrameData::Video { data, .. },
+            FrameData::Video { data: keyframe, .. },
+        ] = frames.as_slice()
+        else {
+            panic!("the frames are video");
+        };
+        assert_eq!(data, &avc_sequence_header(&sps, &pps)?);
+        assert_eq!(&keyframe[..5], &[0x17, 1, 0, 0, 0]);
+
+        // The header goes out once.
+        let frames = encoder.push(&video_packet(1, 1_033, true, &[0x65, 0x88, 0x84, 0x21]))?;
+        assert_eq!(frames.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn parameter_sets_in_band_replace_the_ones_of_the_offer() -> Result<(), MediaConversionError> {
+        let mut encoder = TrackFrameEncoder::new(
+            RtpCodecKind::Video,
+            "video/H264",
+            0,
+            Some((Bytes::from_static(&SPS), Bytes::from_static(&PPS))),
+        )?;
+        let mut changed_sps = SPS;
+        changed_sps[4] = 0x1a;
+        let changed_pps = [0x68, 0xce, 0x06, 0xe3];
+
+        let frames = encoder.push(&video_packet(0, 1_000, true, &changed_sps))?;
+        assert_eq!(frames.len(), 1);
+        let frames = encoder.push(&video_packet(1, 1_000, true, &changed_pps))?;
+        assert_eq!(frames.len(), 1);
+        let [FrameData::Video { data, .. }] = frames.as_slice() else {
+            panic!("the frame is video");
+        };
+        assert_eq!(data, &avc_sequence_header(&changed_sps, &changed_pps)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_publisher_without_out_of_band_parameter_sets_waits_for_in_band_ones()
+    -> Result<(), MediaConversionError> {
+        let mut encoder = TrackFrameEncoder::new(RtpCodecKind::Video, "video/H264", 0, None)?;
+        let frames = encoder.push(&video_packet(0, 1_000, true, &[0x65, 0x88, 0x84, 0x21]))?;
+        assert_eq!(frames.len(), 1);
+        let [FrameData::Video { data, .. }] = frames.as_slice() else {
+            panic!("the frame is video");
+        };
+        assert_eq!(data[1], avc_packet_type::AVC_NALU);
         Ok(())
     }
 

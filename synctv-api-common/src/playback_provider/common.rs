@@ -805,13 +805,13 @@ pub async fn get_live_hls_playlist_chunks(
         &req.room_id.to_string(),
         &live_stream_key(&req.media_id.to_string(), rung.as_deref()),
         &generation_id,
-        |ts_name| {
+        |part_name, part| {
             let extension = if segment_disguised_as_png {
                 "png"
             } else {
-                "ts"
+                part.extension()
             };
-            let segment_name = format!("{ts_name}.{extension}");
+            let segment_name = format!("{part_name}.{extension}");
             let claims = ProxyUrlClaims {
                 provider: req.provider_name.clone(),
                 version: req.version.clone(),
@@ -849,13 +849,13 @@ pub async fn get_live_hls_segment_chunks(
     deps: LivePlaybackDeps<'_>,
     req: LiveHlsSegmentChunksRequest,
 ) -> Result<PlaybackProviderChunkStream, ApiError> {
-    let disguised_as_png = req.segment_name.ends_with(".png");
-    let validated_name = normalize_hls_segment_name(&req.segment_name, disguised_as_png)?;
+    let kind = LiveSegmentKind::of(&req.segment_name);
+    let validated_name = normalize_hls_segment_name(&req.segment_name, kind)?;
     if req.head {
         return Ok(Box::pin(futures::stream::once(async move {
             Ok(StreamChunk {
                 status: 200,
-                content_type: Some(live_hls_segment_content_type(disguised_as_png).to_string()),
+                content_type: Some(kind.content_type().to_string()),
                 cache_control: Some("public, max-age=90".to_string()),
                 accept_ranges: Some("bytes".to_string()),
                 ..Default::default()
@@ -878,7 +878,7 @@ pub async fn get_live_hls_segment_chunks(
 
     Ok(direct_chunk_stream(
         ts_data,
-        live_hls_segment_content_type(disguised_as_png),
+        kind.content_type(),
         200,
         false,
     ))
@@ -1536,11 +1536,46 @@ fn hls_query_suffix(signed_query: &str) -> String {
     }
 }
 
-fn normalize_hls_segment_name(
-    segment_name: &str,
-    disguised_as_png: bool,
-) -> Result<&str, ApiError> {
-    let extension = if disguised_as_png { ".png" } else { ".ts" };
+/// What a live segment is asked for as: a MPEG-TS segment, a part of a
+/// fragmented MP4 stream, or either of them under the name of a picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LiveSegmentKind {
+    TransportStream,
+    FragmentedMp4,
+    Disguised,
+}
+
+impl LiveSegmentKind {
+    /// The kind a segment name with its extension asks for.
+    fn of(segment_name: &str) -> Self {
+        if segment_name.ends_with(".png") {
+            Self::Disguised
+        } else if segment_name.ends_with(".mp4") {
+            Self::FragmentedMp4
+        } else {
+            Self::TransportStream
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Disguised => ".png",
+            Self::FragmentedMp4 => ".mp4",
+            Self::TransportStream => ".ts",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Disguised => "image/png",
+            Self::FragmentedMp4 => "video/mp4",
+            Self::TransportStream => "video/mp2t",
+        }
+    }
+}
+
+fn normalize_hls_segment_name(segment_name: &str, kind: LiveSegmentKind) -> Result<&str, ApiError> {
+    let extension = kind.extension();
     let normalized = segment_name
         .strip_suffix(extension)
         .filter(|name| !name.is_empty())
@@ -1556,14 +1591,6 @@ fn normalize_hls_segment_name(
     }
 
     Ok(normalized)
-}
-
-fn live_hls_segment_content_type(disguised_as_png: bool) -> &'static str {
-    if disguised_as_png {
-        "image/png"
-    } else {
-        "video/mp2t"
-    }
 }
 
 async fn send_flv_chunk(

@@ -936,6 +936,7 @@ mod tests {
             started_at_ms: 1_700_000_000_000,
             ts_name: segment_name.to_string(),
             discontinuity: false,
+            init_segment: None,
         });
         hls_registry.insert(
             synctv_xiu::hls::generation_registry_key("room", "media", &generation_id_string),

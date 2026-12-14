@@ -2263,7 +2263,7 @@ mod tests {
         assert!(hls_registry.get(&hls_key).is_some_and(|state| {
             state
                 .read()
-                .generate_m3u8(|name| format!("/{name}.ts"))
+                .generate_m3u8(|name, _| format!("/{name}.ts"))
                 .contains("#EXT-X-ENDLIST")
         }));
         tokio::net::TcpListener::bind(local_addr).await?;
@@ -2413,7 +2413,7 @@ mod tests {
                 let inactive = !registry.is_stream_active(ROOM_ID, MEDIA_ID).await?;
                 let ended = old_state
                     .read()
-                    .generate_m3u8(|name| format!("/hls/{name}"))
+                    .generate_m3u8(|name, _| format!("/hls/{name}"))
                     .contains("#EXT-X-ENDLIST");
                 if inactive && ended {
                     return Ok::<(), anyhow::Error>(());

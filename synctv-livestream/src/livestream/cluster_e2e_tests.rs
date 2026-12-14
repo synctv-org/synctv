@@ -343,7 +343,7 @@ async fn wait_for_local_endlist(
         if registry.get(&stream_key).is_some_and(|state| {
             state
                 .read()
-                .generate_m3u8(|name| format!("/cluster-hls/{name}.ts"))
+                .generate_m3u8(|name, _| format!("/cluster-hls/{name}.ts"))
                 .contains("#EXT-X-ENDLIST")
         }) {
             return Ok(());

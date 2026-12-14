@@ -1967,7 +1967,7 @@ async fn ended_hls_generation_remains_routable_during_playlist_grace() -> Result
         if state
             .read()
             .playlist
-            .generate_m3u8(str::to_string)
+            .generate_m3u8(|name, _| name.to_string())
             .contains("#EXT-X-ENDLIST")
         {
             break;
@@ -2264,8 +2264,8 @@ async fn real_av1_rtmp_pipeline_reaches_play_and_http_flv_as_it_came() -> Result
     // The sequence start of AV1, its record with a 1920x1080 sequence header,
     // and two temporal units in the low-overhead form.
     let sequence_start: &[u8] = &[
-        0x90, b'a', b'v', b'0', b'1', 0x81, 0x08, 0x0c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00,
-        0x42, 0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
+        0x90, b'a', b'v', b'0', b'1', 0x81, 0x08, 0x0c, 0x00, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x42,
+        0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
     ];
     let key_frame: &[u8] = &[0x91, b'a', b'v', b'0', b'1', 0x32, 0x03, 0x10, 0xaa, 0xbb];
     let inter_frame: &[u8] = &[0x81, b'a', b'v', b'0', b'1', 0x32, 0x02, 0x30, 0xcc];
@@ -2389,7 +2389,7 @@ async fn exercise_rtmp_hls_flv_pipeline(server: TestServer) -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let playlist = state.read().generate_m3u8(|name| format!("/hls/{name}"));
+        let playlist = state.read().generate_m3u8(|name, _| format!("/hls/{name}"));
         if playlist.contains("#EXT-X-ENDLIST") {
             assert!(
                 playlist.contains("#EXT-X-MEDIA-SEQUENCE:1"),
@@ -2806,7 +2806,7 @@ async fn abrupt_rtmp_disconnect_finishes_hls_and_allows_fenced_republish() -> Re
     assert!(
         first_state
             .read()
-            .generate_m3u8(|name| format!("/hls/{name}.ts"))
+            .generate_m3u8(|name, _| format!("/hls/{name}.ts"))
             .contains("#EXT-X-ENDLIST")
     );
 
@@ -3055,7 +3055,7 @@ async fn exercise_single_track_rtmp_source(video_only: bool) -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let playlist = state.read().generate_m3u8(|name| format!("/hls/{name}"));
+        let playlist = state.read().generate_m3u8(|name, _| format!("/hls/{name}"));
         if playlist.contains("#EXT-X-ENDLIST") {
             let names = state
                 .read()
@@ -3195,7 +3195,7 @@ async fn exercise_auth_filtered_rtmp_source(
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let playlist = state.read().generate_m3u8(|name| format!("/hls/{name}"));
+        let playlist = state.read().generate_m3u8(|name, _| format!("/hls/{name}"));
         if playlist.contains("#EXT-X-ENDLIST") {
             let segment_names = state
                 .read()
@@ -3283,7 +3283,7 @@ async fn exercise_late_video_track(
     let (playlist, segments) = {
         let state = state.read();
         (
-            state.generate_m3u8(|name| format!("/hls/{name}")),
+            state.generate_m3u8(|name, _| format!("/hls/{name}")),
             state.playlist.segments.iter().cloned().collect::<Vec<_>>(),
         )
     };
@@ -3648,7 +3648,7 @@ async fn real_avc_aac_rtsp_rtp_pipeline_is_decodable_through_flv_and_hls() -> Re
     let mut hls_audio = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let playlist = state.read().generate_m3u8(|name| format!("/hls/{name}"));
+        let playlist = state.read().generate_m3u8(|name, _| format!("/hls/{name}"));
         if playlist.contains("#EXT-X-ENDLIST") {
             assert!(playlist.contains("#EXT-X-DISCONTINUITY"));
             let segments = state
@@ -4440,7 +4440,7 @@ async fn rtsp_udp_video_only_fans_out_to_hls_and_http_flv() -> Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let playlist = state.read().generate_m3u8(|name| format!("/hls/{name}"));
+        let playlist = state.read().generate_m3u8(|name, _| format!("/hls/{name}"));
         if playlist.contains("#EXT-X-ENDLIST") {
             let name = state
                 .read()

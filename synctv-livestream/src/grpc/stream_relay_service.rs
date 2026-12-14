@@ -1,7 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
-use synctv_xiu::hls::StreamRegistry as HlsStreamRegistry;
+use synctv_xiu::hls::{HlsPart, StreamRegistry as HlsStreamRegistry};
 use synctv_xiu::streamhub::{
     define::{
         NotifyInfo, PacketData, StreamHubEvent, StreamHubEventSender, SubDataType, SubscribeType,
@@ -123,6 +123,19 @@ fn validate_relay_generation_id(generation_id: &str) -> Result<(), Status> {
 fn validate_relay_segment_url_base(segment_url_base: &str) -> Result<(), Status> {
     validate_hls_segment_url_base(segment_url_base)
         .map_err(|error| Status::invalid_argument(format!("invalid HLS segment URL base: {error}")))
+}
+
+/// The suffix the segment URLs of a relayed playlist end with. The node that
+/// asks states it for MPEG-TS; a stream in fragmented MP4 takes the extension
+/// of its parts in its place.
+fn relay_segment_url_suffix(part: HlsPart, suffix: &str) -> String {
+    match part {
+        HlsPart::TsSegment => suffix.to_string(),
+        HlsPart::Fmp4Segment | HlsPart::Fmp4Init => match suffix.strip_prefix(".ts") {
+            Some(rest) => format!(".mp4{rest}"),
+            None => suffix.to_string(),
+        },
+    }
 }
 
 fn validate_relay_segment_url_suffix(segment_url_suffix: &str) -> Result<(), Status> {
@@ -787,8 +800,11 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
                 let state = stream_state.read();
                 let segment_url_base = req.segment_url_base;
                 let segment_url_suffix = req.segment_url_suffix;
-                let playlist = state.generate_m3u8(|ts_name| {
-                    format!("{segment_url_base}{ts_name}{segment_url_suffix}")
+                let playlist = state.generate_m3u8(|name, part| {
+                    format!(
+                        "{segment_url_base}{name}{}",
+                        relay_segment_url_suffix(part, &segment_url_suffix)
+                    )
                 });
                 GetHlsPlaylistResponse {
                     playlist,
@@ -1480,6 +1496,7 @@ mod tests {
             started_at_ms: 0,
             ts_name: "seg001".to_string(),
             discontinuity: false,
+            init_segment: None,
         });
         hls_registry.insert(
             synctv_xiu::hls::generation_registry_key("room1", "media1", &generation_id.to_string()),
@@ -1567,6 +1584,7 @@ mod tests {
             started_at_ms: 0,
             ts_name: "seg001".to_string(),
             discontinuity: false,
+            init_segment: None,
         });
         let hls_registry = Arc::new(dashmap::DashMap::new());
         hls_registry.insert(

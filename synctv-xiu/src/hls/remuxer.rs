@@ -12,7 +12,7 @@ use crate::flv::{
     demuxer::{FlvAudioTagDemuxer, FlvVideoTagDemuxer},
     flv_tag_header::VideoTagHeader,
 };
-use crate::hls::playlist::{HlsPlaylist, SegmentInfo};
+use crate::hls::playlist::{HlsPart, HlsPlaylist, SegmentInfo};
 use crate::hls::segment_manager::SegmentManager;
 use crate::mpegts::{
     define::{MPEG_FLAG_IDR_FRAME, epsi_stream_type},
@@ -134,29 +134,36 @@ impl StreamProcessorState {
     /// Generate M3U8 content dynamically with custom TS URL generator
     ///
     /// # Arguments
-    /// * `gen_ts_url` - Closure that takes TS name and returns full URL (can add auth tokens)
+    /// * `part_url` - Closure that takes the name of a part of the stream and
+    ///   the kind of part it is, and returns its full URL (which can carry
+    ///   auth tokens)
     ///
     /// # Example
     /// ```text
-    /// let m3u8 = state.generate_m3u8(|ts_name| {
-    /// format!("/api/room/live/hls/data/{}/{}/{}?token={}", room_id, movie_id, ts_name, token)
+    /// let m3u8 = state.generate_m3u8(|name, part| {
+    /// format!("/api/room/live/hls/data/{}/{}.{}?token={}", room_id, name, part.extension(), token)
     /// });
     /// ```
-    pub fn generate_m3u8<F>(&self, mut gen_ts_url: F) -> String
+    pub fn generate_m3u8<F>(&self, part_url: F) -> String
     where
-        F: FnMut(&str) -> String,
+        F: FnMut(&str, HlsPart) -> String,
     {
-        self.playlist.generate_m3u8(&mut gen_ts_url)
+        self.playlist.generate_m3u8(part_url)
     }
 }
 
 fn mark_stream_state_for_cleanup(state: &mut StreamProcessorState) {
+    // The initialization segments go with the fragments they belong to.
     state.cleanup_segment_names = state
         .playlist
         .segments
         .iter()
-        .map(|segment| segment.ts_name.clone())
+        .flat_map(|segment| {
+            std::iter::once(segment.ts_name.clone()).chain(segment.init_segment.clone())
+        })
         .collect();
+    state.cleanup_segment_names.sort();
+    state.cleanup_segment_names.dedup();
     state.marked_for_cleanup = true;
 }
 
@@ -1219,6 +1226,7 @@ impl StreamProcessor {
             started_at_ms,
             ts_name,
             discontinuity,
+            init_segment: None,
         };
 
         // Update the in-memory playlist. Storage cleanup runs independently using
@@ -1432,7 +1440,7 @@ mod tests {
         assert!(
             state
                 .playlist
-                .generate_m3u8(std::string::ToString::to_string)
+                .generate_m3u8(|name, _| name.to_string())
                 .contains("#EXT-X-DISCONTINUITY")
         );
     }
@@ -1476,7 +1484,7 @@ mod tests {
             assert!(
                 state
                     .playlist
-                    .generate_m3u8(std::string::ToString::to_string)
+                    .generate_m3u8(|name, _| name.to_string())
                     .contains("#EXT-X-ENDLIST")
             );
             assert!(
@@ -1525,7 +1533,7 @@ mod tests {
         assert!(
             state
                 .playlist
-                .generate_m3u8(std::string::ToString::to_string)
+                .generate_m3u8(|name, _| name.to_string())
                 .contains("#EXT-X-ENDLIST")
         );
         assert!(state.playlist.segments.len() >= 2);

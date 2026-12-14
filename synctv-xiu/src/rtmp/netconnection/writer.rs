@@ -26,6 +26,53 @@ pub struct ConnectProperties {
     pub pub_type: Option<String>,
 }
 
+/// The Enhanced RTMP video codecs the server accepts and forwards, by FourCC.
+pub const ENHANCED_VIDEO_FOUR_CCS: [&str; 2] = ["avc1", "hvc1"];
+
+/// Capability flags of a FourCC in the `[audio|video]FourCcInfoMap` properties of a
+/// `connect` command.
+pub mod four_cc_info_mask {
+    pub const CAN_DECODE: u32 = 0x01;
+    pub const CAN_ENCODE: u32 = 0x02;
+    pub const CAN_FORWARD: u32 = 0x04;
+}
+
+/// Whether the command object of a `connect` declares Enhanced RTMP support, with any of
+/// the `fourCcList`, `[audio|video]FourCcInfoMap` and `capsEx` properties.
+pub fn declares_enhanced_rtmp(command_obj: &IndexMap<String, Amf0ValueType>) -> bool {
+    command_obj.iter().any(|(property, value)| {
+        matches!(
+            property.as_str(),
+            "fourCcList" | "videoFourCcInfoMap" | "audioFourCcInfoMap" | "capsEx"
+        ) && !matches!(value, Amf0ValueType::Null)
+    })
+}
+
+/// The Enhanced RTMP properties for the `_result` of a `connect` command: the codecs the
+/// server accepts and forwards. The server has none of the extended capabilities.
+#[must_use]
+pub fn enhanced_rtmp_properties() -> IndexMap<String, Amf0ValueType> {
+    let list = ENHANCED_VIDEO_FOUR_CCS
+        .iter()
+        .map(|four_cc| Amf0ValueType::UTF8String((*four_cc).to_owned()))
+        .collect::<Vec<_>>();
+    let mask = Amf0ValueType::Number(f64::from(
+        four_cc_info_mask::CAN_DECODE | four_cc_info_mask::CAN_FORWARD,
+    ));
+    let video = ENHANCED_VIDEO_FOUR_CCS
+        .iter()
+        .map(|four_cc| ((*four_cc).to_owned(), mask.clone()))
+        .collect::<IndexMap<_, _>>();
+    IndexMap::from([
+        (String::from("fourCcList"), Amf0ValueType::StrictArray(list)),
+        (
+            String::from("videoFourCcInfoMap"),
+            Amf0ValueType::Object(video),
+        ),
+        (String::from("capsEx"), Amf0ValueType::Number(0.0)),
+    ])
+}
+
 pub struct ConnectResponse<'a> {
     pub transaction_id: f64,
     pub fmsver: &'a str,
@@ -34,6 +81,8 @@ pub struct ConnectResponse<'a> {
     pub level: &'a str,
     pub description: &'a str,
     pub encoding: f64,
+    /// Whether to state the Enhanced RTMP support of the server.
+    pub enhanced_rtmp: bool,
 }
 
 impl ConnectProperties {
@@ -196,6 +245,7 @@ impl NetConnection {
             level,
             description,
             encoding,
+            enhanced_rtmp,
         } = response;
 
         self.amf0_writer.write_string(&String::from("_result"))?;
@@ -211,6 +261,11 @@ impl NetConnection {
             String::from("capabilities"),
             Amf0ValueType::Number(capabilities),
         );
+        // A client reads the Enhanced RTMP properties from either object of the response.
+        let enhanced_rtmp = enhanced_rtmp.then(enhanced_rtmp_properties);
+        if let Some(enhanced_rtmp) = &enhanced_rtmp {
+            properties_map_a.extend(enhanced_rtmp.clone());
+        }
 
         self.amf0_writer.write_object(&properties_map_a)?;
 
@@ -232,6 +287,7 @@ impl NetConnection {
             String::from("objectEncoding"),
             Amf0ValueType::Number(encoding),
         );
+        properties_map_b.extend(enhanced_rtmp.unwrap_or_default());
 
         self.amf0_writer.write_object(&properties_map_b)?;
 
@@ -275,5 +331,198 @@ impl NetConnection {
         self.amf0_writer.write_string(stream_name)?;
 
         self.write_chunk().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Amf0ValueType, Arc, ConnectResponse, IndexMap, Mutex};
+    use super::{ENHANCED_VIDEO_FOUR_CCS, four_cc_info_mask};
+    use super::{NetConnection, declares_enhanced_rtmp, enhanced_rtmp_properties};
+    use crate::bytesio::bytesio_errors::BytesIOError;
+    use crate::bytesio::net_io::{NetType, TNetIO};
+    use crate::rtmp::chunk::define::CHUNK_SIZE;
+    use crate::rtmp::chunk::unpacketizer::{ChunkUnpacketizer, UnpackResult};
+    use crate::rtmp::messages::define::{Amf0CommandMessage, RtmpMessageData};
+    use crate::rtmp::messages::parser::MessageParser;
+    use async_trait::async_trait;
+    use bytes::{Bytes, BytesMut};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    /// Keeps everything a session writes, to read it back as a chunk stream.
+    struct RecordingNetIo(StdArc<StdMutex<Vec<u8>>>);
+
+    #[async_trait]
+    impl TNetIO for RecordingNetIo {
+        async fn write(&mut self, bytes: Bytes) -> Result<(), BytesIOError> {
+            self.0.lock().expect("write lock").extend_from_slice(&bytes);
+            Ok(())
+        }
+
+        async fn read(&mut self) -> Result<BytesMut, BytesIOError> {
+            std::future::pending().await
+        }
+
+        async fn read_timeout(&mut self, _duration: Duration) -> Result<BytesMut, BytesIOError> {
+            self.read().await
+        }
+
+        async fn shutdown(&mut self) -> Result<(), BytesIOError> {
+            Ok(())
+        }
+
+        fn get_net_type(&self) -> NetType {
+            NetType::TCP
+        }
+    }
+
+    /// The `_result` a session writes for a `connect` command.
+    async fn connect_response(enhanced_rtmp: bool) -> Box<Amf0CommandMessage> {
+        let written = StdArc::new(StdMutex::new(Vec::new()));
+        let io: Arc<Mutex<Box<dyn TNetIO + Send + Sync>>> = Arc::new(Mutex::new(Box::new(
+            RecordingNetIo(StdArc::clone(&written)),
+        )));
+        NetConnection::new(io)
+            .write_connect_response(ConnectResponse {
+                transaction_id: 1.0,
+                fmsver: "FMS/3,0,1,123",
+                capabilities: 31.0,
+                level: "status",
+                code: "NetConnection.Connect.Success",
+                description: "Connection succeeded.",
+                encoding: 0.0,
+                enhanced_rtmp,
+            })
+            .await
+            .expect("the connect response is written");
+
+        let mut unpacketizer = ChunkUnpacketizer::new();
+        // A client applies the chunk size of the server before any other message.
+        unpacketizer.update_max_chunk_size(CHUNK_SIZE as usize);
+        unpacketizer
+            .extend_data(&written.lock().expect("written bytes"))
+            .expect("a valid chunk stream");
+        let chunks = unpacketizer
+            .read_chunks()
+            .unwrap_or_else(|error| panic!("the chunk stream is invalid: {error:?}"));
+        let UnpackResult::Chunks(chunks) = chunks else {
+            panic!("the connect response has no complete message");
+        };
+        let messages = chunks
+            .into_iter()
+            .filter_map(|chunk| MessageParser::new(chunk).parse().ok().flatten())
+            .collect::<Vec<_>>();
+        match messages.as_slice() {
+            [RtmpMessageData::Amf0Command(command)] => Box::new(Amf0CommandMessage {
+                command_name: command.command_name.clone(),
+                transaction_id: command.transaction_id.clone(),
+                command_object: command.command_object.clone(),
+                others: command.others.clone(),
+            }),
+            _ => panic!("one command message is written"),
+        }
+    }
+
+    /// The two property objects of a connect response.
+    fn property_objects(
+        response: &Amf0CommandMessage,
+    ) -> (
+        IndexMap<String, Amf0ValueType>,
+        IndexMap<String, Amf0ValueType>,
+    ) {
+        let [second, ..] = response.others.as_slice() else {
+            panic!("the response carries its information object");
+        };
+        match (&response.command_object, second) {
+            (Amf0ValueType::Object(first), Amf0ValueType::Object(second)) => {
+                (first.clone(), second.clone())
+            }
+            _ => panic!("the response carries two objects"),
+        }
+    }
+
+    #[test]
+    fn enhanced_rtmp_is_detected_from_any_of_its_connect_properties() {
+        let mut command = IndexMap::new();
+        command.insert(
+            String::from("app"),
+            Amf0ValueType::UTF8String("live".to_owned()),
+        );
+        assert!(!declares_enhanced_rtmp(&command));
+
+        for (property, value) in [
+            (
+                "fourCcList",
+                Amf0ValueType::StrictArray(vec![Amf0ValueType::UTF8String("hvc1".to_owned())]),
+            ),
+            ("videoFourCcInfoMap", Amf0ValueType::Object(IndexMap::new())),
+            ("audioFourCcInfoMap", Amf0ValueType::Object(IndexMap::new())),
+            ("capsEx", Amf0ValueType::Number(2.0)),
+        ] {
+            command.insert(String::from(property), value);
+            assert!(
+                declares_enhanced_rtmp(&command),
+                "{property} declares support"
+            );
+            command.shift_remove(property);
+        }
+
+        command.insert(String::from("fourCcList"), Amf0ValueType::Null);
+        assert!(!declares_enhanced_rtmp(&command));
+    }
+
+    #[test]
+    fn enhanced_rtmp_properties_cover_the_video_codecs_the_server_forwards() {
+        let properties = enhanced_rtmp_properties();
+        assert_eq!(
+            properties.get("fourCcList"),
+            Some(&Amf0ValueType::StrictArray(
+                ENHANCED_VIDEO_FOUR_CCS
+                    .iter()
+                    .map(|four_cc| Amf0ValueType::UTF8String((*four_cc).to_owned()))
+                    .collect(),
+            ))
+        );
+        let Some(Amf0ValueType::Object(video)) = properties.get("videoFourCcInfoMap") else {
+            panic!("the server states the codecs it handles");
+        };
+        for four_cc in ENHANCED_VIDEO_FOUR_CCS {
+            assert_eq!(
+                video.get(four_cc),
+                Some(&Amf0ValueType::Number(f64::from(
+                    four_cc_info_mask::CAN_DECODE | four_cc_info_mask::CAN_FORWARD
+                ))),
+                "{four_cc} is accepted and forwarded"
+            );
+        }
+        assert_eq!(properties.get("capsEx"), Some(&Amf0ValueType::Number(0.0)));
+        assert!(properties.get("audioFourCcInfoMap").is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_response_states_enhanced_rtmp_support_for_clients_that_declare_it() {
+        let response = connect_response(true).await;
+        let (first, second) = property_objects(&response);
+        for (name, object) in [("fmsVer object", &first), ("information object", &second)] {
+            for (property, value) in &enhanced_rtmp_properties() {
+                assert_eq!(
+                    object.get(property),
+                    Some(value),
+                    "{name} carries {property}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_response_of_a_legacy_client_stays_unchanged() {
+        let response = connect_response(false).await;
+        let (first, second) = property_objects(&response);
+        assert_eq!(first.keys().collect::<Vec<_>>(), ["fmsVer", "capabilities"]);
+        assert_eq!(
+            second.keys().collect::<Vec<_>>(),
+            ["level", "code", "description", "objectEncoding"]
+        );
     }
 }

@@ -1,16 +1,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::{BufMut as _, Bytes, BytesMut};
-use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder as AacEncoder, EncoderParams};
-use opus::{Channels, Decoder as OpusDecoder};
+use fdk_aac::{
+    dec::{Decoder as AacDecoder, Transport as AacDecTransport},
+    enc::{AudioObjectType, BitRate, ChannelMode, Encoder as AacEncoder, EncoderParams},
+};
+use opus::{Channels, Decoder as OpusDecoder, Encoder as OpusEncoder};
 use rtc::{
     rtp::{codec::h264::H264Packet, packet::Packet, packetizer::Depacketizer},
     rtp_transceiver::rtp_sender::RtpCodecKind,
+    shared::marshal::Marshal,
 };
 use std::collections::VecDeque;
 
 use crate::{
     flv::define::{self, aac_packet_type, avc_packet_type},
-    streamhub::define::FrameData,
+    streamhub::define::{FrameData, PacketData},
 };
 
 const H264_CLOCK_RATE: u32 = 90_000;
@@ -57,6 +61,10 @@ pub(crate) enum MediaConversionError {
     InvalidOpus(String),
     #[error("AAC encoder failed: {0}")]
     AacEncoder(String),
+    #[error("AAC decoder failed: {0}")]
+    AacDecoder(String),
+    #[error("Opus encoder failed: {0}")]
+    OpusEncoder(String),
     #[error("H.264 parameter set is too large")]
     ParameterSetTooLarge,
 }
@@ -462,10 +470,382 @@ impl AudioFrameEncoder {
     }
 }
 
+/// Samples of Opus in one packet: 20 ms at 48 kHz.
+const OPUS_SAMPLES_PER_PACKET: usize = 960;
+/// Opus bitrate for stereo, at which the codec is transparent to most listeners.
+const OPUS_BITRATE: i32 = 128_000;
+/// An audio timeline that moves by more than this between two frames is a new one.
+const AUDIO_DISCONTINUITY_SAMPLES: u64 = 12_000;
+/// The largest AAC frame, and the largest channel count, the decoder is asked for.
+const MAX_AAC_FRAME_SAMPLES: usize = 2_048;
+const MAX_AAC_CHANNELS: usize = 8;
+/// The largest Opus packet, for the frames of 20 ms this encoder sends.
+const MAX_OPUS_PACKET_BYTES: usize = 1_275;
+
+/// Kaiser window parameter, for about 80 dB of stopband attenuation.
+const RESAMPLER_BETA: f64 = 7.857;
+/// Filter taps per phase when the two rates are equal. The filter is the longer, the
+/// further the rates are apart: its transition band is a fixed share of the lower rate.
+const RESAMPLER_TAPS: u64 = 48;
+const RESAMPLER_MAX_TAPS: u64 = 192;
+/// Where the filter crosses its nominal cutoff, relative to the lower Nyquist frequency.
+const RESAMPLER_CUTOFF: f64 = 0.98;
+
+/// Streaming resampler between two fixed sample rates, for audio that moves to WebRTC,
+/// where Opus has 48 kHz only.
+///
+/// A windowed-sinc low-pass filter run as a polyphase FIR of the rate ratio. It keeps
+/// the band below the lower of the two Nyquist frequencies and removes the images the
+/// rate change creates.
+struct RationalResampler {
+    /// Interpolation factor of the rate ratio, in lowest terms.
+    interpolate: usize,
+    /// Decimation factor of the rate ratio, in lowest terms.
+    decimate: usize,
+    /// The coefficients of the prototype filter: one row of `taps` values per phase.
+    table: Vec<f32>,
+    taps: usize,
+    /// Input samples no output has consumed yet, one buffer per channel.
+    input: Vec<Vec<f32>>,
+    /// Where the next output sample lies in the input: a sample, and a phase in between.
+    position: usize,
+    phase: usize,
+}
+
+impl RationalResampler {
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn new(input_rate: u32, output_rate: u32, channels: usize) -> Self {
+        let divisor = gcd(input_rate, output_rate);
+        let interpolate = (output_rate / divisor) as usize;
+        let decimate = (input_rate / divisor) as usize;
+        let low = u64::from(input_rate.min(output_rate));
+        let high = u64::from(input_rate.max(output_rate));
+        let taps = ((RESAMPLER_TAPS * high)
+            .div_ceil(low)
+            .clamp(RESAMPLER_TAPS, RESAMPLER_MAX_TAPS)
+            | 1) as usize;
+
+        let length = interpolate * taps;
+        // The filter is centered on the middle tap of the first phase, so that every
+        // output sample is the filter centered on its own position in the input.
+        let center = f64::from((length - interpolate) as u32) / 2.0;
+        // Cycles per sample of the rate in between the two rates: the input rate,
+        // interpolated by `interpolate`.
+        let cutoff = RESAMPLER_CUTOFF * f64::from(low as u32)
+            / (2.0 * f64::from(input_rate) * interpolate as f64);
+        let window_scale = 1.0 / bessel_i0(RESAMPLER_BETA);
+        let prototype: Vec<f64> = (0..length)
+            .map(|index| {
+                let distance = f64::from(index as u32) - center;
+                sinc(2.0 * std::f64::consts::PI * cutoff * distance)
+                    * kaiser(distance / center, window_scale)
+            })
+            .collect();
+        // Each phase passes DC unchanged, whichever of the shifted filters it is. The taps
+        // are stored reversed: every output sample is the filter centered on the input
+        // sample it is computed from.
+        let mut table = Vec::with_capacity(length);
+        for phase in 0..interpolate {
+            let row: Vec<f64> = (0..taps)
+                .map(|tap| prototype[(taps - 1 - tap) * interpolate + phase])
+                .collect();
+            let sum: f64 = row.iter().sum();
+            table.extend(row.iter().map(|value| (value / sum) as f32));
+        }
+        Self {
+            interpolate,
+            decimate,
+            table,
+            taps,
+            // Half a filter of silence before the stream, for the first output samples.
+            input: vec![vec![0.0; (taps - 1) / 2]; channels],
+            position: 0,
+            phase: 0,
+        }
+    }
+
+    /// Appends interleaved input samples.
+    fn push(&mut self, samples: &[f32]) {
+        for (index, sample) in samples.iter().enumerate() {
+            let channel = index % self.input.len();
+            self.input[channel].push(*sample);
+        }
+    }
+
+    /// Computes every output sample whose input has arrived, as interleaved samples.
+    fn drain(&mut self, output: &mut Vec<f32>) {
+        while self.input[0].len() >= self.position + self.taps {
+            let row = &self.table[self.phase * self.taps..][..self.taps];
+            let first = self.position;
+            for channel in &self.input {
+                let window = &channel[first..first + self.taps];
+                output.push(
+                    row.iter()
+                        .zip(window)
+                        .map(|(coefficient, sample)| coefficient * sample)
+                        .sum(),
+                );
+            }
+            self.phase += self.decimate;
+            self.position += self.phase / self.interpolate;
+            self.phase %= self.interpolate;
+        }
+        if self.position > 0 {
+            for channel in &mut self.input {
+                channel.drain(..self.position);
+            }
+            self.position = 0;
+        }
+    }
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else { x.sin() / x }
+}
+
+/// The Kaiser window at `ratio`, which lies from -1 to 1 across the filter.
+fn kaiser(ratio: f64, window_scale: f64) -> f64 {
+    bessel_i0(RESAMPLER_BETA * (1.0 - ratio * ratio).max(0.0).sqrt()) * window_scale
+}
+
+/// The modified Bessel function of the first kind, order zero, by its power series.
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..50 {
+        term *= (x / 2.0) / f64::from(k);
+        term *= (x / 2.0) / f64::from(k);
+        sum += term;
+        if term < sum * 1e-18 {
+            break;
+        }
+    }
+    sum
+}
+
+/// Converts the AAC audio of a stream into Opus, the audio codec WebRTC has.
+pub(crate) struct AacToOpusEncoder {
+    decoder: AacDecoder,
+    encoder: OpusEncoder,
+    /// `None` while the audio is at 48 kHz already.
+    resampler: Option<RationalResampler>,
+    /// The sample rate and channel count the decoder reported last.
+    source_format: Option<(u32, usize)>,
+    decoded: Vec<i16>,
+    /// The frames of the AAC frame converted last: their samples, and for each its
+    /// rate, channel count and size.
+    decoded_samples: Vec<i16>,
+    decoded_frames: Vec<(u32, usize, usize)>,
+    /// Stereo samples at 48 kHz that no Opus packet carries yet.
+    pcm: Vec<f32>,
+    pcm_i16: Vec<i16>,
+    resampled: Vec<f32>,
+    output: Vec<u8>,
+    sequence: u16,
+    /// Where the current audio timeline started, as an RTP timestamp, and the samples
+    /// per channel produced since.
+    timeline: Option<(u32, u64)>,
+    /// The timestamp of the frame converted last, in the same units.
+    timeline_timestamp: Option<u32>,
+}
+
+impl AacToOpusEncoder {
+    pub(crate) fn new(audio_specific_config: &[u8]) -> Result<Self, MediaConversionError> {
+        let mut decoder = AacDecoder::new(AacDecTransport::Raw);
+        decoder
+            .config_raw(audio_specific_config)
+            .map_err(|error| MediaConversionError::AacDecoder(format!("{error:?}")))?;
+        let mut encoder = OpusEncoder::new(
+            OPUS_CLOCK_RATE,
+            opus::Channels::Stereo,
+            opus::Application::Audio,
+        )
+        .map_err(|error| MediaConversionError::OpusEncoder(error.to_string()))?;
+        encoder
+            .set_bitrate(opus::Bitrate::Bits(OPUS_BITRATE))
+            .map_err(|error| MediaConversionError::OpusEncoder(error.to_string()))?;
+        Ok(Self {
+            decoder,
+            encoder,
+            resampler: None,
+            source_format: None,
+            decoded: vec![0; MAX_AAC_FRAME_SAMPLES * MAX_AAC_CHANNELS],
+            decoded_samples: Vec::new(),
+            decoded_frames: Vec::new(),
+            pcm: Vec::with_capacity(OPUS_SAMPLES_PER_PACKET * 2 * 2),
+            pcm_i16: vec![0; OPUS_SAMPLES_PER_PACKET * 2],
+            resampled: Vec::new(),
+            output: vec![0; MAX_OPUS_PACKET_BYTES],
+            sequence: 0,
+            timeline: None,
+            timeline_timestamp: None,
+        })
+    }
+
+    /// Converts one raw AAC frame, whose first sample is at `timestamp` milliseconds.
+    pub(crate) fn push(
+        &mut self,
+        timestamp: u32,
+        frame: &[u8],
+    ) -> Result<Vec<PacketData>, MediaConversionError> {
+        if frame.is_empty() {
+            return Ok(Vec::new());
+        }
+        let frame_timestamp = timestamp.wrapping_mul(OPUS_CLOCK_RATE / 1_000);
+        // The timestamps of an uninterrupted stream follow its samples. One that moved by
+        // more than a frame was interrupted, and starts over from this frame. A frame
+        // that repeats the timestamp of the one before leaves the timeline alone: some
+        // publishers stamp every audio frame alike.
+        let repeats_timestamp = self.timeline_timestamp == Some(frame_timestamp);
+        if !repeats_timestamp
+            && self.timeline.is_none_or(|(start, produced)| {
+                u64::from(frame_timestamp.wrapping_sub(start)).abs_diff(produced)
+                    > AUDIO_DISCONTINUITY_SAMPLES
+            })
+        {
+            self.pcm.clear();
+            self.resampler = None;
+            self.source_format = None;
+            self.timeline = Some((frame_timestamp, 0));
+        }
+        self.timeline_timestamp = Some(frame_timestamp);
+        let mut offset = 0;
+        let mut consumed = 0;
+        let mut samples = std::mem::take(&mut self.decoded_samples);
+        let mut frames = std::mem::take(&mut self.decoded_frames);
+        while offset < frame.len() {
+            let filled = self
+                .decoder
+                .fill(&frame[offset..])
+                .map_err(|error| MediaConversionError::AacDecoder(format!("{error:?}")))?;
+            if filled == 0 {
+                break;
+            }
+            offset += filled;
+            while self.decoder.decode_frame(&mut self.decoded).is_ok() {
+                let size = self.decoder.decoded_frame_size();
+                let info = self.decoder.stream_info();
+                let rate = u32::try_from(info.sampleRate).unwrap_or(0);
+                let channels = usize::try_from(info.numChannels).unwrap_or(0);
+                if rate > 0 && channels > 0 && size >= channels {
+                    samples.extend_from_slice(&self.decoded[..size]);
+                    frames.push((rate, channels, size));
+                }
+            }
+        }
+        for (rate, channels, size) in frames.drain(..) {
+            self.resample(&samples[consumed..consumed + size], rate, channels);
+            consumed += size;
+        }
+        samples.clear();
+        self.decoded_samples = samples;
+        self.decoded_frames = frames;
+        self.emit_packets()
+    }
+
+    /// Moves one decoded frame, `channels` interleaved channels at `rate`, into the
+    /// 48 kHz stereo buffer.
+    fn resample(&mut self, frame: &[i16], rate: u32, channels: usize) {
+        if self.source_format != Some((rate, channels)) {
+            self.resampler = (rate != OPUS_CLOCK_RATE)
+                .then(|| RationalResampler::new(rate, OPUS_CLOCK_RATE, channels));
+            self.source_format = Some((rate, channels));
+        }
+        let samples: Vec<f32> = frame
+            .iter()
+            .map(|sample| f32::from(*sample) / 32768.0)
+            .collect();
+        let input = match &mut self.resampler {
+            Some(resampler) => {
+                resampler.push(&samples);
+                self.resampled.clear();
+                resampler.drain(&mut self.resampled);
+                &self.resampled
+            }
+            None => &samples,
+        };
+        for frame_sample in input.chunks_exact(channels) {
+            let (left, right) = match frame_sample {
+                [left] => (left, left),
+                [left, right, ..] => (left, right),
+                [] => continue,
+            };
+            self.pcm.push(*left);
+            self.pcm.push(*right);
+        }
+        if let Some((_, produced)) = &mut self.timeline {
+            *produced += u64::try_from(input.len() / channels).unwrap_or(u64::MAX);
+        }
+    }
+
+    fn emit_packets(&mut self) -> Result<Vec<PacketData>, MediaConversionError> {
+        let Some((start, produced)) = self.timeline else {
+            return Ok(Vec::new());
+        };
+        let mut packets = Vec::new();
+        while self.pcm.len() >= OPUS_SAMPLES_PER_PACKET * 2 {
+            for (slot, sample) in self
+                .pcm_i16
+                .iter_mut()
+                .zip(&self.pcm[..OPUS_SAMPLES_PER_PACKET * 2])
+            {
+                *slot = f32_to_i16(*sample);
+            }
+            let pending = u64::try_from(self.pcm.len() / 2).unwrap_or(u64::MAX);
+            let timestamp = start
+                .wrapping_add(u32::try_from(produced.saturating_sub(pending)).unwrap_or(u32::MAX));
+            self.pcm.drain(..OPUS_SAMPLES_PER_PACKET * 2);
+            let length = self
+                .encoder
+                .encode(&self.pcm_i16, &mut self.output)
+                .map_err(|error| MediaConversionError::OpusEncoder(error.to_string()))?;
+            if length == 0 {
+                continue;
+            }
+            let sequence = self.sequence;
+            self.sequence = self.sequence.wrapping_add(1);
+            let packet = Packet {
+                header: rtc::rtp::header::Header {
+                    version: 2,
+                    marker: true,
+                    sequence_number: sequence,
+                    timestamp,
+                    ..Default::default()
+                },
+                payload: Bytes::copy_from_slice(&self.output[..length]),
+            };
+            // A header without extensions always marshals into its own size.
+            let data = packet
+                .marshal()
+                .map_or_else(|_| Bytes::new(), |data| data.freeze());
+            packets.push(PacketData::Audio { timestamp, data });
+        }
+        Ok(packets)
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f32_to_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
     use opus::{Application, Encoder as OpusEncoder};
+    use rtc::shared::marshal::Unmarshal;
+    use std::io::Cursor;
 
     use super::*;
 
@@ -778,6 +1158,155 @@ mod tests {
         encoder.push(&video_packet(10, 9_000, true, &[0x65, 0xaa, 0x01]))?;
         let frames = encoder.push(&video_packet(20, 12_000, true, &[0x65, 0xbb, 0x02]))?;
         assert_eq!(video_nalus(&frames), [&[0, 0, 0, 3, 0x65, 0xbb, 0x02][..]]);
+        Ok(())
+    }
+
+    /// One second of a sine of `frequency` hertz, interleaved.
+    fn sine(rate: u32, frequency: f64, channels: usize) -> Vec<f32> {
+        (0..rate as usize)
+            .flat_map(|sample| {
+                let phase =
+                    2.0 * std::f64::consts::PI * frequency * (sample as f64) / f64::from(rate);
+                std::iter::repeat_n(phase.sin() as f32, channels)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resampler_keeps_a_tone_and_its_timeline() {
+        for (input_rate, channels) in [
+            (44_100_u32, 2_usize),
+            (22_050, 1),
+            (96_000, 2),
+            (16_000, 1),
+            (48_000, 2),
+        ] {
+            let mut resampler = RationalResampler::new(input_rate, OPUS_CLOCK_RATE, channels);
+            let input = sine(input_rate, 1_000.0, channels);
+            let mut output = Vec::new();
+            // The decoder delivers 1024 samples per frame.
+            for frame in input.chunks(1024 * channels) {
+                resampler.push(frame);
+                resampler.drain(&mut output);
+            }
+
+            let produced = output.len() / channels;
+            // The last half filter of input has no output: it lacks the samples after it.
+            let tolerance = (resampler.taps / 2 + 1) * 48_000 / input_rate as usize + 1;
+            assert!(
+                (48_000 - tolerance..=48_000).contains(&produced),
+                "{input_rate} Hz produced {produced} samples"
+            );
+            let mut signal = 0.0_f64;
+            let mut error = 0.0_f64;
+            for sample in resampler.taps..produced - resampler.taps {
+                let ideal =
+                    (2.0 * std::f64::consts::PI * 1_000.0 * (sample as f64) / 48_000.0).sin();
+                let deviation = f64::from(output[sample * channels]) - ideal;
+                signal += ideal * ideal;
+                error += deviation * deviation;
+            }
+            let ratio = signal / error;
+            assert!(
+                ratio > 10_f64.powi(4),
+                "{input_rate} Hz: signal to error ratio {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn aac_becomes_opus_on_the_sample_clock() -> Result<()> {
+        // 44.1 kHz stereo: the most common audio of published streams.
+        const RATE: u32 = 44_100;
+        const FRAMES: usize = 40;
+        let aac = AacEncoder::new(EncoderParams {
+            bit_rate: BitRate::VbrMedium,
+            sample_rate: RATE,
+            transport: fdk_aac::enc::Transport::Raw,
+            channels: ChannelMode::Stereo,
+            audio_object_type: AudioObjectType::Mpeg4LowComplexity,
+        })
+        .map_err(|error| MediaConversionError::AacEncoder(format!("{error:?}")))?;
+        let info = aac
+            .info()
+            .map_err(|error| MediaConversionError::AacEncoder(format!("{error:?}")))?;
+        let mut converter =
+            AacToOpusEncoder::new(&info.confBuf[..usize::try_from(info.confSize)?])?;
+        let tone = sine(RATE, 440.0, 2);
+        let mut opus_decoder = opus::Decoder::new(OPUS_CLOCK_RATE, Channels::Stereo)
+            .map_err(|error| MediaConversionError::OpusEncoder(error.to_string()))?;
+        let mut encoded = vec![0_u8; 2_048];
+        let mut decoded_all: Vec<i16> = Vec::new();
+        let mut timestamps = Vec::new();
+        for index in 0..FRAMES {
+            let frame = &tone[index * 1_024 * 2..(index + 1) * 1_024 * 2];
+            let pcm: Vec<i16> = frame.iter().map(|sample| f32_to_i16(*sample)).collect();
+            let size = aac
+                .encode(&pcm, &mut encoded)
+                .map_err(|error| MediaConversionError::AacEncoder(format!("{error:?}")))?
+                .output_size;
+            let timestamp = u32::try_from(index)? * 23;
+            for packet in converter.push(timestamp, &encoded[..size])? {
+                let PacketData::Audio { timestamp, data } = packet else {
+                    panic!("the packet is audio");
+                };
+                let packet = Packet::unmarshal(&mut Cursor::new(&data[..]))?;
+                assert_eq!(packet.header.timestamp, timestamp);
+                assert!(packet.header.marker);
+                let mut decoded = vec![0_i16; 5_760 * 2];
+                let samples = opus_decoder
+                    .decode(&packet.payload, &mut decoded, false)
+                    .map_err(|error| MediaConversionError::OpusEncoder(error.to_string()))?;
+                assert_eq!(samples, OPUS_SAMPLES_PER_PACKET);
+                decoded_all.extend_from_slice(&decoded[..samples * 2]);
+                timestamps.push(timestamp);
+            }
+        }
+
+        // 40 frames of 1024 samples at 44.1 kHz are 44 898 samples at 48 kHz: 46 packets.
+        assert!((45..=47).contains(&timestamps.len()), "{timestamps:?}");
+        assert_eq!(timestamps[0], 0);
+        assert!(
+            timestamps
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] == OPUS_SAMPLES_PER_PACKET as u32)
+        );
+        let rms: f64 = (decoded_all
+            .iter()
+            .map(|sample| f64::from(*sample))
+            .map(|value| value * value)
+            .sum::<f64>()
+            / decoded_all.len() as f64)
+            .sqrt();
+        // The left channel, from the first sample the encoder let through: the encoder
+        // holds back its first frames.
+        let left: Vec<i16> = decoded_all
+            .chunks_exact(2)
+            .map(|frame| frame[0])
+            .skip_while(|sample| sample.unsigned_abs() < 100)
+            .collect();
+        let cycles = left
+            .windows(2)
+            .filter(|pair| pair[0] <= 0 && pair[1] > 0)
+            .count();
+        let seconds = f64::from(u32::try_from(left.len())?) / f64::from(OPUS_CLOCK_RATE);
+        let frequency = f64::from(u32::try_from(cycles)?) / seconds;
+        assert!((434.0..446.0).contains(&frequency), "{frequency} Hz");
+
+        // A stream that skipped ahead starts a new timeline at the frame that resumes it.
+        let frame = &tone[..1_024 * 2];
+        let pcm: Vec<i16> = frame.iter().map(|sample| f32_to_i16(*sample)).collect();
+        let size = aac
+            .encode(&pcm, &mut encoded)
+            .map_err(|error| MediaConversionError::AacEncoder(format!("{error:?}")))?
+            .output_size;
+        let resumed = converter.push(10_000, &encoded[..size])?;
+        assert!(
+            resumed.is_empty()
+                || resumed.iter().all(|packet| matches!(
+                    packet, PacketData::Audio { timestamp, .. } if *timestamp >= 480_000
+                ))
+        );
         Ok(())
     }
 }

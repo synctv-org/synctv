@@ -840,7 +840,8 @@ impl TStreamHandler for RtmpStreamHandler {
             match sub_type {
                 SubscribeType::RtmpPull
                 | SubscribeType::RtmpRemux2HttpFlv
-                | SubscribeType::RtmpRemux2Hls => {
+                | SubscribeType::RtmpRemux2Hls
+                | SubscribeType::RtmpRemux2Webrtc => {
                     // get_gops_data clones the GOPs, so we can send without holding the lock
                     if let Some(gops_data) = cache.get_gops_data() {
                         for gop in gops_data {

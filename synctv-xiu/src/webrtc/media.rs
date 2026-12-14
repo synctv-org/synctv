@@ -6,14 +6,18 @@ use fdk_aac::{
 };
 use opus::{Channels, Decoder as OpusDecoder, Encoder as OpusEncoder};
 use rtc::{
-    rtp::{codec::h264::H264Packet, packet::Packet, packetizer::Depacketizer},
+    rtp::{
+        codec::av1::Av1Depacketizer, codec::h264::H264Packet, packet::Packet,
+        packetizer::Depacketizer,
+    },
     rtp_transceiver::rtp_sender::RtpCodecKind,
     shared::marshal::Marshal,
 };
 use std::collections::VecDeque;
 
 use crate::{
-    flv::define::{self, aac_packet_type, avc_packet_type},
+    av1,
+    flv::define::{self, aac_packet_type, avc_packet_type, enhanced_video},
     streamhub::define::{FrameData, PacketData},
 };
 
@@ -57,6 +61,8 @@ pub(crate) enum MediaConversionError {
     UnsupportedCodec(String),
     #[error("invalid H.264 RTP payload: {0}")]
     InvalidH264(String),
+    #[error("invalid AV1 RTP payload: {0}")]
+    InvalidAv1(String),
     #[error("invalid Opus RTP payload: {0}")]
     InvalidOpus(String),
     #[error("AAC encoder failed: {0}")]
@@ -71,6 +77,7 @@ pub(crate) enum MediaConversionError {
 
 pub(crate) enum TrackFrameEncoder {
     Video(VideoFrameEncoder),
+    Av1(Av1FrameEncoder),
     Audio(AudioFrameEncoder),
 }
 
@@ -90,6 +97,7 @@ impl TrackFrameEncoder {
                 Some((sps, pps)) => VideoFrameEncoder::with_parameter_sets(sps, pps),
                 None => VideoFrameEncoder::default(),
             })),
+            (RtpCodecKind::Video, "video/av1") => Ok(Self::Av1(Av1FrameEncoder::default())),
             (RtpCodecKind::Audio, "audio/opus") => {
                 AudioFrameEncoder::new(channels).map(Self::Audio)
             }
@@ -102,6 +110,7 @@ impl TrackFrameEncoder {
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
         match self {
             Self::Video(encoder) => encoder.push(packet),
+            Self::Av1(encoder) => encoder.push(packet),
             Self::Audio(encoder) => encoder.push(packet),
         }
     }
@@ -343,6 +352,108 @@ impl VideoFrameEncoder {
         {
             frames.push(frame);
         }
+        Ok(frames)
+    }
+}
+
+/// The body of an AV1 video message in the enhanced form, the one the hub
+/// carries the codec in. `packet_type` is zero for a sequence start, whose
+/// payload is the codec configuration record, and one for coded frames, whose
+/// payload is their OBUs, each with a size field.
+fn av1_tag_body(packet_type: u8, keyframe: bool, payload: &[u8]) -> Bytes {
+    let frame_type = if keyframe {
+        define::frame_type::KEY_FRAME
+    } else {
+        define::frame_type::INTER_FRAME
+    };
+    let mut body = BytesMut::with_capacity(5 + payload.len());
+    body.put_u8(enhanced_video::IS_EX_HEADER | frame_type << 4 | packet_type);
+    body.extend_from_slice(&enhanced_video::FOUR_CC_AV1);
+    body.extend_from_slice(payload);
+    body.freeze()
+}
+
+/// The frames of an AV1 publisher, taken out of the RTP packets of its track.
+#[derive(Default)]
+pub(crate) struct Av1FrameEncoder {
+    depacketizer: Av1Depacketizer,
+    /// The OBUs of the temporal unit being assembled, each with a size field.
+    temporal_unit: Vec<u8>,
+    temporal_unit_timestamp: Option<u32>,
+    base_timestamp: Option<u32>,
+    /// The record of the sequence header that went out last.
+    emitted_record: Option<Bytes>,
+    last_sequence: Option<u16>,
+    /// A packet of the temporal unit being assembled went missing, so what is
+    /// left of it cannot be decoded and is skipped.
+    skipping_unit: bool,
+}
+
+impl Av1FrameEncoder {
+    pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
+        let mut frames = Vec::new();
+        let sequence = packet.header.sequence_number;
+        // A temporal unit starts with a packet that continues no OBU.
+        let starts_unit = self.depacketizer.is_partition_head(&packet.payload);
+        if sequence_jumped_ahead(self.last_sequence, sequence) && !starts_unit {
+            self.skipping_unit = true;
+            self.depacketizer = Av1Depacketizer::default();
+        } else if starts_unit {
+            self.skipping_unit = false;
+        }
+        self.last_sequence = Some(sequence);
+        if self.skipping_unit {
+            if packet.header.marker {
+                self.skipping_unit = false;
+                self.temporal_unit.clear();
+                self.temporal_unit_timestamp = None;
+            }
+            return Ok(frames);
+        }
+
+        let obus = self
+            .depacketizer
+            .depacketize(&packet.payload)
+            .map_err(|error| MediaConversionError::InvalidAv1(error.to_string()))?;
+        if self.temporal_unit.is_empty() {
+            self.temporal_unit_timestamp = Some(packet.header.timestamp);
+        }
+        self.temporal_unit.extend_from_slice(&obus);
+        if !packet.header.marker {
+            return Ok(frames);
+        }
+        let Some(timestamp) = self.temporal_unit_timestamp.take() else {
+            return Ok(frames);
+        };
+        let unit = std::mem::take(&mut self.temporal_unit);
+        if unit.is_empty() {
+            return Ok(frames);
+        }
+
+        // The sequence header that states the frames to come goes out ahead of
+        // them, as a sequence start, each time it changes.
+        let obus = av1::split_obus(&unit);
+        if let Some(sequence_header) = obus.iter().find(|obu| {
+            av1::parse_obu(obu).is_some_and(|(kind, ..)| kind == av1::OBU_SEQUENCE_HEADER)
+        }) && let Some((record, ..)) = av1::build_av1c(sequence_header)
+            && self.emitted_record.as_ref() != Some(&record)
+        {
+            self.emitted_record = Some(record.clone());
+            frames.push(FrameData::Video {
+                timestamp: 0,
+                data: av1_tag_body(avc_packet_type::AVC_SEQHDR, true, &record),
+            });
+        }
+
+        let base = *self.base_timestamp.get_or_insert(timestamp);
+        frames.push(FrameData::Video {
+            timestamp: timestamp_millis(base, timestamp, H264_CLOCK_RATE),
+            data: av1_tag_body(
+                enhanced_video::PACKET_TYPE_CODED_FRAMES,
+                av1::is_keyframe(&obus),
+                &unit,
+            ),
+        });
         Ok(frames)
     }
 }
@@ -861,6 +972,7 @@ fn f32_to_i16(sample: f32) -> i16 {
 mod tests {
     use anyhow::Result;
     use opus::{Application, Encoder as OpusEncoder};
+    use rtc::rtp::{codec::av1::Av1Payloader, packetizer::Payloader};
     use rtc::shared::marshal::Unmarshal;
     use std::io::Cursor;
 
@@ -1324,6 +1436,132 @@ mod tests {
                     packet, PacketData::Audio { timestamp, .. } if *timestamp >= 480_000
                 ))
         );
+        Ok(())
+    }
+
+    use crate::av1::fixtures::{
+        frame_obu as av1_frame, sequence_header_obu as av1_sequence_header_obu,
+        temporal_unit as av1_unit,
+    };
+
+    /// The RTP packets that carry a temporal unit, the way a publisher's
+    /// packetizer splits it, numbered from `sequence` and on `timestamp` of the
+    /// 90 kHz clock.
+    fn av1_packets(sequence: u16, timestamp: u32, unit: &Bytes) -> Result<Vec<Packet>> {
+        let mut payloader = Av1Payloader::default();
+        let payloads = payloader.payload(1_200, unit)?;
+        let last = payloads.len() - 1;
+        let mut packets = Vec::new();
+        for (index, payload) in payloads.into_iter().enumerate() {
+            packets.push(Packet {
+                header: rtc::rtp::header::Header {
+                    sequence_number: sequence + u16::try_from(index)?,
+                    timestamp,
+                    marker: index == last,
+                    ..Default::default()
+                },
+                payload,
+            });
+        }
+        Ok(packets)
+    }
+
+    /// The bytes and the timestamp of a video message.
+    fn video(frame: &FrameData) -> (Bytes, u32) {
+        let FrameData::Video { timestamp, data } = frame else {
+            panic!("a video message");
+        };
+        (data.clone(), *timestamp)
+    }
+
+    /// The types of the OBUs a coded-frames message of AV1 carries.
+    fn obu_kinds(message: &[u8]) -> Vec<u8> {
+        av1::split_obus(&message[5..])
+            .iter()
+            .map(|obu| av1::parse_obu(obu).expect("an OBU").0)
+            .collect()
+    }
+
+    #[test]
+    fn av1_frames_come_out_of_the_rtp_packets_of_a_publisher() -> Result<()> {
+        let mut encoder = Av1FrameEncoder::default();
+        let key = av1_unit(&[av1_sequence_header_obu(), av1_frame(true, 40)]);
+        let inter = av1_unit(&[av1_frame(false, 40)]);
+        let mut frames = Vec::new();
+        for (index, unit) in [&key, &inter, &key].into_iter().enumerate() {
+            let index = u32::try_from(index)?;
+            for packet in av1_packets(u16::try_from(index)? * 10, index * 3_000, unit)? {
+                frames.extend(encoder.push(&packet)?);
+            }
+        }
+
+        // The sequence start goes out ahead of the first key frame that
+        // carries its sequence header, and not again while the header stays.
+        assert_eq!(frames.len(), 4);
+        let (record, timestamp) = video(&frames[0]);
+        assert_eq!(
+            &record[..9],
+            &[0x90, b'a', b'v', b'0', b'1', 0x81, 0x08, 0x0c, 0x00]
+        );
+        assert_eq!(timestamp, 0);
+        let (frame, timestamp) = video(&frames[1]);
+        assert_eq!(
+            &frame[..6],
+            &[
+                0x91,
+                b'a',
+                b'v',
+                b'0',
+                b'1',
+                (av1::OBU_SEQUENCE_HEADER << 3) | 0x02
+            ]
+        );
+        assert_eq!(
+            obu_kinds(&frame),
+            [av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME]
+        );
+        assert_eq!(timestamp, 0);
+        let (frame, timestamp) = video(&frames[2]);
+        assert_eq!(frame[0], 0xa1);
+        assert_eq!(obu_kinds(&frame), [av1::OBU_FRAME]);
+        assert_eq!(timestamp, 33);
+        let (frame, timestamp) = video(&frames[3]);
+        assert_eq!(frame[0], 0x91);
+        assert_eq!(
+            obu_kinds(&frame),
+            [av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME]
+        );
+        assert_eq!(timestamp, 66);
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_packet_skips_the_rest_of_its_av1_temporal_unit() -> Result<()> {
+        let mut encoder = Av1FrameEncoder::default();
+        let packets = av1_packets(0, 0, &av1_unit(&[av1_frame(true, 3_000)]))?;
+        assert!(packets.len() > 2, "the frame spans several packets");
+        let mut frames = Vec::new();
+        for packet in &packets[..1] {
+            frames.extend(encoder.push(packet)?);
+        }
+        // The packet in the middle is lost.
+        for packet in &packets[2..] {
+            frames.extend(encoder.push(packet)?);
+        }
+        assert!(
+            frames.is_empty(),
+            "what is left of the unit cannot be decoded"
+        );
+
+        // The next unit arrives whole.
+        for packet in av1_packets(10, 3_000, &av1_unit(&[av1_frame(false, 40)]))? {
+            frames.extend(encoder.push(&packet)?);
+        }
+        assert_eq!(frames.len(), 1);
+        let (frame, timestamp) = video(&frames[0]);
+        assert_eq!(frame[0], 0xa1);
+        // The timeline starts at the first frame that goes out.
+        assert_eq!(timestamp, 0);
         Ok(())
     }
 }

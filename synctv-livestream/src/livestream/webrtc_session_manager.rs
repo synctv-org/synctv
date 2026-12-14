@@ -17,6 +17,7 @@ use synctv_xiu::{
         define::{
             NotifyInfo, PacketDataReceiver, PubDataType, PublishType, PublisherInfo,
             StreamHubEvent, StreamHubEventSender, SubDataType, SubscribeType, SubscriberInfo,
+            VideoCodecReader, VideoCodecType,
         },
         errors::StreamHubErrorValue,
         send_event_with_backpressure_timeout_for,
@@ -501,14 +502,15 @@ impl WebRtcSessionManager {
         })
     }
 
-    /// Subscribes to the packets of a stream published over WHIP.
+    /// Subscribes to the packets of a stream published over WHIP, and reads the video
+    /// codec its publisher stated for it.
     async fn subscribe_packets(
         &self,
         session_id: Uuid,
         room_id: &str,
         media_id: &str,
         remote_addr: &str,
-    ) -> Result<(PacketDataReceiver, SubscriberInfo), PacketSubscription> {
+    ) -> Result<(PacketDataReceiver, VideoCodec, SubscriberInfo), PacketSubscription> {
         let subscriber = SubscriberInfo {
             id: session_id,
             sub_type: SubscribeType::WhepPull,
@@ -543,16 +545,27 @@ impl WebRtcSessionManager {
                         PacketSubscription::failed(StreamError::StreamHubError(other.to_string()))
                     }
                 })?;
-            receiver.packet_receiver.ok_or(PacketSubscription::NoRtp)
+            // A stream whose publisher stated no video codec is H.264, the codec every
+            // publisher of packets sent with before codecs were stated.
+            let video_codec = receiver
+                .video_codec
+                .as_ref()
+                .and_then(VideoCodecReader::get)
+                .unwrap_or(VideoCodecType::H264);
+            receiver
+                .packet_receiver
+                .map(|packets| (packets, video_codec.into()))
+                .ok_or(PacketSubscription::NoRtp)
         };
-        let packet_receiver = tokio::time::timeout(STREAMHUB_RESULT_TIMEOUT, subscribe)
+        let subscription = tokio::time::timeout(STREAMHUB_RESULT_TIMEOUT, subscribe)
             .await
             .map_err(|_| {
                 PacketSubscription::failed(StreamError::StreamHubError(
                     "WHEP subscribe timed out".to_string(),
                 ))
             })??;
-        Ok((packet_receiver, subscriber))
+        let (packet_receiver, video_codec) = subscription;
+        Ok((packet_receiver, video_codec, subscriber))
     }
 
     pub async fn play_whep(
@@ -580,10 +593,10 @@ impl WebRtcSessionManager {
             .subscribe_packets(session_id, room_id, media_id, remote_addr)
             .await
         {
-            Ok((packet_receiver, subscriber)) => (
+            Ok((packet_receiver, video_codec, subscriber)) => (
                 packet_receiver,
                 WhepMedia {
-                    video: Some(VideoCodec::H264),
+                    video: Some(video_codec),
                     audio: true,
                 },
                 0,
@@ -1030,7 +1043,7 @@ mod tests {
     use super::*;
     use synctv_xiu::{
         flv::define::{AvcCodecId, avc_packet_type, frame_type},
-        streamhub::define::FrameData,
+        streamhub::define::{FrameData, MediaInfo},
     };
 
     struct VideoOnlyAuth;
@@ -1308,6 +1321,117 @@ a=end-of-candidates\r\n";
         hub.abort();
     }
 
+    /// A WHIP offer that ranks AV1 ahead of H.264, the way a publisher that chose AV1 does.
+    const AV1_FIRST_WHIP_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 45 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:8zhY\r\n\
+a=ice-pwd:Sdf0rdqGqZU9Nkz9H8DsTJE\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:45 AV1/90000\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+
+    /// A WHIP offer that ranks AV1 behind codecs the bridge takes none of and ahead of
+    /// H.264, the way a browser states its codecs by default.
+    const DEFAULT_ORDER_WHIP_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96 45 102\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:8zhY\r\n\
+a=ice-pwd:Sdf0rdqGqZU9Nkz9H8DsTJE\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 VP8/90000\r\n\
+a=rtpmap:45 AV1/90000\r\n\
+a=rtpmap:102 H264/90000\r\n\
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+
+    #[tokio::test]
+    async fn a_whip_publisher_states_the_video_codec_it_is_answered_for() {
+        for (offer, negotiated, stated) in [
+            (AV1_FIRST_WHIP_OFFER, "AV1/90000", VideoCodecType::AV1),
+            (DEFAULT_ORDER_WHIP_OFFER, "H264/90000", VideoCodecType::H264),
+        ] {
+            let (event_sender, mut events) = tokio::sync::mpsc::channel(16);
+            let manager = WebRtcSessionManager::new(
+                event_sender,
+                Some(Arc::new(AcceptingAuth)),
+                WebRtcSessionConfig::default(),
+            );
+            let (published, mut publications) = tokio::sync::mpsc::channel(4);
+            let hub = tokio::spawn(async move {
+                // The packet receivers stay alive, or the hub side of each channel would
+                // read as closed.
+                let mut packets = Vec::new();
+                while let Some(event) = events.recv().await {
+                    if let StreamHubEvent::Publish { result_sender, .. } = event {
+                        let (frames, frame_receiver) = tokio::sync::mpsc::channel(16);
+                        let (packet_sender, packet_receiver) = tokio::sync::mpsc::channel(16);
+                        packets.push(packet_receiver);
+                        let _ = published.send(frame_receiver).await;
+                        let _ = result_sender.send(Ok((
+                            Some(synctv_xiu::streamhub::define::FrameDataSender::bounded(
+                                frames,
+                            )),
+                            Some(packet_sender),
+                            None,
+                        )));
+                    }
+                }
+            });
+
+            let answer = manager
+                .publish_whip(ROOM, MEDIA, "secret", offer, "192.0.2.1:1000")
+                .await
+                .expect("the offer is answered");
+            let mut frames = publications.recv().await.expect("the stream is published");
+            let first = frames
+                .recv()
+                .await
+                .expect("the hub side of the channel stays open");
+            let FrameData::MediaInfo { media_info } = first else {
+                panic!("the publisher states its media first: {first:?}");
+            };
+            assert_eq!(media_info.vcodec, stated, "{offer}");
+            let video = media_section_of(&answer.answer_sdp, "video").unwrap_or_default();
+            assert!(video.contains(negotiated), "{video}");
+            let other = if negotiated.starts_with("AV1") {
+                "H264"
+            } else {
+                "AV1"
+            };
+            assert!(
+                !video.contains(other),
+                "only the codec the publisher sends with is negotiated: {video}"
+            );
+
+            assert!(
+                manager
+                    .delete_whip_session(&answer.session_id, ROOM, MEDIA, "secret")
+                    .await
+                    .expect("the session is deleted")
+            );
+            hub.abort();
+        }
+    }
+
     const ROOM: &str = "room";
     const MEDIA: &str = "media";
 
@@ -1350,6 +1474,16 @@ a=fmtp:111 minptime=10;useinbandfec=1\r\n\
             .replace(
                 "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
                 "level-id=150;profile-id=1;tier-flag=0;tx-mode=SRST",
+            )
+    }
+
+    /// A WHEP offer of a viewer that receives AV1 video. AV1 states no format parameters.
+    fn av1_viewer_offer() -> String {
+        WHEP_VIEWER_OFFER
+            .replace("H264/90000", "AV1/90000")
+            .replace(
+                "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+                "",
             )
     }
 
@@ -1602,6 +1736,7 @@ a=end-of-candidates\r\n";
                         synctv_xiu::streamhub::define::DataReceiver {
                             frame_receiver: None,
                             packet_receiver: Some(packet_receiver),
+                            video_codec: None,
                         },
                         None,
                     )));
@@ -1646,6 +1781,74 @@ a=end-of-candidates\r\n";
             .await
             .expect("the hub is told")
             .expect("the hub is told once");
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn whep_viewers_of_an_av1_whip_stream_are_answered_for_av1() {
+        let (manager, hub) = live_hub();
+        let (result_sender, result_receiver) = oneshot::channel();
+        manager
+            .send_event(StreamHubEvent::Publish {
+                identifier: StreamIdentifier::Rtmp {
+                    app_name: ROOM.to_string(),
+                    stream_name: MEDIA.to_string(),
+                },
+                info: PublisherInfo {
+                    id: Uuid::new(),
+                    pub_type: PublishType::WhipPush,
+                    pub_data_type: PubDataType::Both,
+                    notify_info: NotifyInfo {
+                        request_url: "whip://room/media".to_string(),
+                        remote_addr: "192.0.2.2:2000".to_string(),
+                    },
+                },
+                stream_handler: Arc::new(RtmpStreamHandler::new()),
+                result_sender,
+            })
+            .await
+            .expect("the hub takes the publish event");
+        let (frames, packets, _) = result_receiver
+            .await
+            .expect("the hub answers")
+            .expect("the stream is published");
+        let (frames, packets) = (
+            frames.expect("a WebRTC publisher gets a frame sender"),
+            packets.expect("a WebRTC publisher gets a packet sender"),
+        );
+        // What the WHIP session of a publisher that sends AV1 states for its stream.
+        frames
+            .send(FrameData::MediaInfo {
+                media_info: MediaInfo {
+                    audio_clock_rate: 48_000,
+                    video_clock_rate: 90_000,
+                    vcodec: VideoCodecType::AV1,
+                },
+            })
+            .await
+            .expect("the hub takes the media info");
+        // The hub states the codec to its packet subscribers once it read the media info.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let answer = play_whep(&manager, &av1_viewer_offer())
+            .await
+            .expect("a viewer that receives AV1 is answered");
+        let video = media_section_of(&answer.answer_sdp, "video").unwrap_or_default();
+        assert!(
+            video.contains("a=sendonly") && video.contains("AV1/90000"),
+            "{video}"
+        );
+        assert!(
+            manager.bridges.is_empty(),
+            "the packets of the publisher go out as they came"
+        );
+        let error = play_whep(&manager, WHEP_VIEWER_OFFER)
+            .await
+            .expect_err("the viewer cannot receive the video codec");
+        assert!(matches!(error, StreamError::InvalidInput(_)));
+
+        drop(packets);
+        drop(frames);
         hub.abort();
     }
 }

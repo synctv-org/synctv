@@ -20,7 +20,9 @@ use crate::{
     bytesio::bytes_reader::BytesReader,
     flv::{
         Unmarshal,
-        define::{AvcCodecId, SoundFormat, aac_packet_type, avc_packet_type, frame_type},
+        define::{
+            AvcCodecId, SoundFormat, aac_packet_type, avc_packet_type, enhanced_video, frame_type,
+        },
         flv_tag_header::{AudioTagHeader, VideoTagHeader},
     },
     streamhub::{
@@ -371,6 +373,7 @@ impl RtpBridge {
         let codec = match header.codec_id {
             codec_id if codec_id == AvcCodecId::H264 as u8 => VideoCodec::H264,
             codec_id if codec_id == AvcCodecId::HEVC as u8 => VideoCodec::H265,
+            codec_id if codec_id == AvcCodecId::AV1 as u8 => VideoCodec::AV1,
             _ => {
                 self.state.lock().media.video_unsupported = true;
                 return;
@@ -379,6 +382,10 @@ impl RtpBridge {
         let Some(payload) = data.get(header.header_len()..) else {
             return;
         };
+        if codec == VideoCodec::AV1 {
+            self.convert_av1(converter, timestamp, &header, payload);
+            return;
+        }
         if header.avc_packet_type == avc_packet_type::AVC_SEQHDR {
             if converter.video.read_sequence_header(codec, payload) {
                 self.state.lock().media.video = Some(codec);
@@ -409,6 +416,43 @@ impl RtpBridge {
             payload,
             header.frame_type == frame_type::KEY_FRAME,
             timestamp,
+        ) else {
+            return;
+        };
+        self.broadcast_video(&packets, keyframe);
+    }
+
+    /// AV1 reaches the hub in the enhanced RTMP form: a sequence start carries the
+    /// codec record, and coded frames carry a temporal unit. Its frames display in
+    /// decode order, so nothing states a composition time.
+    fn convert_av1(
+        self: &Arc<Self>,
+        converter: &mut Converter,
+        timestamp: u32,
+        header: &VideoTagHeader,
+        payload: &[u8],
+    ) {
+        if header.is_sequence_start() {
+            if converter
+                .video
+                .read_sequence_header(VideoCodec::AV1, payload)
+            {
+                self.state.lock().media.video = Some(VideoCodec::AV1);
+            }
+            return;
+        }
+        let coded_frames = matches!(
+            header.avc_packet_type,
+            enhanced_video::PACKET_TYPE_CODED_FRAMES | enhanced_video::PACKET_TYPE_CODED_FRAMES_X
+        );
+        if !coded_frames || self.is_finished() {
+            return;
+        }
+        self.state.lock().video_frames += 1;
+        let Some((packets, keyframe)) = converter.video.packetize(
+            payload,
+            header.frame_type == frame_type::KEY_FRAME,
+            timestamp.wrapping_mul(VIDEO_CLOCK_TICKS_PER_MILLISECOND),
         ) else {
             return;
         };
@@ -683,6 +727,7 @@ impl RtpBridge {
 mod tests {
     use super::*;
     use crate::{
+        av1,
         rtmp::session::common::RtmpStreamHandler,
         streamhub::{
             StreamsHub,
@@ -693,7 +738,10 @@ mod tests {
         AudioObjectType, BitRate as AacBitRate, ChannelMode, Encoder as AacEncoder, EncoderParams,
         Transport as AacEncTransport,
     };
-    use rtc::{rtp::packet::Packet, shared::marshal::Unmarshal as _};
+    use rtc::{
+        rtp::{codec::av1::Av1Depacketizer, packet::Packet, packetizer::Depacketizer},
+        shared::marshal::Unmarshal as _,
+    };
     use std::io::Cursor;
     use tokio::task::JoinHandle;
 
@@ -1033,6 +1081,102 @@ mod tests {
         ));
         assert_eq!(registry.len(), 0);
         hub.abort();
+    }
+
+    #[tokio::test]
+    async fn av1_video_reaches_viewers_in_rtp_packets() -> anyhow::Result<()> {
+        use crate::av1::fixtures::{frame_obu, sequence_header_obu, temporal_unit};
+
+        let (registry, event_sender, hub) = hub();
+        let publisher = publish(&event_sender).await;
+        // The video tags of Enhanced RTMP: the frame type and the packet type, the
+        // FourCC, then the codec record or the temporal unit.
+        let tag = |frame_type: u8, packet_type: u8, payload: &[u8]| {
+            let mut tag = vec![
+                enhanced_video::IS_EX_HEADER | frame_type << 4 | packet_type,
+                b'a',
+                b'v',
+                b'0',
+                b'1',
+            ];
+            tag.extend_from_slice(payload);
+            Bytes::from(tag)
+        };
+        let (record, ..) = av1::build_av1c(&sequence_header_obu()).expect("a sequence header");
+        publisher
+            .send(FrameData::Video {
+                timestamp: 0,
+                data: tag(
+                    frame_type::KEY_FRAME,
+                    enhanced_video::PACKET_TYPE_SEQUENCE_START,
+                    &record,
+                ),
+            })
+            .await
+            .expect("the hub takes the sequence start");
+        for (timestamp, keyframe, obus) in [
+            (
+                0_u32,
+                true,
+                vec![sequence_header_obu(), frame_obu(true, 40)],
+            ),
+            (40, false, vec![frame_obu(false, 40)]),
+        ] {
+            let frame_type = if keyframe {
+                frame_type::KEY_FRAME
+            } else {
+                frame_type::INTER_FRAME
+            };
+            publisher
+                .send(FrameData::Video {
+                    timestamp,
+                    data: tag(
+                        frame_type,
+                        enhanced_video::PACKET_TYPE_CODED_FRAMES,
+                        &temporal_unit(&obus),
+                    ),
+                })
+                .await
+                .expect("the hub takes the frame");
+            // The hub caches the frame before a subscriber can be handed the cache.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut viewer = registry
+            .attach(ROOM, MEDIA, "192.0.2.1:1000")
+            .await
+            .expect("a viewer attaches");
+        assert_eq!(viewer.media.video, Some(VideoCodec::AV1));
+        let packets = receive_video(&mut viewer.receiver, viewer.queued).await;
+
+        // The OBUs of the two frames, and the marker that ends each of them.
+        let mut kinds = Vec::new();
+        let mut markers = 0;
+        for packet in &packets {
+            let PacketData::Video { data, .. } = packet else {
+                panic!("expected a video packet");
+            };
+            let packet =
+                Packet::unmarshal(&mut Cursor::new(&data[..])).expect("the packet unmarshals");
+            markers += usize::from(packet.header.marker);
+            let obus = Av1Depacketizer::default()
+                .depacketize(&packet.payload)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            kinds.extend(
+                av1::split_obus(&obus)
+                    .iter()
+                    .map(|obu| av1::parse_obu(obu).expect("an OBU").0),
+            );
+        }
+        assert_eq!(
+            kinds,
+            [av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME, av1::OBU_FRAME]
+        );
+        assert_eq!(markers, 2);
+
+        drop(publisher);
+        hub.abort();
+        Ok(())
     }
 
     #[tokio::test]

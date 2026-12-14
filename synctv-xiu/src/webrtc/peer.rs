@@ -59,6 +59,7 @@ use super::{
 
 const MIME_TYPE_H264: &str = "video/H264";
 const MIME_TYPE_H265: &str = "video/H265";
+const MIME_TYPE_AV1: &str = "video/AV1";
 const MIME_TYPE_OPUS: &str = "audio/opus";
 const H264_BRIDGE_FMTP: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
@@ -116,7 +117,9 @@ pub enum WebRtcError {
     InvalidSdp(String),
     #[error("WHIP offer has no H.264 format compatible with the livestream bridge")]
     IncompatibleWhipVideoCodec,
-    #[error("WHIP offer has no sendable Opus or H.264 media compatible with the livestream bridge")]
+    #[error(
+        "WHIP offer has no sendable Opus, H.264, or AV1 media compatible with the livestream bridge"
+    )]
     NoCompatibleWhipMedia,
     #[error("WHEP offer cannot receive the video codec of the stream")]
     NoCompatibleWhepMedia,
@@ -524,6 +527,10 @@ fn h264_fmtp_format(fmtp: &str) -> Option<H264Format> {
 /// A WHIP offer the bridge can publish with.
 struct ValidatedWhipOffer {
     session: SessionDescription,
+    /// The video codec the publisher sends with, for an offer that has video the bridge
+    /// takes: AV1 for a publisher that ranks it first or states no H.264 it can take,
+    /// H.264 otherwise.
+    video_codec: Option<VideoCodec>,
     /// The H.264 formats the offer asks for, registered before the offer is answered.
     h264_formats: Vec<H264Format>,
     /// The SPS and PPS the offer states out of band, for the sequence header of a publisher
@@ -537,6 +544,7 @@ fn validate_whip_offer(
     media_mode: RtmpStreamMode,
 ) -> Result<ValidatedWhipOffer, WebRtcError> {
     let session = validate_offer(offer_sdp, config)?;
+    let mut video_codec = None;
     let mut has_compatible_media = false;
     let mut h264_formats = Vec::new();
     let mut parameter_sets = None;
@@ -562,6 +570,10 @@ fn validate_whip_offer(
         let mut offered_h264 = false;
         let mut compatible_h264 = false;
         let mut compatible_opus = false;
+        let mut compatible_av1 = false;
+        // Whether the codec the publisher ranks first is AV1.
+        let mut first_codec = true;
+        let mut av1_first = false;
         for payload in &media.media_name.formats {
             let payload_type = payload
                 .parse::<u8>()
@@ -569,6 +581,14 @@ fn validate_whip_offer(
             let codec = media_session
                 .get_codec_for_payload_type(payload_type)
                 .map_err(|error| WebRtcError::InvalidSdp(error.to_string()))?;
+            // A retransmission stream follows the codec it retransmits.
+            if codec.name.eq_ignore_ascii_case("rtx") {
+                continue;
+            }
+            if first_codec {
+                av1_first = codec.name.eq_ignore_ascii_case("AV1");
+                first_codec = false;
+            }
             if codec.name.eq_ignore_ascii_case("H264") {
                 offered_h264 = true;
                 if codec.clock_rate == 90_000
@@ -585,22 +605,34 @@ fn validate_whip_offer(
             } else if codec.name.eq_ignore_ascii_case("opus") {
                 let channels = codec.encoding_parameters.parse::<u16>().unwrap_or(0);
                 compatible_opus |= codec.clock_rate == 48_000 && matches!(channels, 1 | 2);
+            } else if codec.name.eq_ignore_ascii_case("AV1") {
+                compatible_av1 |= codec.clock_rate == 90_000;
             }
         }
-        if kind == RtpCodecKind::Video && offered_h264 && !compatible_h264 {
-            return Err(WebRtcError::IncompatibleWhipVideoCodec);
+        if kind == RtpCodecKind::Video {
+            // A publisher that ranks AV1 first chose it. Otherwise it sends the first
+            // codec it has in common with the answer, which is H.264 whenever it states
+            // one the bridge takes.
+            if compatible_av1 && (av1_first || !compatible_h264) {
+                video_codec = Some(VideoCodec::AV1);
+                h264_formats.clear();
+                parameter_sets = None;
+            } else if compatible_h264 {
+                video_codec = Some(VideoCodec::H264);
+            } else if offered_h264 {
+                return Err(WebRtcError::IncompatibleWhipVideoCodec);
+            }
+            has_compatible_media |= video_codec.is_some();
+        } else {
+            has_compatible_media |= compatible_opus;
         }
-        has_compatible_media |= match kind {
-            RtpCodecKind::Audio => compatible_opus,
-            RtpCodecKind::Video => compatible_h264,
-            _ => false,
-        };
     }
     if !has_compatible_media {
         return Err(WebRtcError::NoCompatibleWhipMedia);
     }
     Ok(ValidatedWhipOffer {
         session,
+        video_codec,
         h264_formats,
         parameter_sets,
     })
@@ -732,6 +764,7 @@ fn register_streaming_codecs(
                     payload_type: match codec {
                         VideoCodec::H264 => 102,
                         VideoCodec::H265 => 101,
+                        VideoCodec::AV1 => 45,
                     },
                 },
                 RtpCodecKind::Video,
@@ -1131,6 +1164,7 @@ pub async fn create_whip_session(
 ) -> Result<PeerSession, WebRtcError> {
     let ValidatedWhipOffer {
         session: offer,
+        video_codec,
         h264_formats,
         parameter_sets,
     } = validate_whip_offer(offer_sdp, config, media_mode)?;
@@ -1149,6 +1183,9 @@ pub async fn create_whip_session(
         parameter_sets,
         Some(keyframe_targets),
     );
+    // An offer without video the bridge takes has nothing to negotiate, whatever is
+    // registered.
+    let video_codec = video_codec.unwrap_or(VideoCodec::H264);
     let peer = Box::pin(create_peer_connection(
         config,
         cancel_token.clone(),
@@ -1156,7 +1193,7 @@ pub async fn create_whip_session(
             remote_track_handler: Some(remote_track_handler),
             answering_dtls_role: whip_answering_dtls_role(&offer),
             offered_h264_formats: h264_formats,
-            video_codec: Some(VideoCodec::H264),
+            video_codec: Some(video_codec),
             on_connected: Some(on_connected),
         },
     ))
@@ -1166,7 +1203,7 @@ pub async fn create_whip_session(
             media_info: MediaInfo {
                 audio_clock_rate: 48_000,
                 video_clock_rate: 90_000,
-                vcodec: VideoCodecType::H264,
+                vcodec: video_codec.into(),
             },
         })
         .await
@@ -1424,6 +1461,10 @@ fn validate_whep_offer(
                         && media.video == Some(VideoCodec::H265)
                     {
                         receivable.video = Some(VideoCodec::H265);
+                    } else if codec.name.eq_ignore_ascii_case("AV1")
+                        && media.video == Some(VideoCodec::AV1)
+                    {
+                        receivable.video = Some(VideoCodec::AV1);
                     }
                 }
                 RtpCodecKind::Audio => {
@@ -1499,13 +1540,19 @@ fn mark_silent_media_inactive(answer_sdp: &str, mut is_silent: impl FnMut(&str) 
     marked.join("\r\n")
 }
 
+/// The MIME type a session states for a video codec.
+fn video_mime_type(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => MIME_TYPE_H264,
+        VideoCodec::H265 => MIME_TYPE_H265,
+        VideoCodec::AV1 => MIME_TYPE_AV1,
+    }
+}
+
 fn video_codec_capability(codec: VideoCodec) -> RTCRtpCodec {
     let mut capability = streaming_codec_capability(RtpCodecKind::Video);
-    capability.mime_type = match codec {
-        VideoCodec::H264 => MIME_TYPE_H264.to_string(),
-        VideoCodec::H265 => MIME_TYPE_H265.to_string(),
-    };
-    if codec == VideoCodec::H265 {
+    capability.mime_type = video_mime_type(codec).to_string();
+    if codec != VideoCodec::H264 {
         capability.sdp_fmtp_line = String::new();
     }
     capability
@@ -1583,10 +1630,8 @@ pub async fn create_whep_session(
         let payload_type = match kind {
             RtpCodecKind::Audio => negotiated_payload_type(&sender, MIME_TYPE_OPUS).await,
             RtpCodecKind::Video => {
-                let mime_type = match media.video {
-                    Some(VideoCodec::H264) => MIME_TYPE_H264,
-                    Some(VideoCodec::H265) | None => MIME_TYPE_H265,
-                };
+                // A session without video has no video sender to look up.
+                let mime_type = media.video.map_or(MIME_TYPE_H265, video_mime_type);
                 negotiated_payload_type(&sender, mime_type).await
             }
             RtpCodecKind::Unspecified | _ => continue,
@@ -1969,6 +2014,77 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
     }
 
     #[test]
+    fn whip_offer_states_the_video_codec_the_publisher_sends_with() {
+        const H264: &str = "a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+        const AV1: &str = "a=rtpmap:45 AV1/90000\r\n";
+        const VP8: &str = "a=rtpmap:98 VP8/90000\r\n";
+        let offer = |formats: &str, mappings: &str| {
+            format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n\
+                 m=video 9 UDP/TLS/RTP/SAVPF {formats}\r\na=sendonly\r\n{mappings}"
+            )
+        };
+        let video_codec = |offer: &str, mode| {
+            validate_whip_offer(offer, &WebRtcConfig::default(), mode)
+                .map(|validated| validated.video_codec)
+        };
+
+        // A publisher that ranks AV1 first chose it. A retransmission stream that
+        // follows it ranks nothing.
+        let av1_first = offer(
+            "45 96 97",
+            &format!("{AV1}{H264}a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=45\r\n"),
+        );
+        assert_eq!(
+            video_codec(&av1_first, RtmpStreamMode::Default).expect("the offer is accepted"),
+            Some(VideoCodec::AV1)
+        );
+        // One that states AV1 and no H.264 the bridge takes sends AV1.
+        for offer in [offer("98 45", &format!("{VP8}{AV1}")), offer("45", AV1)] {
+            assert_eq!(
+                video_codec(&offer, RtmpStreamMode::Default).expect("the offer is accepted"),
+                Some(VideoCodec::AV1),
+                "{offer}"
+            );
+        }
+        // One that ranks other codecs ahead of AV1 and states H.264 sends H.264: the
+        // codecs a browser states by default.
+        let browser_default = offer("98 45 96", &format!("{VP8}{AV1}{H264}"));
+        assert_eq!(
+            video_codec(&browser_default, RtmpStreamMode::Default).expect("the offer is accepted"),
+            Some(VideoCodec::H264)
+        );
+        // AV1 at another clock rate is no codec to take.
+        let other_clock = offer("96 45", &format!("{H264}a=rtpmap:45 AV1/8000\r\n"));
+        assert_eq!(
+            video_codec(&other_clock, RtmpStreamMode::Default).expect("the offer is accepted"),
+            Some(VideoCodec::H264)
+        );
+
+        // H.264 the bridge cannot take is refused, unless the publisher sends AV1.
+        let incompatible = "a=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=2\r\n";
+        assert!(matches!(
+            video_codec(&offer("96", incompatible), RtmpStreamMode::Default),
+            Err(WebRtcError::IncompatibleWhipVideoCodec)
+        ));
+        let av1_first = offer("45 96", &format!("{AV1}{incompatible}"));
+        assert_eq!(
+            video_codec(&av1_first, RtmpStreamMode::Default).expect("AV1 is taken"),
+            Some(VideoCodec::AV1)
+        );
+        // An offer of codecs the bridge takes none of, and video a mode takes none of.
+        assert!(matches!(
+            video_codec(&offer("98", VP8), RtmpStreamMode::Default),
+            Err(WebRtcError::NoCompatibleWhipMedia)
+        ));
+        assert!(matches!(
+            video_codec(&offer("45", AV1), RtmpStreamMode::AudioOnly),
+            Err(WebRtcError::NoCompatibleWhipMedia)
+        ));
+    }
+
+    #[test]
     fn whip_offer_accepts_sendable_opus_for_audio_mode() {
         const OPUS_OFFER: &str = "v=0\r\n\
 o=- 1 1 IN IP4 127.0.0.1\r\n\
@@ -2328,6 +2444,226 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         assert_eq!(&sequence_header[..5], &[0x17, 0, 0, 0, 0]);
         let keyframe = wait_for_video_frame(&mut frame_receiver, avc_packet_type::AVC_NALU).await?;
         assert_eq!(&keyframe[..5], &[0x17, 1, 0, 0, 0]);
+
+        whep.close().await?;
+        whip.close().await?;
+        viewer.connection.close().await?;
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_av1_publisher_is_taken_over_whip_and_reaches_whep_viewers() -> Result<()> {
+        use crate::av1;
+        use crate::av1::fixtures::{frame_obu, sequence_header_obu, temporal_unit};
+        use rtc::rtp::{
+            codec::av1::{Av1Depacketizer, Av1Payloader},
+            header::Header,
+            packetizer::{Depacketizer, Payloader},
+        };
+
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (frame_sender, mut frame_receiver) = mpsc::channel(256);
+        let (whip_packet_sender, mut whip_packet_receiver) = mpsc::channel(16);
+        let (whep_packet_sender, packet_receiver) = mpsc::channel(16);
+        tokio::spawn(async move {
+            while let Some(packet) = whip_packet_receiver.recv().await {
+                if whep_packet_sender.send(packet).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // The publisher states AV1 alone, the way a publisher that chose it does.
+        let publisher = create_peer_connection(
+            &config,
+            CancellationToken::new(),
+            PeerOptions {
+                video_codec: Some(VideoCodec::AV1),
+                ..PeerOptions::default()
+            },
+        )
+        .await?;
+        let (publisher_track, publisher_ssrc) =
+            outgoing_track(RtpCodecKind::Video, VideoCodec::AV1);
+        publisher
+            .connection
+            .add_transceiver_from_track(
+                Arc::clone(&publisher_track) as Arc<dyn TrackLocal>,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Sendonly,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+        let publisher_offer = publisher.connection.create_offer(None).await?;
+        let publisher_offer =
+            gather_local_description(&publisher, publisher_offer, &config).await?;
+        let whip = create_whip_session(
+            &publisher_offer,
+            FrameDataSender::bounded(frame_sender),
+            whip_packet_sender,
+            RtmpStreamMode::Default,
+            &config,
+        )
+        .await?;
+        // AV1 alone is negotiated, and the publisher states it for its stream.
+        let publisher_av1 = payload_types_of(&whip.answer_sdp, "AV1");
+        assert!(!publisher_av1.is_empty(), "{}", whip.answer_sdp);
+        assert!(
+            payload_types_of(&whip.answer_sdp, "H264").is_empty(),
+            "{}",
+            whip.answer_sdp
+        );
+        match frame_receiver.recv().await {
+            Some(FrameData::MediaInfo { media_info }) => {
+                assert_eq!(media_info.vcodec, VideoCodecType::AV1);
+            }
+            other => panic!("the publisher states its media first: {other:?}"),
+        }
+        publisher
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whip.answer_sdp.clone())?)
+            .await?;
+
+        let (viewer, viewer_offer, mut viewer_video, _) =
+            whep_viewer(&config, VideoCodec::AV1).await?;
+        let whep = create_whep_session(
+            &viewer_offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::AV1),
+                audio: true,
+            },
+            0,
+            &config,
+        )
+        .await?;
+        viewer
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&publisher, Duration::from_secs(5)).await?;
+        wait_for_connected(&viewer, Duration::from_secs(5)).await?;
+
+        // What the packetizer of a publisher makes of a key temporal unit and of an
+        // inter one, each with its sequence header in front.
+        let sequence_header = sequence_header_obu();
+        let units = [
+            temporal_unit(&[sequence_header.clone(), frame_obu(true, 40)]),
+            temporal_unit(&[frame_obu(false, 40)]),
+        ];
+        let mut payloader = Av1Payloader::default();
+        let mut sent = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            let timestamp = u32::try_from(index)?;
+            let payloads = payloader.payload(1_200, unit)?;
+            let last = payloads.len() - 1;
+            for (position, payload) in payloads.into_iter().enumerate() {
+                sent.push(Packet {
+                    header: Header {
+                        version: 2,
+                        sequence_number: u16::try_from(sent.len())?,
+                        timestamp: timestamp * 3_000,
+                        marker: position == last,
+                        payload_type: publisher_av1[0],
+                        ssrc: publisher_ssrc,
+                        ..Default::default()
+                    },
+                    payload,
+                });
+            }
+        }
+        let sent_count = sent.len();
+        for packet in sent {
+            publisher_track.write_rtp(packet).await?;
+        }
+
+        // The stream gets the packets in the form of Enhanced RTMP: the sequence start
+        // with the codec record, then the two coded frames.
+        let frames = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = Vec::new();
+            while frames.len() < 3 {
+                match frame_receiver.recv().await {
+                    Some(frame @ FrameData::Video { .. }) => frames.push(frame),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            frames
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the AV1 frames"))?;
+        assert_eq!(frames.len(), 3);
+
+        // The viewer gets the packets on its own AV1 track, and reads the OBUs back.
+        let viewer_av1 = payload_types_of(&whep.answer_sdp, "AV1");
+        assert!(!viewer_av1.is_empty(), "{}", whep.answer_sdp);
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut received = Vec::new();
+            while received.len() < sent_count {
+                received.push(viewer_video.recv().await);
+            }
+            received
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the viewer to receive AV1"))?;
+        let mut depacketizer = Av1Depacketizer::default();
+        let mut unit = Vec::new();
+        for packet in &received {
+            let packet = packet.as_ref().expect("the stream of the viewer is live");
+            assert!(
+                viewer_av1.contains(&packet.header.payload_type),
+                "{packet:?}"
+            );
+            unit.extend_from_slice(&depacketizer.depacketize(&packet.payload)?);
+        }
+        let kinds: Vec<u8> = av1::split_obus(&unit)
+            .iter()
+            .map(|obu| av1::parse_obu(obu).expect("an OBU").0)
+            .collect();
+        assert_eq!(
+            kinds,
+            [av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME, av1::OBU_FRAME]
+        );
+
+        let mut timestamps = Vec::new();
+        for (frame, packet_type) in frames.iter().zip([0x90_u8, 0x91, 0xa1]) {
+            let FrameData::Video { timestamp, data } = frame else {
+                panic!("a video message");
+            };
+            assert_eq!(data[0], packet_type, "{frame:?}");
+            assert_eq!(&data[1..5], b"av01");
+            timestamps.push(*timestamp);
+        }
+        let FrameData::Video { data, .. } = &frames[0] else {
+            panic!("a video message");
+        };
+        assert_eq!(
+            av1::parse_av1c(&data[5..]).map(|(header, ..)| header),
+            Some(sequence_header)
+        );
+        let mut coded = frames[1..].iter();
+        let key = coded.next().expect("a key frame");
+        let inter = coded.next().expect("an inter frame");
+        for (frame, kinds) in [
+            (key, &[av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME][..]),
+            (inter, &[av1::OBU_FRAME][..]),
+        ] {
+            let FrameData::Video { data, .. } = frame else {
+                panic!("a video message");
+            };
+            let found: Vec<u8> = av1::split_obus(&data[5..])
+                .iter()
+                .map(|obu| av1::parse_obu(obu).expect("an OBU").0)
+                .collect();
+            assert_eq!(found, kinds);
+        }
+        assert_eq!(timestamps, [0, 0, 33]);
 
         whep.close().await?;
         whip.close().await?;
@@ -3001,6 +3337,56 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_av1_stream_is_sent_on_an_av1_track() -> Result<()> {
+        let config = WebRtcConfig {
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (viewer, offer, mut video_receiver, _) = whep_viewer(&config, VideoCodec::AV1).await?;
+        assert!(!payload_types_of(&offer, "AV1").is_empty(), "{offer}");
+        let (packets, packet_receiver) = mpsc::channel(256);
+        let whep = create_whep_session(
+            &offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::AV1),
+                audio: false,
+            },
+            0,
+            &config,
+        )
+        .await?;
+        viewer
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&viewer, Duration::from_secs(5)).await?;
+
+        // The session states only the codec of the stream.
+        let av1 = payload_types_of(&whep.answer_sdp, "AV1");
+        assert!(!av1.is_empty(), "{}", whep.answer_sdp);
+        for other in ["H264", "H265"] {
+            assert!(
+                payload_types_of(&whep.answer_sdp, other).is_empty(),
+                "{}",
+                whep.answer_sdp
+            );
+        }
+        let audio = media_section_of(&whep.answer_sdp, "audio").unwrap_or_default();
+        assert!(audio.contains("a=inactive"), "{}", whep.answer_sdp);
+        // An aggregation header, then an OBU: the packet goes out as it came.
+        let unit = [0x80, 0x0a, 0x0b, 0x00, 0x00, 0x00, 0x42];
+        let received = send_until_received(&packets, &mut video_receiver, false, &unit, 3).await?;
+        for received in received {
+            assert!(av1.contains(&received.header.payload_type));
+            assert_eq!(received.payload, &unit[..]);
+        }
+        whep.close().await?;
+        viewer.connection.close().await?;
+        Ok(())
+    }
+
     #[test]
     fn the_packets_a_viewer_starts_with_are_spread_over_time() {
         let queued = PACED_PACKETS * 10;
@@ -3046,6 +3432,16 @@ a=fmtp:100 level-id=150;profile-id=1;tier-flag=0;tx-mode=SRST\r\n\
 m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
 a=recvonly\r\n\
 a=rtpmap:111 opus/48000/2\r\n";
+        const AV1_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 45\r\n\
+a=recvonly\r\n\
+a=rtpmap:45 AV1/90000\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+a=recvonly\r\n\
+a=rtpmap:111 opus/48000/2\r\n";
         const VP8_ONLY_OFFER: &str = "v=0\r\n\
 o=- 1 1 IN IP4 127.0.0.1\r\n\
 s=-\r\n\
@@ -3064,6 +3460,10 @@ a=rtpmap:111 opus/48000/2\r\n";
         };
         let h265 = WhepMedia {
             video: Some(VideoCodec::H265),
+            audio: true,
+        };
+        let av1 = WhepMedia {
+            video: Some(VideoCodec::AV1),
             audio: true,
         };
         let audio_only = WhepMedia {
@@ -3085,6 +3485,9 @@ a=rtpmap:111 opus/48000/2\r\n";
         for (media, offer, expected) in [
             (h264, H264_OFFER, h264),
             (h265, H265_OFFER, h265),
+            (av1, AV1_OFFER, av1),
+            // Among the codecs the viewer states, the one of the stream is picked.
+            (av1, VP8_ONLY_OFFER, av1),
             (audio_only, H264_OFFER, audio_only),
             (video_only, H264_OFFER, video_only),
             // A viewer that takes no audio still gets the video.
@@ -3101,6 +3504,8 @@ a=rtpmap:111 opus/48000/2\r\n";
             (h264, VP8_ONLY_OFFER),
             (h264, H265_OFFER),
             (h265, H264_OFFER),
+            (av1, H264_OFFER),
+            (h264, AV1_OFFER),
             (audio_only, telephone_audio.as_str()),
         ] {
             assert!(

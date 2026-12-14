@@ -99,12 +99,21 @@ message RtpPacket {
     bytes data = 1;
     uint32 timestamp = 2;
     RtpPacketType packet_type = 3;
+    // The video codec of the stream, as its publisher stated it. Set on video packets.
+    RtpVideoCodec video_codec = 4;
 }
 
 enum RtpPacketType {
     RTP_PACKET_TYPE_UNSPECIFIED = 0;
     RTP_PACKET_TYPE_VIDEO = 1;
     RTP_PACKET_TYPE_AUDIO = 2;
+}
+
+enum RtpVideoCodec {
+    RTP_VIDEO_CODEC_UNSPECIFIED = 0;
+    RTP_VIDEO_CODEC_H264 = 1;
+    RTP_VIDEO_CODEC_H265 = 2;
+    RTP_VIDEO_CODEC_AV1 = 3;
 }
 
 // HLS proxy messages for cross-node HLS streaming

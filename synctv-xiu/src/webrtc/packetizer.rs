@@ -1,12 +1,19 @@
-//! RTP packetization of the H.264 and H.265 access units an FLV stream carries
-//! (RFC 6184 and RFC 7798), for the viewers that receive a stream over WebRTC.
+//! RTP packetization of the H.264, H.265, and AV1 frames an FLV stream carries
+//! (RFC 6184, RFC 7798, and the AV1 RTP payload format), for the viewers that
+//! receive a stream over WebRTC.
 //!
 //! Derived from the `WebRtcRtpPacketizer` of xiu by HarlanC.
 
 use bytes::{BufMut as _, Bytes, BytesMut};
-use rtc::{rtp::header::Header, rtp::packet::Packet, shared::marshal::Marshal};
+use rtc::{
+    rtp::{codec::av1::Av1Payloader, header::Header, packet::Packet, packetizer::Payloader},
+    shared::marshal::Marshal,
+};
 
-use crate::streamhub::define::PacketData;
+use crate::{
+    av1,
+    streamhub::define::{PacketData, VideoCodecType},
+};
 
 /// The largest payload sent in one RTP packet. With the SRTP authentication tag and
 /// the IP, UDP and RTP headers a packet stays below 1200 bytes, the size WebRTC
@@ -38,6 +45,27 @@ const H265_NAL_FILLER: u8 = 38;
 pub enum VideoCodec {
     H264,
     H265,
+    AV1,
+}
+
+impl From<VideoCodec> for VideoCodecType {
+    fn from(codec: VideoCodec) -> Self {
+        match codec {
+            VideoCodec::H264 => Self::H264,
+            VideoCodec::H265 => Self::H265,
+            VideoCodec::AV1 => Self::AV1,
+        }
+    }
+}
+
+impl From<VideoCodecType> for VideoCodec {
+    fn from(codec: VideoCodecType) -> Self {
+        match codec {
+            VideoCodecType::H264 => Self::H264,
+            VideoCodecType::H265 => Self::H265,
+            VideoCodecType::AV1 => Self::AV1,
+        }
+    }
 }
 
 /// What the sequence header of an FLV video track states.
@@ -45,7 +73,8 @@ struct VideoConfig {
     codec: VideoCodec,
     /// Byte count of the NAL unit length field of coded frames.
     nalu_length: usize,
-    /// The parameter sets, sent before every keyframe that states none in band.
+    /// The parameter sets, sent before every keyframe that states none in band. For
+    /// AV1, the sequence header OBU.
     parameter_sets: Vec<Bytes>,
 }
 
@@ -54,18 +83,36 @@ struct VideoConfig {
 pub struct VideoPacketizer {
     config: Option<VideoConfig>,
     sequence: u16,
+    payloader: Av1Payloader,
 }
 
 impl VideoPacketizer {
-    /// Reads a sequence header: the payload of an FLV video tag after its five header
+    /// Reads a sequence header: the payload of an FLV video tag after its header
     /// bytes. Returns whether the header states the parameter sets a decoder needs.
     pub fn read_sequence_header(&mut self, codec: VideoCodec, payload: &[u8]) -> bool {
-        let parsed = match codec {
-            VideoCodec::H264 => read_avc_config(payload),
-            VideoCodec::H265 => read_hvc_config(payload),
-        };
-        let Some((nalu_length, parameter_sets)) = parsed else {
-            return false;
+        let (nalu_length, parameter_sets) = match codec {
+            VideoCodec::H264 => {
+                let Some(parsed) = read_avc_config(payload) else {
+                    return false;
+                };
+                parsed
+            }
+            VideoCodec::H265 => {
+                let Some(parsed) = read_hvc_config(payload) else {
+                    return false;
+                };
+                parsed
+            }
+            VideoCodec::AV1 => {
+                // The record of AV1 carries the sequence header among its config OBUs.
+                let Some(sequence_header) = av1::parse_av1c(payload)
+                    .map(|(sequence_header, ..)| sequence_header)
+                    .filter(|sequence_header| !sequence_header.is_empty())
+                else {
+                    return false;
+                };
+                (0, vec![sequence_header])
+            }
         };
         self.config = Some(VideoConfig {
             codec,
@@ -75,7 +122,43 @@ impl VideoPacketizer {
         true
     }
 
-    /// Packetizes a coded frame: the payload of an FLV video tag after its five header
+    /// Packetizes a coded frame of AV1: a temporal unit, its OBUs each with a size
+    /// field, the form the enhanced FLV tag carries them in. A key frame that states
+    /// no sequence header gets the one of the record before it.
+    fn packetize_av1(
+        &mut self,
+        payload: &[u8],
+        keyframe: bool,
+        timestamp: u32,
+    ) -> Option<(Vec<PacketData>, bool)> {
+        let config = self.config.as_ref()?;
+        let obus = av1::split_obus(payload);
+        let keyframe = keyframe || av1::is_keyframe(&obus);
+        let states_sequence_header = obus.iter().any(|obu| {
+            av1::parse_obu(obu).is_some_and(|(kind, ..)| kind == av1::OBU_SEQUENCE_HEADER)
+        });
+        let mut unit = Vec::with_capacity(payload.len());
+        if keyframe && !states_sequence_header {
+            for obu in &config.parameter_sets {
+                unit.extend_from_slice(obu);
+            }
+        }
+        unit.extend_from_slice(payload);
+
+        let payloads = self
+            .payloader
+            .payload(MAX_RTP_PAYLOAD, &Bytes::copy_from_slice(&unit))
+            .ok()?;
+        let last = payloads.len().checked_sub(1)?;
+        let packets = payloads
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| self.rtp_packet(payload, timestamp, index == last))
+            .collect();
+        Some((packets, keyframe))
+    }
+
+    /// Packetizes a coded frame: the payload of an FLV video tag after its header
     /// bytes. `keyframe` is the frame type the tag states; the result states whether
     /// the frame is one a decoder can start from, whichever of the two says so.
     ///
@@ -86,20 +169,20 @@ impl VideoPacketizer {
         keyframe: bool,
         timestamp: u32,
     ) -> Option<(Vec<PacketData>, bool)> {
+        if self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.codec == VideoCodec::AV1)
+        {
+            return self.packetize_av1(payload, keyframe, timestamp);
+        }
         let config = self.config.as_ref()?;
         let mut access_unit = Vec::new();
         let mut random_access = false;
         let mut states_parameter_sets = false;
         for nalu in length_prefixed_nalus(payload, config.nalu_length) {
-            let nal_type = match config.codec {
-                VideoCodec::H264 => match nalu.first() {
-                    Some(first) => first & H264_NAL_TYPE_MASK,
-                    None => continue,
-                },
-                VideoCodec::H265 => match nalu.first() {
-                    Some(first) if nalu.len() >= 2 => (first >> 1) & 0x3f,
-                    _ => continue,
-                },
+            let Some(nal_type) = nal_type(config.codec, nalu) else {
+                continue;
             };
             // The transport stream muxer starts every access unit with its own
             // access unit delimiter. One from the encoder, and filler data, is dropped.
@@ -152,6 +235,7 @@ impl VideoPacketizer {
                     VideoCodec::H265 => {
                         self.fragment_h265(nalu, timestamp, last_of_frame, &mut packets);
                     }
+                    VideoCodec::AV1 => {}
                 }
             }
         }
@@ -245,6 +329,20 @@ enum NalKind {
     RandomAccess,
     ParameterSet,
     Slice,
+}
+
+/// The NAL unit type of a NAL unit of H.264 (RFC 6184 section 5.8) or of H.265
+/// (RFC 7798 section 4.4.2), or `None` for a unit too short to state one.
+fn nal_type(codec: VideoCodec, nalu: &[u8]) -> Option<u8> {
+    match codec {
+        VideoCodec::H264 => nalu.first().map(|first| first & H264_NAL_TYPE_MASK),
+        VideoCodec::H265 => nalu
+            .first()
+            .zip(nalu.get(1))
+            .map(|(first, _)| (first >> 1) & 0x3f),
+        // The frames of AV1 are OBUs, which `packetize` hands to `packetize_av1`.
+        VideoCodec::AV1 => None,
+    }
 }
 
 /// The NAL units of a frame, each prefixed by a `length_size` byte big-endian length.
@@ -366,7 +464,7 @@ fn read_hvc_config(payload: &[u8]) -> Option<(usize, Vec<Bytes>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtc::rtp::packet::Packet;
+    use rtc::rtp::{codec::av1::Av1Depacketizer, packet::Packet, packetizer::Depacketizer};
     use rtc::shared::marshal::Unmarshal;
     use std::io::Cursor;
 
@@ -548,5 +646,82 @@ mod tests {
         assert!(packetizer.packetize(&frame(&[&IDR]), true, 0).is_none());
         assert!(!packetizer.read_sequence_header(VideoCodec::H265, &[1; 10]));
         assert!(packetizer.packetize(&frame(&[&IDR]), true, 0).is_none());
+        // The record of AV1 states the sequence header among its config OBUs.
+        assert!(!packetizer.read_sequence_header(VideoCodec::AV1, &[0x81, 0x08, 0x0c, 0x00]));
+        assert!(
+            packetizer
+                .packetize(&[0x12, 0x00, 0x32, 0x01, 0x20], true, 0)
+                .is_none()
+        );
+    }
+
+    /// The OBUs of video packets, as the depacketizer of a viewer reads them.
+    fn obus_of(packets: &[PacketData]) -> Vec<Bytes> {
+        let mut depacketizer = Av1Depacketizer::default();
+        let mut unit = Vec::new();
+        for packet in unmarshal(packets) {
+            unit.extend_from_slice(
+                &depacketizer
+                    .depacketize(&packet.payload)
+                    .expect("the payload of a packet of a temporal unit"),
+            );
+        }
+        av1::split_obus(&unit)
+    }
+
+    fn obu_kinds(obus: &[Bytes]) -> Vec<u8> {
+        obus.iter()
+            .map(|obu| av1::parse_obu(obu).expect("an OBU").0)
+            .collect()
+    }
+
+    #[test]
+    fn av1_frames_go_out_as_temporal_units_a_viewer_reads_back() {
+        use crate::av1::fixtures::{frame_obu, sequence_header_obu, temporal_unit};
+
+        let sequence_header = sequence_header_obu();
+        let (record, ..) = av1::build_av1c(&sequence_header).expect("a sequence header");
+        let mut packetizer = VideoPacketizer::default();
+        assert!(packetizer.read_sequence_header(VideoCodec::AV1, &record));
+
+        // A key frame that states its sequence header.
+        let obus = [sequence_header.clone(), frame_obu(true, 40)];
+        let (packets, keyframe) = packetizer
+            .packetize(&temporal_unit(&obus), true, 90)
+            .expect("the frame is packetized");
+        assert!(keyframe);
+        assert_eq!(obus_of(&packets), obus);
+        assert!(
+            packets
+                .iter()
+                .all(|packet| matches!(packet, PacketData::Video { timestamp: 90, .. }))
+        );
+
+        // A key frame that states none gets the one of the record before it.
+        let (packets, keyframe) = packetizer
+            .packetize(&temporal_unit(&[frame_obu(true, 40)]), true, 180)
+            .expect("the frame is packetized");
+        assert!(keyframe);
+        assert_eq!(
+            obu_kinds(&obus_of(&packets)),
+            [av1::OBU_SEQUENCE_HEADER, av1::OBU_FRAME]
+        );
+
+        // A frame larger than a packet is fragmented, and reads back whole.
+        let large = frame_obu(false, MAX_RTP_PAYLOAD * 2);
+        let (data, keyframe) = packetizer
+            .packetize(&temporal_unit(std::slice::from_ref(&large)), false, 270)
+            .expect("the frame is packetized");
+        assert!(!keyframe);
+        let packets = unmarshal(&data);
+        assert!(packets.len() >= 3, "{} packets", packets.len());
+        assert!(
+            packets[..packets.len() - 1]
+                .iter()
+                .all(|packet| !packet.header.marker)
+                && packets[packets.len() - 1].header.marker,
+            "the last packet of a temporal unit is marked"
+        );
+        assert_eq!(obus_of(&data), [large]);
     }
 }

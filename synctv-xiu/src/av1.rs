@@ -529,6 +529,49 @@ pub fn rfc6381_codec(av1c: &[u8]) -> String {
     format!("av01.{profile}.{level:02}{tier}.{bit_depth:02}")
 }
 
+/// AV1 bitstreams for the tests of the modules that carry them.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use bytes::Bytes;
+
+    use super::{OBU_FRAME, OBU_SEQUENCE_HEADER, write_uleb128};
+
+    /// A Main profile, level 4.0, 1920x1080, 8-bit 4:2:0 sequence header OBU
+    /// with a size field.
+    pub(crate) fn sequence_header_obu() -> Bytes {
+        let payload = [
+            0x00, 0x00, 0x00, 0x42, 0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
+        ];
+        let mut obu = vec![
+            (OBU_SEQUENCE_HEADER << 3) | 0x02,
+            u8::try_from(payload.len()).expect("eleven bytes"),
+        ];
+        obu.extend_from_slice(&payload);
+        Bytes::from(obu)
+    }
+
+    /// A frame OBU with a size field, of `size` payload bytes. Its header opens
+    /// with the frame type: a key frame, or an inter frame.
+    pub(crate) fn frame_obu(key: bool, size: usize) -> Bytes {
+        let mut payload = vec![0_u8; size];
+        payload[0] = if key { 0x00 } else { 0x20 };
+        let mut obu = vec![(OBU_FRAME << 3) | 0x02];
+        write_uleb128(payload.len(), &mut obu);
+        obu.extend_from_slice(&payload);
+        Bytes::from(obu)
+    }
+
+    /// A temporal unit as a WebRTC publisher sends it: the temporal delimiter,
+    /// then the OBUs, each with a size field.
+    pub(crate) fn temporal_unit(obus: &[Bytes]) -> Bytes {
+        let mut unit = vec![0x12, 0x00];
+        for obu in obus {
+            unit.extend_from_slice(obu);
+        }
+        Bytes::from(unit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

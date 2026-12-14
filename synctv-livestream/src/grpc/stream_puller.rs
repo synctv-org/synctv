@@ -1,4 +1,6 @@
-use synctv_xiu::streamhub::define::{FrameData, FrameDataSender, PacketData, PacketDataSender};
+use synctv_xiu::streamhub::define::{
+    FrameData, FrameDataSender, MediaInfo, PacketData, PacketDataSender, VideoCodecType,
+};
 use tokio::time::Instant;
 use tonic::Request;
 use tonic::codec::CompressionEncoding;
@@ -7,7 +9,7 @@ use tracing::{info, warn};
 
 use super::connection_pool::GrpcConnectionPool;
 use super::proto::{
-    PullRtmpStreamRequest, RtpPacket, RtpPacketType,
+    PullRtmpStreamRequest, RtpPacket, RtpPacketType, RtpVideoCodec,
     stream_relay_service_client::StreamRelayServiceClient,
 };
 
@@ -84,18 +86,55 @@ fn decode_frame_packet(packet: super::proto::RtmpPacket) -> Option<FrameData> {
     }
 }
 
-fn decode_rtp_packet(packet: RtpPacket) -> Option<PacketData> {
+/// The video codec a publisher node states on a video packet, as the local hub states it.
+fn stated_video_codec(codec: RtpVideoCodec) -> Option<VideoCodecType> {
+    match codec {
+        RtpVideoCodec::H264 => Some(VideoCodecType::H264),
+        RtpVideoCodec::H265 => Some(VideoCodecType::H265),
+        RtpVideoCodec::Av1 => Some(VideoCodecType::AV1),
+        RtpVideoCodec::Unspecified => None,
+    }
+}
+
+/// A relayed packet, with the video codec its publisher stated, on a video packet.
+fn decode_rtp_packet(packet: RtpPacket) -> Option<(PacketData, Option<VideoCodecType>)> {
+    let video_codec = RtpVideoCodec::try_from(packet.video_codec)
+        .ok()
+        .and_then(stated_video_codec);
     match RtpPacketType::try_from(packet.packet_type).ok()? {
-        RtpPacketType::Video => Some(PacketData::Video {
-            timestamp: packet.timestamp,
-            data: packet.data,
-        }),
-        RtpPacketType::Audio => Some(PacketData::Audio {
-            timestamp: packet.timestamp,
-            data: packet.data,
-        }),
+        RtpPacketType::Video => Some((
+            PacketData::Video {
+                timestamp: packet.timestamp,
+                data: packet.data,
+            },
+            video_codec,
+        )),
+        RtpPacketType::Audio => Some((
+            PacketData::Audio {
+                timestamp: packet.timestamp,
+                data: packet.data,
+            },
+            None,
+        )),
         RtpPacketType::Unspecified => None,
     }
+}
+
+/// The media info that states a relayed video codec to the local hub, which hands it on
+/// to the viewers it serves. `stated` is the codec stated so far.
+fn newly_stated_media_info(
+    stated: &mut Option<VideoCodecType>,
+    codec: Option<VideoCodecType>,
+) -> Option<MediaInfo> {
+    if *stated == codec {
+        return None;
+    }
+    *stated = codec;
+    codec.map(|vcodec| MediaInfo {
+        audio_clock_rate: 48_000,
+        video_clock_rate: 90_000,
+        vcodec,
+    })
 }
 /// gRPC Stream Puller
 /// Pulls one RTMP relay session from a remote publisher and forwards frames to
@@ -347,6 +386,7 @@ impl GrpcStreamPuller {
 
         let mut dropped_frames: u64 = 0;
         let mut dropped_packets: u64 = 0;
+        let mut stated_video_codec = None;
         let drop_log_interval: u64 = 100;
         let mut idle_deadlines =
             RelayIdleDeadlines::new(Instant::now(), STREAM_MESSAGE_TIMEOUT, rtp_stream.is_some());
@@ -398,10 +438,20 @@ impl GrpcStreamPuller {
                 }
                 RelayMessage::Rtp(Ok(Some(packet))) => {
                     idle_deadlines.observe_rtp(Instant::now());
-                    let Some(packet_data) = decode_rtp_packet(packet) else {
+                    let Some((packet_data, video_codec)) = decode_rtp_packet(packet) else {
                         warn!("Received unknown relay RTP packet type");
                         continue;
                     };
+                    if let Some(media_info) =
+                        newly_stated_media_info(&mut stated_video_codec, video_codec)
+                        && let Err(error) = send_frame_with_backpressure(
+                            data_sender,
+                            FrameData::MediaInfo { media_info },
+                        )
+                        .await
+                    {
+                        return Err(error);
+                    }
                     let Some(packet_sender) = packet_sender else {
                         return Err(anyhow::anyhow!(
                             "RTP relay produced data without a local packet channel"
@@ -624,5 +674,62 @@ mod tests {
         assert_eq!(deadlines.rtp, Some(original_rtp_deadline));
         assert!(Instant::now() >= original_rtp_deadline);
         assert!(Instant::now() < deadlines.frame);
+    }
+
+    #[test]
+    fn a_relayed_video_packet_carries_the_codec_its_publisher_stated() {
+        let packet = RtpPacket {
+            data: bytes::Bytes::from_static(b"av1"),
+            timestamp: 90_000,
+            packet_type: RtpPacketType::Video as i32,
+            video_codec: RtpVideoCodec::Av1 as i32,
+        };
+        let (data, codec) = decode_rtp_packet(packet).expect("a video packet");
+        assert!(matches!(
+            data,
+            PacketData::Video {
+                timestamp: 90_000,
+                ..
+            }
+        ));
+        assert_eq!(codec, Some(VideoCodecType::AV1));
+
+        // A publisher node that states no codec, and a packet of another kind.
+        for packet_type in [RtpPacketType::Video, RtpPacketType::Audio] {
+            let packet = RtpPacket {
+                data: bytes::Bytes::new(),
+                timestamp: 0,
+                packet_type: packet_type as i32,
+                video_codec: if packet_type == RtpPacketType::Audio {
+                    RtpVideoCodec::Av1 as i32
+                } else {
+                    RtpVideoCodec::Unspecified as i32
+                },
+            };
+            let (_, codec) = decode_rtp_packet(packet).expect("a packet of a known kind");
+            assert_eq!(codec, None, "{packet_type:?}");
+        }
+    }
+
+    #[test]
+    fn the_video_codec_of_a_relayed_stream_is_stated_to_the_local_hub_once() {
+        let mut stated = None;
+        let first = newly_stated_media_info(&mut stated, Some(VideoCodecType::AV1))
+            .expect("the first video packet states the codec");
+        assert_eq!(first.vcodec, VideoCodecType::AV1);
+        assert_eq!(first.video_clock_rate, 90_000);
+        assert_eq!(first.audio_clock_rate, 48_000);
+        assert!(
+            newly_stated_media_info(&mut stated, Some(VideoCodecType::AV1)).is_none(),
+            "the video packets that follow state nothing new"
+        );
+
+        assert!(
+            newly_stated_media_info(&mut stated, None).is_none(),
+            "a packet of a node that states no codec states nothing"
+        );
+        let again = newly_stated_media_info(&mut stated, Some(VideoCodecType::AV1))
+            .expect("a codec is stated again after none was");
+        assert_eq!(again.vcodec, VideoCodecType::AV1);
     }
 }

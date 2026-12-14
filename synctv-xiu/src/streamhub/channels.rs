@@ -19,6 +19,7 @@ pub(crate) fn build_subscriber_data_channel(info: &SubscriberInfo) -> (DataSende
                 DataReceiver {
                     frame_receiver: Some(receiver),
                     packet_receiver: None,
+                    video_codec: None,
                 },
             )
         }
@@ -29,6 +30,7 @@ pub(crate) fn build_subscriber_data_channel(info: &SubscriberInfo) -> (DataSende
                 DataReceiver {
                     frame_receiver: None,
                     packet_receiver: Some(receiver),
+                    video_codec: None,
                 },
             )
         }
@@ -51,6 +53,7 @@ pub(crate) fn build_publisher_data_channel(
                 DataReceiver {
                     frame_receiver: Some(receiver),
                     packet_receiver: None,
+                    video_codec: None,
                 },
             )
         }
@@ -62,6 +65,7 @@ pub(crate) fn build_publisher_data_channel(
                 DataReceiver {
                     frame_receiver: None,
                     packet_receiver: Some(receiver),
+                    video_codec: None,
                 },
             )
         }
@@ -75,6 +79,7 @@ pub(crate) fn build_publisher_data_channel(
                 DataReceiver {
                     frame_receiver: Some(frame_receiver),
                     packet_receiver: Some(packet_receiver),
+                    video_codec: None,
                 },
             )
         }

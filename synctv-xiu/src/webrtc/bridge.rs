@@ -280,9 +280,15 @@ impl RtpBridgeRegistry {
     }
 
     /// The number of streams that have a bridge.
-    #[cfg(test)]
-    fn len(&self) -> usize {
+    #[must_use]
+    pub fn len(&self) -> usize {
         self.bridges.lock().len()
+    }
+
+    /// Whether no stream has a bridge.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

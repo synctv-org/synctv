@@ -15,6 +15,22 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
   multi-track selection, and H.264/H.265/AAC conversion to StreamHub frames
 - **hls** - HLS protocol (RTMP-to-HLS remuxer, segment management, HTTP server)
 - **httpflv** - HTTP-FLV streaming
+- **webrtc** - WHIP ingest and WHEP playback (ICE/DTLS/SRTP sessions, H.264/H.265
+  RTP packetization, AAC to Opus conversion for WebRTC viewers)
+
+## WebRTC playback
+
+Every stream in `StreamHub` plays over WHEP. Streams published over WHIP or pulled
+from WHEP sources are forwarded as the RTP packets they arrive as. RTMP, RTSP,
+HTTP-FLV, and relay inputs arrive as FLV frames: one bridge per stream converts
+them for all of its viewers, and starts each viewer from the cached GOP.
+
+| Stream input | WebRTC |
+| --- | --- |
+| H.264 | RTP H.264 (RFC 6184) |
+| H.265 | RTP H.265 (RFC 7798) |
+| AAC | Opus, 48 kHz |
+| Other video codecs, video that reorders its frames | Refused; play over HLS or HTTP-FLV |
 
 ## S3 storage feature flags
 

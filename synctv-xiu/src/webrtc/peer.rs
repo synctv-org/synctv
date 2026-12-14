@@ -1477,6 +1477,28 @@ fn viewer_receives_media(
     true
 }
 
+/// The answer with the lines the stream sends nothing on marked `inactive`. The
+/// negotiation calls them `sendonly`, which promises media that never comes.
+fn mark_silent_media_inactive(answer_sdp: &str, mut is_silent: impl FnMut(&str) -> bool) -> String {
+    let mut media: Option<&str> = None;
+    let mut marked: Vec<&str> = Vec::new();
+    for line in answer_sdp.split("\r\n") {
+        if let Some(kind) = line.strip_prefix("m=") {
+            media = kind.split(' ').next();
+        }
+        let direction = matches!(
+            line,
+            "a=sendonly" | "a=recvonly" | "a=sendrecv" | "a=inactive"
+        );
+        if direction && media.is_some_and(|kind| is_silent(kind)) {
+            marked.push("a=inactive");
+        } else {
+            marked.push(line);
+        }
+    }
+    marked.join("\r\n")
+}
+
 fn video_codec_capability(codec: VideoCodec) -> RTCRtpCodec {
     let mut capability = streaming_codec_capability(RtpCodecKind::Video);
     capability.mime_type = match codec {
@@ -1551,6 +1573,15 @@ pub async fn create_whep_session(
             return Err(error);
         }
     };
+    let answer_sdp = mark_silent_media_inactive(&answer_sdp, |kind| {
+        if kind.eq_ignore_ascii_case("audio") {
+            !media.audio
+        } else if kind.eq_ignore_ascii_case("video") {
+            media.video.is_none()
+        } else {
+            false
+        }
+    });
     let mut audio = None;
     let mut video = None;
     for (kind, sender, track, ssrc) in senders {
@@ -2949,9 +2980,9 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         assert!(!h265.is_empty(), "{}", whep.answer_sdp);
         // The session states only the codec of the stream.
         assert!(payload_types_of(&whep.answer_sdp, "H264").is_empty());
-        // The viewer is not asked to send anything.
+        // The viewer is promised no audio the stream does not have.
         let audio = media_section_of(&whep.answer_sdp, "audio").unwrap_or_default();
-        assert!(!audio.contains("a=recvonly") && !audio.contains("a=sendrecv"));
+        assert!(audio.contains("a=inactive"), "{}", whep.answer_sdp);
         assert!(
             media_section_of(&whep.answer_sdp, "video")
                 .is_some_and(|section| section.contains("a=sendonly")),

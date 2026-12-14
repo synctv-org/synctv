@@ -136,6 +136,16 @@ pub struct LivestreamRuntimeSettings {
     pub public_webrtc_base_url: String,
     pub flv_max_connection_duration_seconds: u64,
     pub flv_write_timeout_seconds: u64,
+    /// The SRT listener, which takes publishers on one UDP socket.
+    pub srt: SrtRuntimeSettings,
+}
+
+/// The SRT listener of this node, as far as the URLs it hands publishers go.
+#[derive(Debug, Clone, Default)]
+pub struct SrtRuntimeSettings {
+    pub enabled: bool,
+    pub port: u16,
+    pub public_host: String,
 }
 
 impl Default for LivestreamRuntimeSettings {
@@ -146,6 +156,7 @@ impl Default for LivestreamRuntimeSettings {
             public_webrtc_base_url: String::new(),
             flv_max_connection_duration_seconds: 86400,
             flv_write_timeout_seconds: 30,
+            srt: SrtRuntimeSettings::default(),
         }
     }
 }
@@ -289,6 +300,20 @@ impl ApiRuntimeSettings {
         } else {
             self.livestream.public_rtmp_host.clone()
         }
+    }
+
+    /// The public SRT host, or `None` when SRT is off.
+    #[must_use]
+    pub fn public_srt_host(&self) -> Option<String> {
+        if !self.livestream.srt.enabled {
+            return None;
+        }
+        let host = if self.livestream.srt.public_host.is_empty() {
+            self.public_rtmp_host()
+        } else {
+            self.livestream.srt.public_host.clone()
+        };
+        Some(host)
     }
 }
 

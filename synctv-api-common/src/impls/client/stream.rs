@@ -172,6 +172,26 @@ fn build_publish_whip_url(
     Ok(url.to_string())
 }
 
+/// The SRT URL of a publish key: the StreamID is in the access control form
+/// of SRT, `#!::r=<room>/<media>,m=publish,s=<key>`. `None` when this node
+/// does not take SRT publishers.
+fn build_publish_srt_url(
+    runtime_settings: &crate::ApiRuntimeSettings,
+    room_id: &str,
+    media_id: &str,
+    publish_key: &str,
+) -> Option<String> {
+    let mut host = runtime_settings.public_srt_host()?;
+    // An IPv6 address carries brackets in a URL.
+    if host.contains(':') && !host.starts_with('[') {
+        host = format!("[{host}]");
+    }
+    let port = runtime_settings.livestream.srt.port;
+    Some(format!(
+        "srt://{host}:{port}?streamid=#!::r={room_id}/{media_id},m=publish,s={publish_key}"
+    ))
+}
+
 pub(crate) fn rtmp_advertise_address(
     settings: Option<&synctv_core::service::RuntimeSettingsStore>,
 ) -> Result<Option<String>, ApiError> {
@@ -271,6 +291,13 @@ impl<'a> RoomPublishKeyIssuer<'a> {
             .map_err(|error| ApiError::Internal(format!("Failed to encode media id: {error}")))?;
         let stream_key = format!("{media_id}?token={}", publish_key.token);
         let whip_url = build_publish_whip_url(self.runtime_settings, &room_id, &media_id)?;
+        let srt_url = build_publish_srt_url(
+            self.runtime_settings,
+            &room_id,
+            &media_id,
+            &publish_key.token,
+        )
+        .unwrap_or_default();
 
         Ok(CreateRoomPublishKeyResponse {
             publish_key: publish_key.token,
@@ -287,6 +314,7 @@ impl<'a> RoomPublishKeyIssuer<'a> {
                 CorePublishKeyType::Permanent => PublishKeyType::Permanent as i32,
             },
             whip_url,
+            srt_url,
         })
     }
 }
@@ -544,8 +572,8 @@ impl ClientApiImpl {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_publish_rtmp_url, build_publish_whip_url, build_room_streams_request,
-        build_room_streams_response, ensure_room_accepts_live_publish,
+        build_publish_rtmp_url, build_publish_srt_url, build_publish_whip_url,
+        build_room_streams_request, build_room_streams_response, ensure_room_accepts_live_publish,
         filter_usable_stream_media_ids, publish_key_options,
     };
     use crate::impls::ApiError;
@@ -743,6 +771,81 @@ mod tests {
             url,
             "https://live.example.com/api/playback-providers/room_AbC123/rtmp/med_XyZ789/whip"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn srt_publish_url_is_absent_while_srt_is_off() -> TestResult {
+        let url = build_publish_srt_url(
+            &crate::ApiRuntimeSettings::default(),
+            "room_AbC123",
+            "med_XyZ789",
+            "key.token",
+        );
+        assert_eq!(url, None);
+        Ok(())
+    }
+
+    #[test]
+    fn srt_publish_url_states_the_key_in_the_access_control_form() -> TestResult {
+        let mut runtime_settings = crate::ApiRuntimeSettings::default();
+        runtime_settings.livestream.srt.enabled = true;
+        runtime_settings.livestream.srt.port = 9000;
+
+        let url =
+            build_publish_srt_url(&runtime_settings, "room_AbC123", "med_XyZ789", "key.token");
+
+        assert_eq!(
+            url,
+            Some(
+                "srt://127.0.0.1:9000?streamid=#!::r=room_AbC123/med_XyZ789,m=publish,s=key.token"
+                    .to_string()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn srt_publish_url_follows_the_public_hosts() -> TestResult {
+        let mut runtime_settings = crate::ApiRuntimeSettings::default();
+        runtime_settings.livestream.srt.enabled = true;
+        runtime_settings.livestream.srt.port = 9001;
+        runtime_settings.livestream.public_rtmp_host = "live.internal".to_string();
+        let url = |settings: &crate::ApiRuntimeSettings| {
+            build_publish_srt_url(settings, "room_AbC123", "med_XyZ789", "key.token")
+        };
+
+        // Without a host of its own, SRT goes by the public RTMP host.
+        assert_eq!(
+            url(&runtime_settings),
+            Some(
+                "srt://live.internal:9001?streamid=#!::r=room_AbC123/med_XyZ789,m=publish,s=key.token"
+                    .to_string()
+            )
+        );
+
+        runtime_settings.livestream.srt.public_host = "srt.example.com".to_string();
+        assert_eq!(
+            url(&runtime_settings),
+            Some(
+                "srt://srt.example.com:9001?streamid=#!::r=room_AbC123/med_XyZ789,m=publish,s=key.token"
+                    .to_string()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn srt_publish_url_brackets_an_ipv6_address() -> TestResult {
+        let mut runtime_settings = crate::ApiRuntimeSettings::default();
+        runtime_settings.livestream.srt.enabled = true;
+        runtime_settings.livestream.public_rtmp_host = "::1".to_string();
+
+        let url =
+            build_publish_srt_url(&runtime_settings, "room_AbC123", "med_XyZ789", "key.token")
+                .expect("the node takes SRT publishers");
+
+        assert!(url.starts_with("srt://[::1]:"), "{url}");
         Ok(())
     }
 

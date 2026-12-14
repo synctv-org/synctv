@@ -203,6 +203,9 @@ impl CleanupAuthority for LeaderCleanupAuthority {
 struct HubCycleTasks {
     rtmp_cancel_token: CancellationToken,
     rtmp_handle: Option<JoinHandle<()>>,
+    /// The SRT listener of the cycle, when SRT is on. It stops with the RTMP
+    /// server.
+    srt_handle: Option<JoinHandle<()>>,
     forwarder_handle: Option<JoinHandle<()>>,
 }
 
@@ -211,6 +214,7 @@ impl HubCycleTasks {
         Self {
             rtmp_cancel_token: CancellationToken::new(),
             rtmp_handle: None,
+            srt_handle: None,
             forwarder_handle: None,
         }
     }
@@ -219,11 +223,13 @@ impl HubCycleTasks {
         &mut self,
         rtmp_cancel_token: CancellationToken,
         rtmp_handle: JoinHandle<()>,
+        srt_handle: Option<JoinHandle<()>>,
         forwarder_handle: JoinHandle<()>,
     ) {
         self.shutdown().await;
         self.rtmp_cancel_token = rtmp_cancel_token;
         self.rtmp_handle = Some(rtmp_handle);
+        self.srt_handle = srt_handle;
         self.forwarder_handle = Some(forwarder_handle);
     }
 
@@ -232,6 +238,10 @@ impl HubCycleTasks {
         if let Some(handle) = self.rtmp_handle.take() {
             let mut handle = handle;
             abort_and_log_join("hub cycle RTMP server", &mut handle).await;
+        }
+        if let Some(handle) = self.srt_handle.take() {
+            let mut handle = handle;
+            abort_and_log_join("hub cycle SRT server", &mut handle).await;
         }
         if let Some(handle) = self.forwarder_handle.take() {
             let mut handle = handle;
@@ -266,6 +276,24 @@ impl HubCycleTasks {
             }
         }
 
+        if let Some(mut handle) = self.srt_handle.take() {
+            let _abort_on_drop = AbortOnDrop::new(&handle);
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    warn!(error = %error, "SRT server exited with an error during shutdown");
+                    graceful = false;
+                }
+                Err(_) => {
+                    warn!("SRT server exceeded the livestream shutdown budget; aborting");
+                    handle.abort();
+                    let _ = handle.await;
+                    graceful = false;
+                }
+            }
+        }
+
         if let Some(mut handle) = self.forwarder_handle.take() {
             let _abort_on_drop = AbortOnDrop::new(&handle);
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -292,6 +320,9 @@ impl Drop for HubCycleTasks {
     fn drop(&mut self) {
         self.rtmp_cancel_token.cancel();
         if let Some(handle) = &self.rtmp_handle {
+            handle.abort();
+        }
+        if let Some(handle) = &self.srt_handle {
             handle.abort();
         }
         if let Some(handle) = &self.forwarder_handle {
@@ -335,6 +366,9 @@ pub struct LivestreamConfig {
     pub ssrf_guard: SsrfGuard,
     /// WHIP/WHEP peer and session limits.
     pub webrtc_session: WebRtcSessionConfig,
+    /// The SRT listener, which takes publishers on one UDP socket. `None`
+    /// keeps SRT off.
+    pub srt: Option<synctv_xiu::srt::config::SrtConfig>,
     /// Live transcode settings (quality rungs), disabled by default.
     pub transcode: crate::livestream::transcode::TranscodeConfig,
 }
@@ -769,6 +803,8 @@ pub struct LivestreamServer {
     hls_cleanup_leader: Arc<dyn LeaderCheck>,
     /// Pre-bound RTMP listener for early port conflict detection.
     rtmp_listener: Option<tokio::net::TcpListener>,
+    /// Pre-bound SRT socket for early port conflict detection.
+    srt_socket: Option<tokio::net::UdpSocket>,
     /// Shared flag to reject publications during StreamHub restart.
     /// Created early so it can be shared with auth callback before start().
     is_restarting_flag: Arc<AtomicBool>,
@@ -791,6 +827,7 @@ impl LivestreamServer {
             auth: None,
             hls_cleanup_leader: Arc::new(synctv_core::service::AlwaysLeader),
             rtmp_listener: None,
+            srt_socket: None,
             is_restarting_flag: Arc::new(AtomicBool::new(false)),
             lifecycle_tx: None,
             publisher_control,
@@ -803,6 +840,14 @@ impl LivestreamServer {
     #[must_use]
     pub fn with_rtmp_listener(mut self, listener: tokio::net::TcpListener) -> Self {
         self.rtmp_listener = Some(listener);
+        self
+    }
+
+    /// Use a pre-bound UDP socket for SRT instead of binding internally.
+    /// This allows early port conflict detection before spawning the server.
+    #[must_use]
+    pub fn with_srt_socket(mut self, socket: Option<tokio::net::UdpSocket>) -> Self {
+        self.srt_socket = socket;
         self
     }
 
@@ -1032,6 +1077,9 @@ impl LivestreamServer {
         let external_publish_manager_for_hub = Arc::clone(&external_publish_manager);
         // Pre-bound listener for first cycle (enables early port conflict detection)
         let rtmp_listener = self.rtmp_listener;
+        let srt_config = self.config.srt.clone();
+        let srt_gop_cache_size = self.config.gop_cache_size;
+        let srt_socket = self.srt_socket;
         let hub_cycle_tasks = Arc::new(tokio::sync::Mutex::new(HubCycleTasks::new()));
         let hub_cycle_tasks_for_hub = Arc::clone(&hub_cycle_tasks);
         #[cfg(test)]
@@ -1049,6 +1097,7 @@ impl LivestreamServer {
             let mut restart_count: u32 = 0;
             // Pre-bound listener for first cycle only (enables early port conflict detection)
             let mut first_cycle_listener = rtmp_listener;
+            let mut first_cycle_srt_socket = srt_socket;
 
             loop {
                 // Subscribe to the hub's internal broadcast and forward to the
@@ -1112,7 +1161,7 @@ impl LivestreamServer {
                     rtmp_auth.clone(),
                     per_stream_max_bytes,
                 )
-                .with_callbacks(stream_callbacks)
+                .with_callbacks(stream_callbacks.clone())
                 .with_cancellation_token(&rtmp_session_token.clone());
 
                 // Use pre-bound listener on first cycle for early port conflict detection.
@@ -1126,10 +1175,37 @@ impl LivestreamServer {
                         error!("RTMP server error: {}", e);
                     }
                 });
+
+                // The SRT listener takes publishers through the same
+                // authenticator and stops with the RTMP server of the cycle.
+                let srt_handle = srt_config.clone().map(|config| {
+                    let mut server = synctv_xiu::srt::server::SrtServer::new(
+                        config,
+                        rtmp_event_sender.clone(),
+                        srt_gop_cache_size,
+                        rtmp_auth.clone(),
+                        per_stream_max_bytes,
+                    )
+                    .with_callbacks(stream_callbacks.clone())
+                    .with_cancellation_token(&rtmp_session_token);
+                    if let Some(socket) = first_cycle_srt_socket.take() {
+                        server = server.with_socket(socket);
+                    }
+                    tokio::spawn(async move {
+                        if let Err(e) = server.run().await {
+                            error!("SRT server error: {}", e);
+                        }
+                    })
+                });
                 hub_cycle_tasks_for_hub
                     .lock()
                     .await
-                    .replace(rtmp_session_token.clone(), rtmp_handle, forwarder_handle)
+                    .replace(
+                        rtmp_session_token.clone(),
+                        rtmp_handle,
+                        srt_handle,
+                        forwarder_handle,
+                    )
                     .await;
 
                 info!("Starting StreamHub event loop...");
@@ -1498,6 +1574,7 @@ mod tests {
             hls_s3: HlsS3Options::default(),
             ssrf_guard: SsrfGuard::strict_policy(),
             webrtc_session: WebRtcSessionConfig::default(),
+            srt: None,
             transcode: crate::livestream::transcode::TranscodeConfig::default(),
         }
     }

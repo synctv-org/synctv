@@ -659,6 +659,11 @@ pub fn api_runtime_settings(config: &AppConfig) -> ApiRuntimeSettings {
                 .livestream
                 .flv_max_connection_duration_seconds,
             flv_write_timeout_seconds: config.livestream.flv_write_timeout_seconds,
+            srt: synctv_api::SrtRuntimeSettings {
+                enabled: config.livestream.srt.enabled,
+                port: config.livestream.srt.port,
+                public_host: config.livestream.srt.public_host.clone(),
+            },
         },
         webrtc: WebRtcRuntimeSettings {
             filter_private_ice_candidates: config.webrtc.filter_private_ice_candidates,

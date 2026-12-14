@@ -37,8 +37,8 @@ use webrtc::{
     },
     peer_connection::{
         PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
-        RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
-        RTCSessionDescription,
+        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
+        RTCPeerConnectionState, RTCSessionDescription,
     },
 };
 
@@ -166,6 +166,8 @@ pub struct PeerSession {
     pub answer_sdp: String,
     peer_connection: Arc<dyn PeerConnection>,
     cancel_token: CancellationToken,
+    ssrf_guard: SsrfGuard,
+    remote_ice: Option<IceCredentials>,
 }
 
 pub struct WhepClientSession {
@@ -247,6 +249,25 @@ impl PeerSession {
         self.cancel_token.clone()
     }
 
+    /// Adds the ICE candidates of a trickle ICE SDP fragment (RFC 8840) to the session.
+    /// Returns `false` when the fragment restarts ICE, which the session does not support.
+    pub async fn add_ice_candidates(&self, fragment: &str) -> Result<bool, WebRtcError> {
+        let trickle = parse_trickle_ice_fragment(fragment, &self.ssrf_guard)?;
+        if trickle.restarts_ice(self.remote_ice.as_ref()) {
+            return Ok(false);
+        }
+        for candidate in trickle.candidates {
+            self.peer_connection
+                .add_ice_candidate(RTCIceCandidateInit {
+                    candidate,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| WebRtcError::InvalidSdp(error.to_string()))?;
+        }
+        Ok(true)
+    }
+
     pub async fn close(&self) -> Result<(), WebRtcError> {
         self.cancel_token.cancel();
         self.peer_connection
@@ -266,6 +287,83 @@ fn validate_sdp(sdp: &str, max_sdp_bytes: usize) -> Result<(), WebRtcError> {
         });
     }
     Ok(())
+}
+
+/// The ICE credentials a remote description states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IceCredentials {
+    username_fragment: String,
+    password: String,
+}
+
+/// The ICE credentials of the first media description that states both.
+fn ice_credentials(session: &SessionDescription) -> Option<IceCredentials> {
+    let attributes = session
+        .media_descriptions
+        .iter()
+        .flat_map(|media| &media.attributes)
+        .collect::<Vec<_>>();
+    let value = |name: &str| {
+        attributes
+            .iter()
+            .find(|attribute| attribute.key == name)
+            .and_then(|attribute| attribute.value.clone())
+    };
+    Some(IceCredentials {
+        username_fragment: value("ice-ufrag")?,
+        password: value("ice-pwd")?,
+    })
+}
+
+/// The content of a trickle ICE SDP fragment (RFC 8840).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TrickleIceFragment {
+    /// The `candidate` attributes, as SDP states them.
+    candidates: Vec<String>,
+    username_fragment: Option<String>,
+    password: Option<String>,
+}
+
+impl TrickleIceFragment {
+    /// Whether the fragment changes a credential of the remote, which restarts ICE.
+    fn restarts_ice(&self, remote: Option<&IceCredentials>) -> bool {
+        let Some(remote) = remote else {
+            return false;
+        };
+        self.username_fragment
+            .as_ref()
+            .is_some_and(|username_fragment| username_fragment != &remote.username_fragment)
+            || self
+                .password
+                .as_ref()
+                .is_some_and(|password| password != &remote.password)
+    }
+}
+
+/// Parses a trickle ICE SDP fragment. A candidate the SSRF policy keeps out of an offer
+/// is left out here too; a malformed one is an error.
+fn parse_trickle_ice_fragment(
+    fragment: &str,
+    ssrf_guard: &SsrfGuard,
+) -> Result<TrickleIceFragment, WebRtcError> {
+    let mut trickle = TrickleIceFragment::default();
+    for line in fragment.lines() {
+        let Some(attribute) = line.trim().strip_prefix("a=") else {
+            continue;
+        };
+        let (key, value) = attribute.split_once(':').unwrap_or((attribute, ""));
+        match key {
+            "candidate" => {
+                if candidate_target_allowed(value, ssrf_guard)? {
+                    trickle.candidates.push(format!("candidate:{value}"));
+                }
+            }
+            "ice-ufrag" => trickle.username_fragment = Some(value.to_owned()),
+            "ice-pwd" => trickle.password = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    Ok(trickle)
 }
 
 fn candidate_target_allowed(candidate: &str, ssrf_guard: &SsrfGuard) -> Result<bool, WebRtcError> {
@@ -994,6 +1092,8 @@ pub async fn create_whip_session(
         answer_sdp,
         peer_connection: peer.connection,
         cancel_token,
+        ssrf_guard: config.ssrf_guard.clone(),
+        remote_ice: ice_credentials(&offer),
     })
 }
 
@@ -1086,7 +1186,8 @@ pub async fn create_whep_session(
     packet_receiver: PacketDataReceiver,
     config: &WebRtcConfig,
 ) -> Result<PeerSession, WebRtcError> {
-    let offer_sdp = validate_offer(offer_sdp, config)?.to_string();
+    let offer = validate_offer(offer_sdp, config)?;
+    let offer_sdp = offer.to_string();
     let cancel_token = CancellationToken::new();
     let peer = Box::pin(create_peer_connection(
         config,
@@ -1138,6 +1239,8 @@ pub async fn create_whep_session(
         answer_sdp,
         peer_connection: peer.connection,
         cancel_token,
+        ssrf_guard: config.ssrf_guard.clone(),
+        remote_ice: ice_credentials(&offer),
     })
 }
 
@@ -1899,6 +2002,169 @@ a=rtpmap:111 opus/48000/2\r\n";
             Some("0"),
             "the video section stays open: {answer:#?}"
         );
+
+        whip.close().await?;
+        publisher.connection.close().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn trickle_fragment_keeps_the_candidates_the_offer_policy_allows() {
+        let public = "1 1 udp 2122260223 1.2.3.4 51711 typ host";
+        let private = "1 1 udp 2122260223 192.168.1.7 51711 typ host";
+        let fragment = format!(
+            "a=ice-ufrag:c7a3\r\na=mid:0\r\na=candidate:{public}\r\na=candidate:{private}\r\na=end-of-candidates\r\n"
+        );
+
+        let strict = parse_trickle_ice_fragment(&fragment, &SsrfGuard::strict_policy())
+            .expect("the fragment is well-formed");
+        assert_eq!(strict.candidates, [format!("candidate:{public}")]);
+        assert_eq!(strict.username_fragment.as_deref(), Some("c7a3"));
+
+        let open = parse_trickle_ice_fragment(&fragment, &SsrfGuard::disabled())
+            .expect("the fragment is well-formed");
+        assert_eq!(
+            open.candidates,
+            [
+                format!("candidate:{public}"),
+                format!("candidate:{private}")
+            ]
+        );
+    }
+
+    #[test]
+    fn trickle_fragment_with_a_malformed_candidate_is_rejected() {
+        for fragment in [
+            "a=candidate:1 1 udp 2122260223 192.0.2.1 typ host\r\n",
+            "a=candidate:1 1 udp 2122260223 192.0.2.1 port typ host\r\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_trickle_ice_fragment(fragment, &SsrfGuard::disabled()),
+                    Err(WebRtcError::InvalidSdp(_))
+                ),
+                "{fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trickle_fragment_restarts_ice_only_with_new_credentials() {
+        let remote = IceCredentials {
+            username_fragment: String::from("c7a3"),
+            password: String::from("secret"),
+        };
+        let restated = TrickleIceFragment {
+            username_fragment: Some(String::from("c7a3")),
+            ..Default::default()
+        };
+        assert!(!restated.restarts_ice(Some(&remote)));
+        assert!(!TrickleIceFragment::default().restarts_ice(Some(&remote)));
+
+        let restarted = TrickleIceFragment {
+            username_fragment: Some(String::from("9f2e")),
+            password: Some(String::from("other")),
+            ..Default::default()
+        };
+        assert!(restarted.restarts_ice(Some(&remote)));
+        assert!(!restarted.restarts_ice(None));
+    }
+
+    #[tokio::test]
+    async fn whip_session_connects_from_trickled_ice_candidates() -> Result<()> {
+        let config = WebRtcConfig {
+            ice_gathering_timeout: Duration::from_secs(5),
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (publisher, track, ssrc, payload_type, gathered) =
+            video_publisher_offer(&config).await?;
+
+        // A publisher that sends its offer before it has gathered any candidate.
+        let candidates = gathered
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=candidate:"))
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let offer = gathered
+            .lines()
+            .filter(|line| !line.starts_with("a=candidate:"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        assert!(!candidates.is_empty());
+        let (frame_sender, mut frame_receiver) = mpsc::channel(256);
+        let (packet_sender, _packet_receiver) = mpsc::channel(16);
+        let whip = create_whip_session(
+            &offer,
+            FrameDataSender::bounded(frame_sender),
+            packet_sender,
+            RtmpStreamMode::Default,
+            &config,
+        )
+        .await?;
+        publisher
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whip.answer_sdp.clone())?)
+            .await?;
+
+        for candidate in &candidates {
+            assert!(
+                whip.add_ice_candidates(&format!("a=candidate:{candidate}\r\n"))
+                    .await?,
+                "{candidate}"
+            );
+        }
+        assert!(whip.add_ice_candidates("a=end-of-candidates\r\n").await?);
+        // The candidate reaches the ICE agent, which rejects one it cannot read.
+        assert!(matches!(
+            whip.add_ice_candidates("a=candidate:1 1 bogus 2122260223 127.0.0.1 9 typ host\r\n")
+                .await,
+            Err(WebRtcError::InvalidSdp(_))
+        ));
+        // An ICE restart is not supported.
+        assert!(
+            !whip
+                .add_ice_candidates(
+                    "a=ice-ufrag:9f2e\r\na=ice-pwd:other\r\na=candidate:1 1 udp 2122260223 127.0.0.1 9 typ host\r\n"
+                )
+                .await?
+        );
+
+        wait_for_connected(&publisher, Duration::from_secs(5)).await?;
+        // The samples are repeated until one arrives: the session may still be completing its
+        // handshake when the publisher starts sending.
+        let keyframe = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for payload in [
+                    Bytes::from_static(&[0x67, 0x42, 0x00, 0x1f, 0xe5]),
+                    Bytes::from_static(&[0x68, 0xce, 0x06, 0xe2]),
+                    Bytes::from_static(&[0x65, 0x88, 0x84, 0x21]),
+                ] {
+                    track
+                        .write_sample(
+                            ssrc,
+                            payload_type,
+                            &Sample {
+                                data: payload,
+                                duration: Duration::from_millis(33),
+                                ..Sample::new(Instant::now())
+                            },
+                            &[],
+                        )
+                        .await?;
+                }
+                if let Ok(Some(frame)) =
+                    tokio::time::timeout(Duration::from_millis(100), frame_receiver.recv()).await
+                    && let FrameData::Video { data, .. } = frame
+                    && data.get(1).copied() == Some(avc_packet_type::AVC_NALU)
+                {
+                    return Ok::<Bytes, anyhow::Error>(data);
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the video frame"))??;
+        assert_eq!(&keyframe[..5], &[0x17, 1, 0, 0, 0]);
 
         whip.close().await?;
         publisher.connection.close().await?;

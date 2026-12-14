@@ -652,9 +652,9 @@ mod tests {
     use super::*;
     use crate::grpc::StreamRelayServiceImpl;
     use crate::grpc::proto::{
-        DeleteWebRtcSessionRequest, DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest,
-        GetHlsPlaylistResponse, GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest,
-        RtmpPacket, RtpPacket,
+        AddWebRtcIceCandidatesRequest, AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionRequest,
+        DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
+        GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
         stream_relay_service_server::{StreamRelayService, StreamRelayServiceServer},
     };
     use crate::relay::TestStreamRegistry;
@@ -736,6 +736,13 @@ mod tests {
             &self,
             _request: Request<DeleteWebRtcSessionRequest>,
         ) -> Result<Response<DeleteWebRtcSessionResponse>, Status> {
+            Err(Status::unimplemented("WebRTC is outside this relay test"))
+        }
+
+        async fn add_web_rtc_ice_candidates(
+            &self,
+            _request: Request<AddWebRtcIceCandidatesRequest>,
+        ) -> Result<Response<AddWebRtcIceCandidatesResponse>, Status> {
             Err(Status::unimplemented("WebRTC is outside this relay test"))
         }
     }

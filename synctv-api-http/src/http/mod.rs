@@ -901,6 +901,10 @@ fn register_livestream_webrtc_routes() -> Router<AppState> {
             axum::routing::delete(livestream_webrtc::delete_whip_session),
         )
         .route(
+            "/api/playback-providers/{roomId}/rtmp/{mediaId}/whip/{sessionId}",
+            axum::routing::patch(livestream_webrtc::patch_whip_session),
+        )
+        .route(
             "/api/playback-providers/{roomId}/live/{mediaId}/whep",
             post(livestream_webrtc::create_live_whep_session),
         )
@@ -909,12 +913,20 @@ fn register_livestream_webrtc_routes() -> Router<AppState> {
             axum::routing::delete(livestream_webrtc::delete_live_whep_session),
         )
         .route(
+            "/api/playback-providers/{roomId}/live/{mediaId}/whep/{sessionId}",
+            axum::routing::patch(livestream_webrtc::patch_live_whep_session),
+        )
+        .route(
             "/api/playback-providers/{roomId}/live-proxy/{mediaId}/whep",
             post(livestream_webrtc::create_live_proxy_whep_session),
         )
         .route(
             "/api/playback-providers/{roomId}/live-proxy/{mediaId}/whep/{sessionId}",
             axum::routing::delete(livestream_webrtc::delete_live_proxy_whep_session),
+        )
+        .route(
+            "/api/playback-providers/{roomId}/live-proxy/{mediaId}/whep/{sessionId}",
+            axum::routing::patch(livestream_webrtc::patch_live_proxy_whep_session),
         )
 }
 
@@ -1816,6 +1828,7 @@ fn build_cors_layer(
                 axum::http::header::ACCEPT,
                 axum::http::header::CONTENT_RANGE,
                 axum::http::header::RANGE,
+                axum::http::header::IF_MATCH,
                 axum::http::HeaderName::from_static("x-request-id"),
                 axum::http::HeaderName::from_static(synctv_core::service::FILE_UPLOAD_TOKEN_HEADER),
                 axum::http::HeaderName::from_static("traceparent"),
@@ -1824,6 +1837,7 @@ fn build_cors_layer(
             .expose_headers([
                 axum::http::HeaderName::from_static("x-request-id"),
                 axum::http::header::LOCATION,
+                axum::http::header::ETAG,
                 axum::http::header::ACCEPT_RANGES,
                 axum::http::header::CONTENT_RANGE,
                 axum::http::HeaderName::from_static("x-synctv-content-manifest-sha256"),

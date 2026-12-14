@@ -44,6 +44,17 @@ pub struct WebRtcAnswer {
     pub answer_sdp: String,
 }
 
+/// What became of the ICE candidates a client sent for its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceCandidateOutcome {
+    /// The candidates were added to the peer connection.
+    Added,
+    /// No session of the client exists.
+    UnknownSession,
+    /// The candidates restart ICE, which sessions do not support.
+    RestartUnsupported,
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRtcSessionConfig {
     pub enabled: bool,
@@ -744,16 +755,17 @@ impl WebRtcSessionManager {
         Ok(true)
     }
 
-    pub async fn delete_whip_session(
+    /// The WHIP session a client addresses, when its stream and publish key match.
+    fn whip_session(
         &self,
         session_id: &str,
         room_id: &str,
         media_id: &str,
         token: &str,
-    ) -> Result<bool, StreamError> {
+    ) -> Result<Option<(Uuid, Arc<ManagedSession>)>, StreamError> {
         let session_id = Self::parse_session_id(session_id)?;
         let Some(session) = self.session(session_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let SessionKind::Whip {
             room_id: session_room_id,
@@ -762,10 +774,10 @@ impl WebRtcSessionManager {
             ..
         } = &session.kind
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if session_room_id != room_id || session_media_id != media_id {
-            return Ok(false);
+            return Ok(None);
         }
         let supplied_auth_query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("token", token)
@@ -775,6 +787,46 @@ impl WebRtcSessionManager {
                 "WHIP session credentials do not match".to_string(),
             ));
         }
+        Ok(Some((session_id, session)))
+    }
+
+    /// The WHEP session a client addresses, when its stream matches.
+    fn whep_session(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+    ) -> Result<Option<(Uuid, Arc<ManagedSession>)>, StreamError> {
+        let session_id = Self::parse_session_id(session_id)?;
+        let Some(session) = self.session(session_id) else {
+            return Ok(None);
+        };
+        let SessionKind::Whep {
+            room_id: session_room_id,
+            media_id: session_media_id,
+            ..
+        } = &session.kind
+        else {
+            return Ok(None);
+        };
+        if session_room_id != room_id || session_media_id != media_id {
+            return Ok(None);
+        }
+        Ok(Some((session_id, session)))
+    }
+
+    pub async fn delete_whip_session(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        token: &str,
+    ) -> Result<bool, StreamError> {
+        let Some((session_id, session)) =
+            self.whip_session(session_id, room_id, media_id, token)?
+        else {
+            return Ok(false);
+        };
         self.remove_session(session_id, &session).await
     }
 
@@ -784,22 +836,58 @@ impl WebRtcSessionManager {
         room_id: &str,
         media_id: &str,
     ) -> Result<bool, StreamError> {
-        let session_id = Self::parse_session_id(session_id)?;
-        let Some(session) = self.session(session_id) else {
+        let Some((session_id, session)) = self.whep_session(session_id, room_id, media_id)? else {
             return Ok(false);
         };
-        let SessionKind::Whep {
-            room_id: session_room_id,
-            media_id: session_media_id,
-            ..
-        } = &session.kind
-        else {
-            return Ok(false);
-        };
-        if session_room_id != room_id || session_media_id != media_id {
-            return Ok(false);
-        }
         self.remove_session(session_id, &session).await
+    }
+
+    pub async fn add_whip_ice_candidates(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        token: &str,
+        fragment: &str,
+    ) -> Result<IceCandidateOutcome, StreamError> {
+        let Some((_, session)) = self.whip_session(session_id, room_id, media_id, token)? else {
+            return Ok(IceCandidateOutcome::UnknownSession);
+        };
+        Self::add_ice_candidates(&session, fragment).await
+    }
+
+    pub async fn add_whep_ice_candidates(
+        &self,
+        session_id: &str,
+        room_id: &str,
+        media_id: &str,
+        fragment: &str,
+    ) -> Result<IceCandidateOutcome, StreamError> {
+        let Some((_, session)) = self.whep_session(session_id, room_id, media_id)? else {
+            return Ok(IceCandidateOutcome::UnknownSession);
+        };
+        Self::add_ice_candidates(&session, fragment).await
+    }
+
+    async fn add_ice_candidates(
+        session: &ManagedSession,
+        fragment: &str,
+    ) -> Result<IceCandidateOutcome, StreamError> {
+        // A session whose peer is closing is on its way out of the registry; answer as if it
+        // were gone instead of failing on the closed peer connection.
+        if session.peer.cancellation_token().is_cancelled() {
+            return Ok(IceCandidateOutcome::UnknownSession);
+        }
+        let added = session
+            .peer
+            .add_ice_candidates(fragment)
+            .await
+            .map_err(|error| Self::map_peer_error(&error))?;
+        Ok(if added {
+            IceCandidateOutcome::Added
+        } else {
+            IceCandidateOutcome::RestartUnsupported
+        })
     }
 
     pub async fn shutdown(&self) {
@@ -945,5 +1033,166 @@ mod tests {
             .await
             .expect_err("invalid publish key should fail authentication");
         assert!(matches!(error, StreamError::Authentication(_)));
+    }
+
+    /// A WHIP offer that was sent before any candidate had been gathered.
+    const TRICKLE_WHIP_OFFER: &str = "v=0\r\n\
+o=- 1 1 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:8zhY\r\n\
+a=ice-pwd:Sdf0rdqGqZU9Nkz9H8DsTJE\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=sendonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n";
+
+    struct AcceptingAuth;
+
+    #[async_trait::async_trait]
+    impl AuthCallback for AcceptingAuth {
+        async fn on_publish(
+            &self,
+            _generation_id: Uuid,
+            _app_name: &str,
+            _stream_name: &str,
+            _query: Option<&str>,
+        ) -> Result<
+            Option<synctv_xiu::rtmp::auth::AuthPublishRewrite>,
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            Ok(None)
+        }
+
+        async fn on_play(
+            &self,
+            _app_name: &str,
+            _stream_name: &str,
+            _query: Option<&str>,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+
+    /// Answers the publishes the manager sends, in place of a stream hub.
+    async fn accept_publishes(mut events: tokio::sync::mpsc::Receiver<StreamHubEvent>) {
+        // The receivers stay alive, or the hub side of each channel would read as closed.
+        let mut receivers = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let StreamHubEvent::Publish { result_sender, .. } = event {
+                let (frames, frame_receiver) = tokio::sync::mpsc::channel(16);
+                let (packets, packet_receiver) = tokio::sync::mpsc::channel(16);
+                receivers.push((frame_receiver, packet_receiver));
+                let _ = result_sender.send(Ok((
+                    Some(synctv_xiu::streamhub::define::FrameDataSender::bounded(
+                        frames,
+                    )),
+                    Some(packets),
+                    None,
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn whip_session_takes_trickled_candidates_until_it_is_deleted() {
+        let (event_sender, events) = tokio::sync::mpsc::channel(16);
+        let manager = WebRtcSessionManager::new(
+            event_sender,
+            Some(Arc::new(AcceptingAuth)),
+            WebRtcSessionConfig::default(),
+        );
+        let hub = tokio::spawn(accept_publishes(events));
+        let answer = manager
+            .publish_whip(
+                "room",
+                "media",
+                "secret",
+                TRICKLE_WHIP_OFFER,
+                "192.0.2.1:1000",
+            )
+            .await
+            .expect("the offer is answered");
+        let session = answer.session_id.as_str();
+
+        // The fragment of RFC 9725 section 4.3.2.
+        let fragment = "a=candidate:1387637174 1 udp 2122260223 192.0.2.1 61764 typ host generation 0 ufrag 8zhY network-id 1\r\n\
+a=end-of-candidates\r\n";
+        assert_eq!(
+            manager
+                .add_whip_ice_candidates(session, "room", "media", "secret", fragment)
+                .await
+                .expect("candidates are added"),
+            IceCandidateOutcome::Added
+        );
+        assert_eq!(
+            manager
+                .add_whip_ice_candidates(
+                    session,
+                    "room",
+                    "media",
+                    "secret",
+                    "a=ice-ufrag:9f2e\r\na=ice-pwd:other\r\n",
+                )
+                .await
+                .expect("a restart request is answered"),
+            IceCandidateOutcome::RestartUnsupported
+        );
+        assert!(matches!(
+            manager
+                .add_whip_ice_candidates(
+                    session,
+                    "room",
+                    "media",
+                    "secret",
+                    "a=candidate:short\r\n"
+                )
+                .await,
+            Err(StreamError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            manager
+                .add_whip_ice_candidates(session, "room", "media", "another-key", fragment)
+                .await,
+            Err(StreamError::Authentication(_))
+        ));
+
+        let unknown = IceCandidateOutcome::UnknownSession;
+        assert_eq!(
+            manager
+                .add_whip_ice_candidates(session, "room", "another-media", "secret", fragment)
+                .await
+                .expect("a session of another stream is not addressed"),
+            unknown
+        );
+        assert_eq!(
+            manager
+                .add_whep_ice_candidates(session, "room", "media", fragment)
+                .await
+                .expect("a WHIP session is not a WHEP session"),
+            unknown
+        );
+
+        assert!(
+            manager
+                .delete_whip_session(session, "room", "media", "secret")
+                .await
+                .expect("the session is deleted")
+        );
+        assert_eq!(
+            manager
+                .add_whip_ice_candidates(session, "room", "media", "secret", fragment)
+                .await
+                .expect("a deleted session is not addressed"),
+            unknown
+        );
+        hub.abort();
     }
 }

@@ -1,15 +1,17 @@
 use std::time::Duration;
 
-use tonic::{Request, codec::CompressionEncoding, metadata::MetadataValue};
+use tonic::{Request, codec::CompressionEncoding, metadata::MetadataValue, transport::Channel};
 
 use super::{
     connection_pool::GrpcConnectionPool,
     proto::{
-        DeleteWebRtcSessionRequest, WebRtcSessionKind as ProtoWebRtcSessionKind,
+        AddWebRtcIceCandidatesRequest, DeleteWebRtcSessionRequest,
+        WebRtcSessionKind as ProtoWebRtcSessionKind,
         stream_relay_service_client::StreamRelayServiceClient,
     },
 };
 use crate::{
+    IceCandidateOutcome,
     error::{StreamError, StreamResult},
     relay::{WebRtcSessionKind, WebRtcSessionOwner},
     util::{
@@ -97,12 +99,16 @@ impl WebRtcSessionRouter {
         }
     }
 
-    pub(crate) async fn delete_session(
+    /// A checked client for the node that owns a WebRTC session, with the cluster
+    /// secret its requests carry.
+    async fn session_owner(
         &self,
         session_id: &str,
         owner: &WebRtcSessionOwner,
-        publish_token: Option<&str>,
-    ) -> StreamResult<bool> {
+    ) -> StreamResult<(
+        StreamRelayServiceClient<Channel>,
+        MetadataValue<tonic::metadata::Ascii>,
+    )> {
         validate_stream_generation_id(session_id)
             .map_err(|error| StreamError::InvalidInput(error.to_string()))?;
         validate_stream_ids(&owner.room_id, &owner.media_id)
@@ -127,22 +133,35 @@ impl WebRtcSessionRouter {
         let client = StreamRelayServiceClient::new(channel)
             .max_decoding_message_size(self.grpc_max_message_size_bytes)
             .max_encoding_message_size(self.grpc_max_message_size_bytes);
-        let mut client = if self.grpc_compression_enabled {
+        let client = if self.grpc_compression_enabled {
             client
                 .accept_compressed(CompressionEncoding::Gzip)
                 .send_compressed(CompressionEncoding::Gzip)
         } else {
             client
         };
-        let kind = match owner.kind {
+        Ok((client, cluster_secret))
+    }
+
+    const fn session_kind(owner: &WebRtcSessionOwner) -> ProtoWebRtcSessionKind {
+        match owner.kind {
             WebRtcSessionKind::Whip => ProtoWebRtcSessionKind::Whip,
             WebRtcSessionKind::Whep => ProtoWebRtcSessionKind::Whep,
-        };
+        }
+    }
+
+    pub(crate) async fn delete_session(
+        &self,
+        session_id: &str,
+        owner: &WebRtcSessionOwner,
+        publish_token: Option<&str>,
+    ) -> StreamResult<bool> {
+        let (mut client, cluster_secret) = self.session_owner(session_id, owner).await?;
         let mut request = Request::new(DeleteWebRtcSessionRequest {
             session_id: session_id.to_string(),
             room_id: owner.room_id.clone(),
             media_id: owner.media_id.clone(),
-            kind: kind as i32,
+            kind: Self::session_kind(owner) as i32,
             publish_token: publish_token.unwrap_or_default().to_string(),
         });
         request
@@ -167,6 +186,54 @@ impl WebRtcSessionRouter {
             }
         }
     }
+
+    pub(crate) async fn add_ice_candidates(
+        &self,
+        session_id: &str,
+        owner: &WebRtcSessionOwner,
+        publish_token: Option<&str>,
+        fragment: &str,
+    ) -> StreamResult<IceCandidateOutcome> {
+        let (mut client, cluster_secret) = self.session_owner(session_id, owner).await?;
+        let mut request = Request::new(AddWebRtcIceCandidatesRequest {
+            session_id: session_id.to_string(),
+            room_id: owner.room_id.clone(),
+            media_id: owner.media_id.clone(),
+            kind: Self::session_kind(owner) as i32,
+            publish_token: publish_token.unwrap_or_default().to_string(),
+            sdp_fragment: fragment.to_string(),
+        });
+        request
+            .metadata_mut()
+            .insert("x-cluster-secret", cluster_secret);
+
+        let result = tokio::time::timeout(
+            Self::REQUEST_TIMEOUT,
+            client.add_web_rtc_ice_candidates(request),
+        )
+        .await
+        .map_err(|_| {
+            StreamError::ConnectionFailed(
+                "timed out adding ICE candidates to the remote WebRTC session".to_string(),
+            )
+        })?;
+        match result {
+            Ok(response) => {
+                let response = response.into_inner();
+                Ok(match (response.added, response.restart_requested) {
+                    (true, _) => IceCandidateOutcome::Added,
+                    (false, true) => IceCandidateOutcome::RestartUnsupported,
+                    (false, false) => IceCandidateOutcome::UnknownSession,
+                })
+            }
+            Err(status) => {
+                self.connection_pool
+                    .invalidate(&owner.cluster_address)
+                    .await;
+                Err(Self::map_remote_status(&status))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,8 +248,9 @@ mod tests {
 
     use super::*;
     use crate::grpc::proto::{
-        DeleteWebRtcSessionResponse, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
-        GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
+        AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionResponse, GetHlsPlaylistRequest,
+        GetHlsPlaylistResponse, GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest,
+        RtmpPacket, RtpPacket,
         stream_relay_service_server::{StreamRelayService, StreamRelayServiceServer},
     };
 
@@ -193,6 +261,7 @@ mod tests {
     #[derive(Clone)]
     struct RecordingRelayService {
         requests: tokio::sync::mpsc::UnboundedSender<DeleteWebRtcSessionRequest>,
+        candidates: tokio::sync::mpsc::UnboundedSender<AddWebRtcIceCandidatesRequest>,
         expected_secret: Arc<str>,
     }
 
@@ -252,6 +321,33 @@ mod tests {
                 .map_err(|_| Status::internal("request observer closed"))?;
             Ok(Response::new(DeleteWebRtcSessionResponse { deleted: true }))
         }
+
+        async fn add_web_rtc_ice_candidates(
+            &self,
+            request: Request<AddWebRtcIceCandidatesRequest>,
+        ) -> Result<Response<AddWebRtcIceCandidatesResponse>, Status> {
+            let supplied_secret = request
+                .metadata()
+                .get("x-cluster-secret")
+                .and_then(|value| value.to_str().ok());
+            if supplied_secret != Some(self.expected_secret.as_ref()) {
+                return Err(Status::unauthenticated("invalid cluster secret"));
+            }
+            let request = request.into_inner();
+            if request.publish_token == "denied" {
+                return Err(Status::unauthenticated(
+                    "WHIP session credentials do not match",
+                ));
+            }
+            let restart = request.sdp_fragment.starts_with("a=ice-ufrag:");
+            self.candidates
+                .send(request)
+                .map_err(|_| Status::internal("request observer closed"))?;
+            Ok(Response::new(AddWebRtcIceCandidatesResponse {
+                added: !restart,
+                restart_requested: restart,
+            }))
+        }
     }
 
     fn owner(address: String, kind: WebRtcSessionKind) -> WebRtcSessionOwner {
@@ -265,14 +361,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_forwards_whip_and_whep_deletes_with_cluster_auth() -> anyhow::Result<()> {
+    async fn router_forwards_webrtc_session_requests_with_cluster_auth() -> anyhow::Result<()> {
         const WHIP_SESSION_ID: &str = "00000000-0000-4000-8000-000000000001";
         const WHEP_SESSION_ID: &str = "00000000-0000-4000-8000-000000000002";
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?.to_string();
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (candidate_tx, mut candidate_rx) = tokio::sync::mpsc::unbounded_channel();
         let service = StreamRelayServiceServer::new(RecordingRelayService {
             requests: request_tx,
+            candidates: candidate_tx,
             expected_secret: Arc::from("cluster-secret"),
         })
         .accept_compressed(CompressionEncoding::Gzip)
@@ -326,8 +424,46 @@ mod tests {
         let denied = router
             .delete_session(
                 WHIP_SESSION_ID,
+                &owner(address.clone(), WebRtcSessionKind::Whip),
+                Some("denied"),
+            )
+            .await;
+        assert!(matches!(denied, Err(StreamError::Authentication(_))));
+
+        // Trickled ICE candidates take the same road.
+        let fragment = "a=candidate:1 1 udp 2122260223 1.2.3.4 51711 typ host\r\n";
+        let outcome = router
+            .add_ice_candidates(
+                WHEP_SESSION_ID,
+                &owner(address.clone(), WebRtcSessionKind::Whep),
+                None,
+                fragment,
+            )
+            .await?;
+        assert_eq!(outcome, IceCandidateOutcome::Added);
+        let candidates = tokio::time::timeout(Duration::from_secs(1), candidate_rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("ICE candidate request was not observed"))?;
+        assert_eq!(candidates.session_id, WHEP_SESSION_ID);
+        assert_eq!(candidates.kind, ProtoWebRtcSessionKind::Whep as i32);
+        assert_eq!(candidates.sdp_fragment, fragment);
+
+        let restart = router
+            .add_ice_candidates(
+                WHEP_SESSION_ID,
+                &owner(address.clone(), WebRtcSessionKind::Whep),
+                None,
+                "a=ice-ufrag:other\r\na=candidate:1 1 udp 1 1.2.3.4 9 typ host\r\n",
+            )
+            .await?;
+        assert_eq!(restart, IceCandidateOutcome::RestartUnsupported);
+
+        let denied = router
+            .add_ice_candidates(
+                WHIP_SESSION_ID,
                 &owner(address, WebRtcSessionKind::Whip),
                 Some("denied"),
+                fragment,
             )
             .await;
         assert!(matches!(denied, Err(StreamError::Authentication(_))));

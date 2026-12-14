@@ -19,11 +19,12 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use super::proto::{
-    DeleteWebRtcSessionRequest, DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest,
-    GetHlsPlaylistResponse, GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest,
-    RtmpPacket, RtpPacket, RtpPacketType, WebRtcSessionKind as ProtoWebRtcSessionKind,
-    stream_relay_service_server,
+    AddWebRtcIceCandidatesRequest, AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionRequest,
+    DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
+    GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
+    RtpPacketType, WebRtcSessionKind as ProtoWebRtcSessionKind, stream_relay_service_server,
 };
+use crate::IceCandidateOutcome;
 use crate::error::StreamError;
 use crate::livestream::SegmentManager;
 use crate::livestream::external_publish_manager::ExternalPublishManager;
@@ -911,6 +912,58 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         }
         .map_err(map_webrtc_session_error)?;
         Ok(Response::new(DeleteWebRtcSessionResponse { deleted }))
+    }
+
+    async fn add_web_rtc_ice_candidates(
+        &self,
+        request: Request<AddWebRtcIceCandidatesRequest>,
+    ) -> Result<Response<AddWebRtcIceCandidatesResponse>, Status> {
+        self.authenticate(&request)?;
+        let req = request.into_inner();
+        validate_relay_stream_ids(&req.room_id, &req.media_id)?;
+        validate_relay_generation_id(&req.session_id)?;
+        let kind = ProtoWebRtcSessionKind::try_from(req.kind)
+            .map_err(|_| Status::invalid_argument("invalid WebRTC session kind"))?;
+        let manager = self
+            .webrtc_session_manager
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("WebRTC session manager is unavailable"))?;
+        let outcome = match kind {
+            ProtoWebRtcSessionKind::Whip => {
+                if req.publish_token.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "WHIP ICE candidates require a publish token",
+                    ));
+                }
+                manager
+                    .add_whip_ice_candidates(
+                        &req.session_id,
+                        &req.room_id,
+                        &req.media_id,
+                        &req.publish_token,
+                        &req.sdp_fragment,
+                    )
+                    .await
+            }
+            ProtoWebRtcSessionKind::Whep => {
+                manager
+                    .add_whep_ice_candidates(
+                        &req.session_id,
+                        &req.room_id,
+                        &req.media_id,
+                        &req.sdp_fragment,
+                    )
+                    .await
+            }
+            ProtoWebRtcSessionKind::Unspecified => {
+                return Err(Status::invalid_argument("WebRTC session kind is required"));
+            }
+        }
+        .map_err(map_webrtc_session_error)?;
+        Ok(Response::new(AddWebRtcIceCandidatesResponse {
+            added: outcome == IceCandidateOutcome::Added,
+            restart_requested: outcome == IceCandidateOutcome::RestartUnsupported,
+        }))
     }
 }
 

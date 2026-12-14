@@ -3216,6 +3216,74 @@ async fn test_cors_actual_response_exposes_session_and_request_headers() -> Test
 }
 
 #[tokio::test]
+async fn test_cors_supports_whip_ice_session_conditions() -> TestResult {
+    let mut config = synctv_api_common::ApiRuntimeSettings::default();
+    config.server.cors_allowed_origins = vec!["https://example.com".to_string()];
+
+    let app = Router::new()
+        .route("/test", get(|| async { "ok" }))
+        .layer(build_cors_layer(&config)?);
+
+    let request = test_request(
+        Request::builder()
+            .method("OPTIONS")
+            .uri("/test")
+            .header(axum::http::header::ORIGIN, "https://example.com")
+            .header(axum::http::header::ACCESS_CONTROL_REQUEST_METHOD, "PATCH")
+            .header(
+                axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "authorization, content-type, if-match",
+            )
+            .body(Body::empty()),
+    )?;
+    let response = test_response(app.clone().oneshot(request).await)?;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let allowed = header_list(
+        &response,
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS.as_str(),
+    )?;
+    assert!(
+        allowed
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case("if-match"))
+    );
+
+    let request = test_request(
+        Request::builder()
+            .method("GET")
+            .uri("/test")
+            .header(axum::http::header::ORIGIN, "https://example.com")
+            .body(Body::empty()),
+    )?;
+    let response = test_response(app.oneshot(request).await)?;
+    let exposed = header_list(
+        &response,
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS.as_str(),
+    )?;
+    for header in ["location", "etag"] {
+        assert!(
+            exposed
+                .iter()
+                .any(|listed| listed.eq_ignore_ascii_case(header)),
+            "CORS response should expose {header}"
+        );
+    }
+    Ok(())
+}
+
+/// The comma-separated values of a response header, trimmed.
+fn header_list<'a>(response: &'a Response<Body>, name: &str) -> TestResult<Vec<&'a str>> {
+    let value = response
+        .headers()
+        .get(name)
+        .ok_or_else(|| test_error(format!("CORS response should list {name}")))?
+        .to_str()
+        .map_err(|error| test_error(error.to_string()))?;
+    Ok(value.split(',').map(str::trim).collect())
+}
+
+#[tokio::test]
 async fn test_cors_actual_response_exposes_upload_and_range_headers() -> TestResult {
     let mut config = synctv_api_common::ApiRuntimeSettings::default();
     config.server.cors_allowed_origins = vec!["https://example.com".to_string()];
@@ -3303,6 +3371,32 @@ async fn test_openapi_json_route_is_available() -> TestResult {
         json["paths"]["/api/playback-providers/{roomId}/live-proxy/{mediaId}/whep"].is_object()
     );
     assert!(json["paths"]["/api/playback-providers/{roomId}/rtmp/{mediaId}/whip"].is_object());
+    for session_path in [
+        "/api/playback-providers/{roomId}/rtmp/{mediaId}/whip/{sessionId}",
+        "/api/playback-providers/{roomId}/live/{mediaId}/whep/{sessionId}",
+        "/api/playback-providers/{roomId}/live-proxy/{mediaId}/whep/{sessionId}",
+    ] {
+        let operations = &json["paths"][session_path];
+        assert!(
+            operations["delete"].is_object(),
+            "{session_path} must be deletable"
+        );
+        let patch = &operations["patch"];
+        assert!(
+            patch.is_object(),
+            "{session_path} must accept trickle ICE candidates"
+        );
+        assert!(
+            patch["requestBody"]["content"]["application/trickle-ice-sdpfrag"].is_object(),
+            "{session_path} PATCH must take a trickle ICE SDP fragment"
+        );
+        for status in ["204", "404", "412", "422"] {
+            assert!(
+                patch["responses"][status].is_object(),
+                "{session_path} PATCH must document {status}"
+            );
+        }
+    }
     assert!(json["paths"]["/api/rooms/{roomId}/streams/{mediaId}"].is_object());
     assert!(json["paths"]["/api/rooms/{roomId}/streams/{mediaId}/publish-key"].is_null());
     assert!(json["paths"]["/api/rooms/{roomId}/streams/{mediaId}/whip"].is_null());

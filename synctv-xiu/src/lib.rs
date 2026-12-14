@@ -20,6 +20,7 @@ pub mod httpflv;
 pub mod mpegts;
 pub mod rtmp;
 pub mod rtsp;
+pub mod srt;
 pub mod storage;
 pub mod streamhub;
 pub mod webrtc;

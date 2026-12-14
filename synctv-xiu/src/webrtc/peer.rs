@@ -2550,6 +2550,44 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         wait_for_connected(&publisher, Duration::from_secs(5)).await?;
         wait_for_connected(&viewer, Duration::from_secs(5)).await?;
 
+        // A peer is connected once its side of the handshake is done, and its session
+        // carries media a moment later. The publisher sends a frame until it reaches the
+        // stream and the viewer, so that the packets under test are not the first the
+        // sessions handle.
+        let probe = temporal_unit(&[frame_obu(false, 40)]);
+        let mut probe = Av1Payloader::default().payload(1_200, &probe)?;
+        assert_eq!(probe.len(), 1, "the probe frame fits one packet");
+        let mut probe = Packet {
+            header: Header {
+                version: 2,
+                sequence_number: 60_000,
+                timestamp: 0,
+                marker: true,
+                payload_type: publisher_av1[0],
+                ssrc: publisher_ssrc,
+                ..Default::default()
+            },
+            payload: probe.remove(0),
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut on_stream, mut on_viewer) = (false, false);
+        let mut probe_sequence = probe.header.sequence_number;
+        while !(on_stream && on_viewer) {
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "the probe frame reached the stream: {on_stream}, the viewer: {on_viewer}"
+                );
+            }
+            // A session drops a packet it received before as a replay, so every probe
+            // is a new one.
+            probe.header.sequence_number = probe_sequence;
+            probe_sequence = probe_sequence.wrapping_add(1);
+            publisher_track.write_rtp(probe.clone()).await?;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            on_stream |= frame_receiver.try_recv().is_ok();
+            on_viewer |= viewer_video.try_recv().is_ok();
+        }
+
         // What the packetizer of a publisher makes of a key temporal unit and of an
         // inter one, each with its sequence header in front.
         let sequence_header = sequence_header_obu();
@@ -2578,9 +2616,8 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 });
             }
         }
-        let sent_count = sent.len();
-        for packet in sent {
-            publisher_track.write_rtp(packet).await?;
+        for packet in &sent {
+            publisher_track.write_rtp(packet.clone()).await?;
         }
 
         // The stream gets the packets in the form of Enhanced RTMP: the sequence start
@@ -2589,6 +2626,9 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             let mut frames = Vec::new();
             while frames.len() < 3 {
                 match frame_receiver.recv().await {
+                    // A probe frame still on its way is an inter one without a header.
+                    Some(FrameData::Video { data, .. }) if frames.is_empty() && data[0] == 0xa1 => {
+                    }
                     Some(frame @ FrameData::Video { .. }) => frames.push(frame),
                     Some(_) => {}
                     None => break,
@@ -2603,19 +2643,10 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         // The viewer gets the packets on its own AV1 track, and reads the OBUs back.
         let viewer_av1 = payload_types_of(&whep.answer_sdp, "AV1");
         assert!(!viewer_av1.is_empty(), "{}", whep.answer_sdp);
-        let received = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut received = Vec::new();
-            while received.len() < sent_count {
-                received.push(viewer_video.recv().await);
-            }
-            received
-        })
-        .await
-        .map_err(|_| anyhow!("timed out waiting for the viewer to receive AV1"))?;
+        let received = publish_until_received(&publisher_track, &sent, &mut viewer_video).await?;
         let mut depacketizer = Av1Depacketizer::default();
         let mut unit = Vec::new();
         for packet in &received {
-            let packet = packet.as_ref().expect("the stream of the viewer is live");
             assert!(
                 viewer_av1.contains(&packet.header.payload_type),
                 "{packet:?}"
@@ -3226,6 +3257,43 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         })
         .await
         .map_err(|_| anyhow!("timed out waiting for the viewer to receive RTP"))?
+    }
+
+    /// Writes the packets of a publisher's track again and again until the viewer has
+    /// received them all, and returns them in order. A viewer is connected once it has
+    /// sent the last flight of its handshake, while its session gets its keys when it
+    /// receives that flight, and drops the packets that reach it before.
+    async fn publish_until_received(
+        track: &TrackLocalStaticRTP,
+        packets: &[Packet],
+        receiver: &mut mpsc::Receiver<Packet>,
+    ) -> Result<Vec<Packet>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for packet in packets {
+                    track.write_rtp(packet.clone()).await?;
+                }
+                let mut received = Vec::new();
+                while received.len() < packets.len() {
+                    let expected = u16::try_from(received.len())?;
+                    let packet =
+                        tokio::time::timeout(Duration::from_millis(100), receiver.recv()).await;
+                    let Ok(Some(packet)) = packet else {
+                        break;
+                    };
+                    // What a former round left behind belongs to it as much as to this one.
+                    if packet.header.sequence_number != expected {
+                        continue;
+                    }
+                    received.push(packet);
+                }
+                if received.len() == packets.len() {
+                    return Ok(received);
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("timed out waiting for the viewer to receive AV1"))?
     }
 
     #[tokio::test]

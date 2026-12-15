@@ -14,7 +14,7 @@ use {
     serde::ser::SerializeStruct,
     std::fmt,
     std::sync::Arc,
-    tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot},
+    tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch},
 };
 
 /// How a consumer subscribes to a stream in `StreamsHub`.
@@ -110,10 +110,11 @@ impl Serialize for PublisherInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum VideoCodecType {
     H264,
     H265,
+    AV1,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -121,6 +122,37 @@ pub struct MediaInfo {
     pub audio_clock_rate: u32,
     pub video_clock_rate: u32,
     pub vcodec: VideoCodecType,
+}
+
+/// The video codec a publisher states for its stream with a `FrameData::MediaInfo`. The
+/// hub keeps it for the subscribers that pass the publisher's packets on: they name the
+/// codec in the answer to their own viewers.
+#[derive(Debug, Clone, Default)]
+pub struct VideoCodecCell(watch::Sender<Option<VideoCodecType>>);
+
+impl VideoCodecCell {
+    /// States the video codec of the stream.
+    pub fn set(&self, codec: VideoCodecType) {
+        // A statement made before any subscriber reads it is kept for the ones that
+        // attach later: a `watch` channel drops what `send` hands it without a reader.
+        self.0.send_replace(Some(codec));
+    }
+
+    pub fn reader(&self) -> VideoCodecReader {
+        VideoCodecReader(self.0.subscribe())
+    }
+}
+
+/// Reads the video codec stated for a stream.
+#[derive(Debug, Clone)]
+pub struct VideoCodecReader(watch::Receiver<Option<VideoCodecType>>);
+
+impl VideoCodecReader {
+    /// The video codec the publisher stated, or `None` until it states one.
+    #[must_use]
+    pub fn get(&self) -> Option<VideoCodecType> {
+        *self.0.borrow()
+    }
 }
 
 impl MediaInfo {
@@ -430,6 +462,9 @@ pub trait TStreamHandler: Send + Sync {
 pub struct DataReceiver {
     pub frame_receiver: Option<FrameDataReceiver>,
     pub packet_receiver: Option<PacketDataReceiver>,
+    /// The video codec of the stream as its publisher states it. A subscriber gets one;
+    /// a publisher's own receiver leaves it out.
+    pub video_codec: Option<VideoCodecReader>,
 }
 
 //A subscriber only needs to subscribe to one type of stream at a time

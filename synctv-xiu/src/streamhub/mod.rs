@@ -21,7 +21,7 @@ use {
         BroadcastEvent, BroadcastEventSender, DataReceiver, DataSender, PubDataType,
         PublisherActivityCallback, StatisticDataSender, StreamHubEvent, StreamHubEventReceiver,
         StreamHubEventSender, SubDataType, SubEventExecuteResultSender, SubscriberInfo,
-        TStreamHandler, TransceiverEvent, TransceiverEventSender,
+        TStreamHandler, TransceiverEvent, TransceiverEventSender, VideoCodecCell,
     },
     errors::{StreamHubError, StreamHubErrorValue},
     std::any::Any,
@@ -61,6 +61,7 @@ struct ActiveStream {
     generation_id: Uuid,
     pub_data_type: PubDataType,
     event_sender: TransceiverEventSender,
+    video_codec: VideoCodecCell,
 }
 
 impl StreamsHub {
@@ -266,7 +267,10 @@ impl StreamsHub {
         }
 
         let info_clone = info.clone();
-        let (sender, receiver) = build_subscriber_data_channel(&info);
+        let (sender, mut receiver) = build_subscriber_data_channel(&info);
+        if let Some(active_stream) = self.streams.get(&identifier) {
+            receiver.video_codec = Some(active_stream.video_codec.reader());
+        }
         let rv = match self.subscribe(&identifier, info_clone, sender).await {
             Ok(statistic_data_sender) => Ok((receiver, Some(statistic_data_sender))),
             Err(err) => {
@@ -379,6 +383,7 @@ impl StreamsHub {
         }
 
         let statistic_data_sender = transceiver.get_statistics_data_sender();
+        let video_codec = transceiver.video_codec().clone();
         let identifier_clone = identifier.clone();
         let event_sender_clone = event_sender.clone();
         let hub_sender_for_cleanup = self.hub_event_sender.clone();
@@ -435,6 +440,7 @@ impl StreamsHub {
             generation_id,
             pub_data_type,
             event_sender,
+            video_codec,
         });
 
         // Always broadcast publish event to listeners (HLS remuxer, publisher manager, etc.)
@@ -516,8 +522,8 @@ mod tests {
     use super::channels::build_subscriber_data_channel;
     use super::*;
     use crate::streamhub::define::{
-        FrameData, FrameDataReceiver, FrameDataSender, NotifyInfo, StatisticData, SubDataType,
-        SubscribeType,
+        FrameData, FrameDataReceiver, FrameDataSender, MediaInfo, NotifyInfo, StatisticData,
+        SubDataType, SubscribeType, VideoCodecCell, VideoCodecType,
     };
     use crate::streamhub::statistics::StatisticsStream;
     use crate::streamhub::transceiver::{PUBLISHER_ACTIVITY_INTERVAL, SubscriberDropCounter};
@@ -685,6 +691,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )
@@ -712,6 +719,84 @@ mod tests {
                 value: StreamHubErrorValue::NotCorrectDataSenderType
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_packet_subscriber_reads_the_video_codec_the_publisher_states() {
+        async fn subscribe(hub: &mut StreamsHub, identifier: &StreamIdentifier) -> DataReceiver {
+            let (result_sender, result_receiver) = oneshot::channel();
+            hub.handle_subscribe_event(
+                identifier.clone(),
+                SubscriberInfo {
+                    sub_type: SubscribeType::WhepPull,
+                    sub_data_type: SubDataType::Packet,
+                    ..test_subscriber()
+                },
+                None,
+                result_sender,
+            )
+            .await;
+            result_receiver
+                .await
+                .expect("the subscription returns a result")
+                .expect("the stream takes packet subscribers")
+                .0
+        }
+
+        let (hub_sender, hub_receiver) = mpsc::channel(8);
+        let mut hub = StreamsHub::new(hub_sender, hub_receiver);
+        let identifier = test_identifier();
+        let (frame_sender, frame_receiver) = mpsc::channel(8);
+        let (packet_sender, packet_receiver) = mpsc::channel(8);
+        hub.publish(
+            identifier.clone(),
+            Uuid::new(),
+            define::PublishType::WhipPush,
+            DataReceiver {
+                frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
+                packet_receiver: Some(packet_receiver),
+                video_codec: None,
+            },
+            Arc::new(NoopHandler),
+        )
+        .expect("a WebRTC publisher publishes frames and packets");
+
+        let first = subscribe(&mut hub, &identifier).await;
+        let codec = first
+            .video_codec
+            .expect("a subscriber reads the video codec of the stream");
+        assert_eq!(codec.get(), None, "the publisher stated no codec yet");
+
+        frame_sender
+            .send(FrameData::MediaInfo {
+                media_info: MediaInfo {
+                    audio_clock_rate: 48_000,
+                    video_clock_rate: 90_000,
+                    vcodec: VideoCodecType::AV1,
+                },
+            })
+            .await
+            .expect("the frame channel takes the media info");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while codec.get() != Some(VideoCodecType::AV1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the stated codec reaches the subscriber that attached earlier");
+
+        let second = subscribe(&mut hub, &identifier).await;
+        assert_eq!(
+            second
+                .video_codec
+                .expect("a subscriber reads the video codec of the stream")
+                .get(),
+            Some(VideoCodecType::AV1),
+            "a subscriber that attaches later reads the codec at once"
+        );
+
+        drop(packet_sender);
+        drop(frame_sender);
     }
 
     #[tokio::test]
@@ -751,6 +836,7 @@ mod tests {
         let receiver = DataReceiver {
             frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
             packet_receiver: None,
+            video_codec: None,
         };
 
         hub.publish(
@@ -794,6 +880,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: None,
                 packet_receiver: None,
+                video_codec: None,
             },
             event_rx,
             test_identifier(),
@@ -930,6 +1017,7 @@ mod tests {
         let receiver = DataReceiver {
             frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
             packet_receiver: None,
+            video_codec: None,
         };
 
         hub.publish(
@@ -977,6 +1065,7 @@ mod tests {
         let receiver = DataReceiver {
             frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
             packet_receiver: None,
+            video_codec: None,
         };
         hub.publish(
             identifier.clone(),
@@ -1022,6 +1111,7 @@ mod tests {
         let receiver = DataReceiver {
             frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
             packet_receiver: None,
+            video_codec: None,
         };
 
         hub.publish(
@@ -1116,6 +1206,7 @@ mod tests {
             generation: Arc::clone(&generation),
             statistics_data: Arc::clone(&statistics_data),
             publisher_activity: None,
+            video_codec: VideoCodecCell::default(),
         };
         StreamDataTransceiver::receive_frame_data(
             Some(FrameData::Video {
@@ -1262,6 +1353,7 @@ mod tests {
             generation: generation.clone(),
             statistics_data: statistics.clone(),
             publisher_activity: None,
+            video_codec: VideoCodecCell::default(),
         };
         let data = FrameData::Video {
             timestamp: 1,
@@ -1322,6 +1414,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )
@@ -1380,6 +1473,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )
@@ -1442,6 +1536,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(old_frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )
@@ -1457,6 +1552,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(new_frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )
@@ -1491,6 +1587,7 @@ mod tests {
             DataReceiver {
                 frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
                 packet_receiver: None,
+                video_codec: None,
             },
             Arc::new(NoopHandler),
         )

@@ -590,6 +590,7 @@ async fn rejected_transcode_job_releases_metadata_observer() {
                 DataReceiver {
                     frame_receiver: Some(FrameDataReceiver::Unbounded(receiver)),
                     packet_receiver: None,
+                    video_codec: None,
                 },
                 None
             )))

@@ -3,7 +3,7 @@ use super::{
         DataReceiver, DataSender, FrameData, FrameDataReceiver, FrameDataSender, FrameTrySendError,
         PacketData, PacketDataReceiver, PacketDataSender, PublisherActivityCallback,
         StatisticDataReceiver, StatisticDataSender, TStreamHandler, TransceiverEvent,
-        TransceiverEventExecuteResultSender, TransceiverEventReceiver,
+        TransceiverEventExecuteResultSender, TransceiverEventReceiver, VideoCodecCell,
     },
     errors::{StreamHubError, StreamHubErrorValue},
     statistics::{self, StatisticsStream},
@@ -57,6 +57,7 @@ pub(crate) struct FrameDataLoopContext {
     pub(crate) generation: Arc<AtomicU64>,
     pub(crate) statistics_data: Arc<Mutex<StatisticsStream>>,
     pub(crate) publisher_activity: Option<Arc<PublisherActivityTracker>>,
+    pub(crate) video_codec: VideoCodecCell,
 }
 
 /// How often to log per-subscriber drop warnings (every N drops).
@@ -120,6 +121,7 @@ pub(crate) struct StreamDataTransceiver {
     stream_handler: Arc<dyn TStreamHandler>,
     identifier: StreamIdentifier,
     publisher_activity: Option<Arc<PublisherActivityTracker>>,
+    video_codec: VideoCodecCell,
 }
 
 pub(crate) const PUBLISHER_ACTIVITY_INTERVAL: std::time::Duration =
@@ -186,7 +188,14 @@ impl StreamDataTransceiver {
             statistic_data: Arc::new(Mutex::new(StatisticsStream::new(identifier.clone()))),
             identifier,
             publisher_activity: None,
+            video_codec: VideoCodecCell::default(),
         }
+    }
+
+    /// The video codec the publisher states for the stream, for its packet subscribers.
+    #[must_use]
+    pub(crate) fn video_codec(&self) -> &VideoCodecCell {
+        &self.video_codec
     }
 
     pub(crate) fn with_publisher_activity_callback(
@@ -262,6 +271,9 @@ impl StreamDataTransceiver {
     ) -> Result<(), StreamHubError> {
         if let Some(val) = data {
             context.stream_handler.save_frame_data(&val)?;
+            if let FrameData::MediaInfo { media_info } = &val {
+                context.video_codec.set(media_info.vcodec);
+            }
             if matches!(val, FrameData::Audio { .. } | FrameData::Video { .. })
                 && let Some(activity) = &context.publisher_activity
             {
@@ -564,6 +576,7 @@ impl StreamDataTransceiver {
                 generation: Arc::clone(&self.frame_generation),
                 statistics_data: Arc::clone(&self.statistic_data),
                 publisher_activity: self.publisher_activity.clone(),
+                video_codec: self.video_codec.clone(),
             };
             let handle = Self::receive_frame_data_loop(
                 tx.subscribe(),

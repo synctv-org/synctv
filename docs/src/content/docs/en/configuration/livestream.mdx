@@ -25,7 +25,7 @@ The livestream subsystem handles ingest, RTP/frame distribution, WHEP/FLV playba
   caption="WHIP and upstream WHEP retain RTP and produce remuxed frames. WHEP consumes RTP; HTTP-FLV and HLS consume frames. Cluster relays carry one or both channels according to source capability."
 />
 
-- **WHIP ingest**: A publisher sends an SDP offer to the main HTTP service. SyncTV negotiates H.264/Opus, keeps RTP, and generates H.264/AAC frames.
+- **WHIP ingest**: A publisher sends an SDP offer to the main HTTP service. SyncTV negotiates H.264 or AV1 video with Opus, keeps RTP, and generates H.264 or AV1 frames with AAC.
 - **WHEP playback**: A client sends an SDP offer and receives WebRTC media. The source must provide RTP.
 - **RTMP ingest**: Publishers connect through RTMP. During authentication, the publisher is registered on the local node or shared registry.
 - **SRT ingest**: A publisher sends an MPEG-TS over SRT (UDP). After the authentication RTMP goes through, its H.264/H.265/AAC is demultiplexed into frames for the same StreamHub. SRT is for publishing only.
@@ -116,6 +116,8 @@ In OBS, select the WHIP service and enter the returned `whip_url` and publish ke
 ### Codecs and Conversion
 
 WHIP and external WHEP accept H.264 constrained baseline (`profile-level-id=42e01f`, `packetization-mode=1`) and Opus. Fixing the H.264 profile keeps untranscoded WHEP RTP output consistent with its SDP. SyncTV depacketizes H.264 into AVC frames and decodes Opus before encoding AAC, so the same input feeds HLS and HTTP-FLV.
+
+WHIP also takes AV1. A publisher sends AV1 when it ranks AV1 first among the video codecs of its offer, which is what OBS does with an AV1 encoder and what a browser client gets by setting AV1 as its preferred codec, or when it states no H.264. A publisher that lists other codecs ahead of AV1 and states H.264 sends H.264. AV1 video becomes Enhanced RTMP frames, goes out as fragmented MP4 on HLS, and plays over HTTP-FLV for players that decode AV1. Its WHEP playback needs a viewer that states AV1 in its offer; a viewer that cannot decode it is refused and plays over HLS or HTTP-FLV. In a cluster, the video codec travels with the relayed video packets, so every node answers WHEP viewers with the codec the stream carries.
 
 SyncTV implements standard WHIP resource semantics and WHEP draft resource semantics. Vendor-specific signatures, signaling APIs, simulcast controls, and ingest SDKs require a gateway that exposes a standard WHIP or WHEP endpoint.
 

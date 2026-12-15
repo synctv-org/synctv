@@ -2359,7 +2359,7 @@ async fn real_av1_rtmp_pipeline_reaches_play_and_http_flv_as_it_came() -> Result
         0xab, 0xbf, 0xc3, 0x77, 0x06, 0x80, 0x40,
     ];
     let key_frame: &[u8] = &[0x91, b'a', b'v', b'0', b'1', 0x32, 0x03, 0x10, 0xaa, 0xbb];
-    let inter_frame: &[u8] = &[0x81, b'a', b'v', b'0', b'1', 0x32, 0x02, 0x30, 0xcc];
+    let inter_frame: &[u8] = &[0xa1, b'a', b'v', b'0', b'1', 0x32, 0x02, 0x30, 0xcc];
 
     let server = start_server().await?;
     let mut publisher = RtmpPublisher::connect(server.address, APP, STREAM).await?;
@@ -2466,7 +2466,7 @@ async fn real_av1_rtmp_stream_goes_out_in_fragmented_hls() -> Result<()> {
         let number = u16::try_from(tick)?.to_be_bytes();
         let message = [
             // a key frame every 10 s, coded frames otherwise
-            if tick % 100 == 0 { 0x91 } else { 0x81 },
+            if tick % 100 == 0 { 0x91 } else { 0xa1 },
             b'a',
             b'v',
             b'0',

@@ -774,6 +774,7 @@ mod tests {
                         frame_rx,
                     )),
                     packet_receiver: None,
+                    video_codec: None,
                 },
                 None,
             )))

@@ -21,8 +21,8 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
 - **hls** - HLS protocol (RTMP-to-HLS remuxer in MPEG-TS and fragmented MP4,
   segment management, HTTP server)
 - **httpflv** - HTTP-FLV streaming
-- **webrtc** - WHIP ingest and WHEP playback (ICE/DTLS/SRTP sessions, H.264/H.265
-  RTP packetization, AAC to Opus conversion for WebRTC viewers)
+- **webrtc** - WHIP ingest and WHEP playback (ICE/DTLS/SRTP sessions,
+  H.264/H.265/AV1 RTP packetization, AAC to Opus conversion for WebRTC viewers)
 
 ## WebRTC playback
 
@@ -35,8 +35,20 @@ them for all of its viewers, and starts each viewer from the cached GOP.
 | --- | --- |
 | H.264 | RTP H.264 (RFC 6184) |
 | H.265 | RTP H.265 (RFC 7798) |
+| AV1 | RTP AV1 (AV1 RTP payload format) |
 | AAC | Opus, 48 kHz |
 | Other video or audio codecs, video that reorders its frames | Refused; play over HLS or HTTP-FLV |
+
+## WebRTC publishing
+
+WHIP takes H.264 with Opus. A publisher that ranks AV1 first in its offer, or that
+states no H.264, sends AV1: its temporal units become the Enhanced RTMP video
+messages an RTMP AV1 publisher's arrive as, so every output gets the same stream.
+
+The publisher states the video codec of its stream in a `MediaInfo` message. The hub
+keeps that statement for the subscribers that pass the publisher's packets on: a WHEP
+viewer is answered with the codec the stream carries, and a viewer that cannot decode
+it is refused. The cluster relay carries the statement on the video packets.
 
 ## RTMP ingest
 

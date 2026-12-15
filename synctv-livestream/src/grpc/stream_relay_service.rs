@@ -5,7 +5,7 @@ use synctv_xiu::hls::{HlsPart, StreamRegistry as HlsStreamRegistry};
 use synctv_xiu::streamhub::{
     define::{
         NotifyInfo, PacketData, StreamHubEvent, StreamHubEventSender, SubDataType, SubscribeType,
-        SubscriberInfo,
+        SubscriberInfo, VideoCodecReader, VideoCodecType,
     },
     errors::StreamHubErrorValue,
     send_event_with_backpressure_timeout, spawn_event_delivery_with_backpressure_timeout,
@@ -22,7 +22,8 @@ use super::proto::{
     AddWebRtcIceCandidatesRequest, AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionRequest,
     DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
     GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
-    RtpPacketType, WebRtcSessionKind as ProtoWebRtcSessionKind, stream_relay_service_server,
+    RtpPacketType, RtpVideoCodec, WebRtcSessionKind as ProtoWebRtcSessionKind,
+    stream_relay_service_server,
 };
 use crate::IceCandidateOutcome;
 use crate::error::StreamError;
@@ -212,8 +213,21 @@ async fn forward_rtmp_packets(
     }
 }
 
+/// The video codec a publisher stated, as the relay names it.
+fn relay_video_codec(codec: VideoCodecType) -> RtpVideoCodec {
+    match codec {
+        VideoCodecType::H264 => RtpVideoCodec::H264,
+        VideoCodecType::H265 => RtpVideoCodec::H265,
+        VideoCodecType::AV1 => RtpVideoCodec::Av1,
+    }
+}
+
+/// Forwards the packets of a stream to the node that serves viewers of it. Every video
+/// packet names the video codec the publisher stated, so that the viewers there are told
+/// the codec in the answer to their offer.
 async fn forward_rtp_packets(
     mut packet_receiver: synctv_xiu::streamhub::define::PacketDataReceiver,
+    video_codec: Option<VideoCodecReader>,
     tx: mpsc::Sender<Result<RtpPacket, Status>>,
     cancel_token: CancellationToken,
 ) {
@@ -235,11 +249,17 @@ async fn forward_rtp_packets(
                 data,
                 timestamp,
                 packet_type: RtpPacketType::Video as i32,
+                video_codec: video_codec
+                    .as_ref()
+                    .and_then(VideoCodecReader::get)
+                    .map_or(RtpVideoCodec::Unspecified, relay_video_codec)
+                    as i32,
             },
             PacketData::Audio { timestamp, data } => RtpPacket {
                 data,
                 timestamp,
                 packet_type: RtpPacketType::Audio as i32,
+                video_codec: RtpVideoCodec::Unspecified as i32,
             },
         };
         let send_result = tokio::select! {
@@ -720,6 +740,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
             return Err(status);
         }
 
+        let video_codec = subscribe_result.0.video_codec;
         let packet_receiver = subscribe_result
             .0
             .packet_receiver
@@ -730,7 +751,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         let event_sender = self.stream_hub_event_sender.clone();
         let child_token = self.cancel_token.child_token();
         tokio::spawn(async move {
-            forward_rtp_packets(packet_receiver, tx, child_token).await;
+            forward_rtp_packets(packet_receiver, video_codec, tx, child_token).await;
             Self::unsubscribe_from_hub(
                 event_sender,
                 subscriber_id,
@@ -1033,7 +1054,9 @@ mod tests {
     use crate::util::TEST_GENERATION_ID;
     use bytes::Bytes;
     use futures::StreamExt as _;
-    use synctv_xiu::streamhub::define::{DataReceiver, StreamHubEvent};
+    use synctv_xiu::streamhub::define::{
+        DataReceiver, StreamHubEvent, VideoCodecCell, VideoCodecType,
+    };
     use synctv_xiu::streamhub::errors::{StreamHubError, StreamHubErrorValue};
     use synctv_xiu::streamhub::stream::StreamIdentifier;
     use tokio::time::{Duration, timeout};
@@ -1128,11 +1151,15 @@ mod tests {
         assert_eq!(info.sub_data_type, SubDataType::Packet);
         let subscriber_id = info.id;
         let (packet_tx, packet_rx) = mpsc::channel(4);
+        // What the hub hands a packet subscriber of a stream whose publisher stated AV1.
+        let stated = VideoCodecCell::default();
+        stated.set(VideoCodecType::AV1);
         result_sender
             .send(Ok((
                 DataReceiver {
                     frame_receiver: None,
                     packet_receiver: Some(packet_rx),
+                    video_codec: Some(stated.reader()),
                 },
                 None,
             )))
@@ -1152,6 +1179,19 @@ mod tests {
         assert_eq!(forwarded.packet_type, RtpPacketType::Video as i32);
         assert_eq!(forwarded.timestamp, 90_000);
         assert_eq!(forwarded.data, Bytes::from_static(b"rtp-packet"));
+        // The video codec the publisher stated travels with the video packets.
+        assert_eq!(forwarded.video_codec, RtpVideoCodec::Av1 as i32);
+        packet_tx
+            .send(PacketData::Audio {
+                timestamp: 48_000,
+                data: Bytes::from_static(b"rtp-audio"),
+            })
+            .await?;
+        let forwarded = timeout(Duration::from_secs(1), stream.next())
+            .await?
+            .ok_or_else(|| test_error("RTP response stream closed"))??;
+        assert_eq!(forwarded.packet_type, RtpPacketType::Audio as i32);
+        assert_eq!(forwarded.video_codec, RtpVideoCodec::Unspecified as i32);
 
         drop(stream);
         let cleanup = recv_event(&mut event_rx, "RTP unsubscribe event missing").await?;
@@ -1844,6 +1884,7 @@ mod tests {
                         synctv_xiu::streamhub::define::FrameDataReceiver::bounded(frame_rx),
                     ),
                     packet_receiver: None,
+                    video_codec: None,
                 },
                 None,
             )))

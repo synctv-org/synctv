@@ -25,7 +25,7 @@ import { Aside, Steps, TabItem, Tabs } from '@astrojs/starlight/components';
   caption="WHIP 和上游 WHEP 同时保留 RTP 与 remux frame；WHEP 使用 RTP，HTTP-FLV 和 HLS 使用 frame。集群 relay 按源能力传输一条或两条数据通道。"
 />
 
-- **WHIP ingest**： 推流端向主 HTTP 服务提交 SDP offer。SyncTV 协商 H.264/Opus，保留 RTP，并生成 H.264/AAC frame。
+- **WHIP ingest**： 推流端向主 HTTP 服务提交 SDP offer。SyncTV 协商 H.264 或 AV1 视频与 Opus，保留 RTP，并生成 H.264 或 AV1 frame 与 AAC。
 - **WHEP playback**： 客户端通过 SDP offer 建立 WebRTC 播放会话。源必须提供 RTP。
 - **RTMP ingest**： 推流端通过 RTMP 连接进入，认证阶段会把 publisher 注册到本节点或共享 registry。
 - **SRT ingest**： 推流端把 MPEG-TS 经 SRT（UDP）送入，经过与 RTMP 相同的认证后，H.264/H.265/AAC 被解复用成 frame 进入同一个 StreamHub。SRT 只做推流入口。
@@ -116,6 +116,8 @@ OBS 的 WHIP service 填写响应中的 `whip_url` 和 publish key。GStreamer �
 ### 编码与转换
 
 WHIP 和外部 WHEP 接受 H.264 constrained-baseline（`profile-level-id=42e01f`、`packetization-mode=1`）与 Opus。固定 H.264 profile 可以让未转码的 WHEP RTP 输出保持与 SDP 一致。SyncTV 将 H.264 RTP 解包为 AVC frame，并把 Opus 解码后编码为 AAC，因此同一输入可供 HLS 和 HTTP-FLV 播放。
+
+WHIP 也接受 AV1。推流端把 AV1 排在 offer 中视频编码的第一位时发送 AV1：OBS 选择 AV1 编码器时会这样做，浏览器客户端把 AV1 设为首选编码时也是如此；推流端没有给出 H.264 时同样发送 AV1。把其他编码排在 AV1 之前并给出 H.264 的推流端发送 H.264。AV1 视频转为 Enhanced RTMP frame，在 HLS 中以 fragmented MP4 输出，支持 AV1 解码的播放器可以通过 HTTP-FLV 播放。WHEP 播放要求观看端的 offer 中包含 AV1；无法解码的观看端会被拒绝，改用 HLS 或 HTTP-FLV 播放。在集群中，视频编码随中继的视频包一起传递，因此每个节点都以流实际携带的编码应答 WHEP 观看端。
 
 SyncTV 实现标准 WHIP resource 语义和 WHEP draft resource 语义。云厂商的私有签名参数、私有信令接口、SIMULCAST 控制 API 和专用 ingest SDK 不属于这两个协议；接入此类服务时需要一个标准 WHIP/WHEP endpoint。
 

@@ -1,3 +1,7 @@
+// The futures the handlers of a request nest go deep; evaluating `Send` for them
+// goes beyond the default recursion limit on some targets.
+#![recursion_limit = "256"]
+
 pub mod grpc;
 pub mod grpc_support;
 pub(crate) mod providers;

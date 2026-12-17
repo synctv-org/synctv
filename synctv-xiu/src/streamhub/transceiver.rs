@@ -68,10 +68,10 @@ fn request_synthetic_unpublish(event_sender: Option<&mpsc::UnboundedSender<Trans
         return;
     };
 
+    // The hub closes the event channel once it unpublished the stream, which is how
+    // the publisher of a stream usually ends: the request is then one too many.
     if let Err(error) = sender.send(TransceiverEvent::UnPublish {}) {
-        tracing::error!(
-            "synthetic unpublish request failed because the event channel closed: {error}"
-        );
+        tracing::debug!("the end of the publisher is not reported, the hub is gone: {error}");
     }
 }
 
@@ -321,7 +321,8 @@ impl StreamDataTransceiver {
                 tokio::select! {
                     data = receiver.recv() => {
                         if data.is_none() {
-                            tracing::warn!("Frame data receiver closed (publisher dropped)");
+                            // How the publisher of a stream ends.
+                            tracing::debug!("the publisher closed its frame channel");
                             request_synthetic_unpublish(event_sender.as_ref());
                             break;
                         }
@@ -406,7 +407,8 @@ impl StreamDataTransceiver {
                 tokio::select! {
                     data = receiver.recv() => {
                         if data.is_none() {
-                            tracing::warn!("Packet data receiver closed (publisher dropped)");
+                            // How the publisher of a stream ends.
+                            tracing::debug!("the publisher closed its packet channel");
                             request_synthetic_unpublish(event_sender.as_ref());
                             break;
                         }

@@ -1972,7 +1972,9 @@ fn apply_global_layers(router: Router<AppState>, state: &AppState) -> anyhow::Re
         apply_shared_http_layers(router, cors, server_config, hsts_value)
             .layer(axum_middleware::from_fn(metrics_middleware::metrics_layer))
             .layer(OnEarlyDropLayer::new(EarlyDropsAsFailures::new(
-                DefaultOnFailure::default(),
+                // A viewer that leaves drops the response of its stream before the
+                // stream ends: that is how every stream ends for its viewer.
+                DefaultOnFailure::new().level(tracing::Level::DEBUG),
             )))
             .layer(axum_middleware::from_fn(move |request, next| {
                 let server_config = Arc::clone(&access_log_server_config);

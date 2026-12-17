@@ -17,7 +17,7 @@ use crate::streamhub::{
     utils::Uuid,
 };
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// Capacity for the HTTP response channel (bounded to prevent OOM with slow clients).
 /// At ~8KB per FLV tag (typical video frame), 512 entries ≈ 4MB buffer per client.
@@ -29,6 +29,19 @@ pub const FLV_RESPONSE_CHANNEL_CAPACITY: usize = 512;
 /// The subscriber's playback is unrecoverable at this point.
 pub const MAX_CONSECUTIVE_DROPPED_FRAMES: u32 = 150;
 const STREAM_SUBSCRIBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The viewer of a session is gone: its end of the response channel closed. Every
+/// session ends this way, when its viewer stops watching.
+#[derive(Debug)]
+struct ViewerLeft;
+
+impl std::fmt::Display for ViewerLeft {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the viewer closed the response channel")
+    }
+}
+
+impl std::error::Error for ViewerLeft {}
 
 /// HTTP-FLV session (per-client connection)
 pub struct HttpFlvSession {
@@ -136,26 +149,49 @@ impl HttpFlvSession {
 
                     // Send header after detecting A/V or after 10 frames
                     if (self.has_audio && self.has_video) || max_av_frame_num_to_guess_av > 10 {
-                        self.flush_header_and_cached_frames(&mut cached_frames)?;
+                        let written = self.flush_header_and_cached_frames(&mut cached_frames);
+                        if !self.write_to_viewer(written)? {
+                            return Ok(());
+                        }
                     }
 
                     continue;
                 }
 
-                // Write FLV tag. Slow-subscriber disconnects and closed
-                // response channels must terminate the session so the
-                // StreamHub subscription is released promptly.
-                self.write_flv_tag(&data)?;
+                // A slow subscriber is disconnected, and a viewer that left ends the
+                // session, so the StreamHub subscription is released promptly.
+                let written = self.write_flv_tag(&data);
+                if !self.write_to_viewer(written)? {
+                    return Ok(());
+                }
             } else {
                 // Channel closed - stream truly ended
                 info!("Stream channel closed");
                 if !self.has_send_header && (self.has_audio || self.has_video) {
-                    self.flush_header_and_cached_frames(&mut cached_frames)?;
+                    let written = self.flush_header_and_cached_frames(&mut cached_frames);
+                    if !self.write_to_viewer(written)? {
+                        return Ok(());
+                    }
                 }
                 break;
             }
         }
         Ok(())
+    }
+
+    /// Whether the viewer is still there after a write. A viewer that left ends its
+    /// session, which is how a session ends.
+    fn write_to_viewer(&self, written: anyhow::Result<()>) -> anyhow::Result<bool> {
+        match written {
+            Err(error) if error.is::<ViewerLeft>() => {
+                debug!(stream = %self.stream_name, "the viewer left");
+                Ok(false)
+            }
+            result => {
+                result?;
+                Ok(true)
+            }
+        }
     }
 
     fn flush_header_and_cached_frames(
@@ -248,7 +284,7 @@ impl HttpFlvSession {
                 );
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(anyhow::anyhow!("Response channel closed"));
+                return Err(anyhow::Error::new(ViewerLeft));
             }
         }
 
@@ -799,6 +835,116 @@ mod tests {
         assert!(
             err.to_string().contains("Slow subscriber disconnected"),
             "unexpected error: {err}"
+        );
+
+        let unsubscribe = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("unsubscribe event should be emitted")
+            .expect("event channel should stay open");
+
+        assert_unsubscribe_event(unsubscribe, "live", "room/stream");
+    }
+
+    #[tokio::test]
+    async fn test_a_viewer_that_leaves_ends_the_session() {
+        let (event_sender, _) = tokio::sync::mpsc::channel(8);
+        let (response_tx, response_rx) = mpsc::channel(FLV_RESPONSE_CHANNEL_CAPACITY);
+        let mut session = HttpFlvSession::new(
+            "live".to_string(),
+            "room/stream".to_string(),
+            event_sender,
+            response_tx,
+        );
+        let (frame_tx, frame_rx) = mpsc::channel(256);
+        session.data_receiver = Some(crate::streamhub::define::FrameDataReceiver::bounded(
+            frame_rx,
+        ));
+        session.has_send_header = true;
+        session.has_video = true;
+        let frame = || FrameData::Video {
+            timestamp: 0,
+            data: bytes::Bytes::from_static(b"frame"),
+        };
+        frame_tx
+            .send(frame())
+            .await
+            .expect("frame send should succeed while receiver is alive");
+
+        // The viewer stops watching while the stream goes on.
+        drop(response_rx);
+        frame_tx
+            .send(frame())
+            .await
+            .expect("frame send should succeed while receiver is alive");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            session.send_media_stream(),
+        )
+        .await
+        .expect("the session should end once the viewer left")
+        .expect("a viewer that left is no failure of the session");
+    }
+
+    #[tokio::test]
+    async fn test_run_unsubscribes_after_the_viewer_left() {
+        let (event_sender, mut event_rx) = tokio::sync::mpsc::channel(8);
+        let (response_tx, response_rx) = mpsc::channel(FLV_RESPONSE_CHANNEL_CAPACITY);
+
+        let mut session = HttpFlvSession::new(
+            "live".to_string(),
+            "room/stream".to_string(),
+            event_sender,
+            response_tx,
+        );
+
+        let session_task = tokio::spawn(async move { session.run().await });
+
+        let subscribe = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())
+            .await
+            .expect("subscribe event should be emitted")
+            .expect("event channel should stay open");
+
+        let result_sender = subscribe_result_sender(subscribe);
+
+        let (frame_tx, frame_rx) = mpsc::channel(256);
+        result_sender
+            .send(Ok((
+                crate::streamhub::define::DataReceiver {
+                    frame_receiver: Some(crate::streamhub::define::FrameDataReceiver::bounded(
+                        frame_rx,
+                    )),
+                    packet_receiver: None,
+                    video_codec: None,
+                },
+                None,
+            )))
+            .expect("subscribe response should be delivered");
+
+        // The viewer stops watching before a frame reached it.
+        drop(response_rx);
+        frame_tx
+            .send(FrameData::Audio {
+                timestamp: 0,
+                data: bytes::Bytes::from_static(b"frame"),
+            })
+            .await
+            .expect("frame send should succeed while receiver is alive");
+        frame_tx
+            .send(FrameData::Video {
+                timestamp: 0,
+                data: bytes::Bytes::from_static(b"frame"),
+            })
+            .await
+            .expect("frame send should succeed while receiver is alive");
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), session_task)
+            .await
+            .expect("session task should finish")
+            .expect("session task should join");
+        assert!(
+            result.is_ok(),
+            "a viewer that left is no failure of the session: {result:?}"
         );
 
         let unsubscribe = tokio::time::timeout(std::time::Duration::from_secs(1), event_rx.recv())

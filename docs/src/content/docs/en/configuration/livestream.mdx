@@ -390,6 +390,12 @@ If empty, SyncTV falls back only to the local bind address, which is suitable fo
 
 GOP cache helps new viewers start playback sooner without waiting for the next keyframe.
 
+WebRTC viewers start the same way. Once its connection is up, a WebRTC viewer is sent
+the video since the last key frame of the stream, then every packet from there on,
+whether the stream is published as packets (WHIP) or converted from frames. This holds
+up to 2,048 packets or 4 MiB per stream: with a key frame interval or a bitrate beyond
+it, a WebRTC viewer waits for the next key frame instead.
+
 `livestream.gop_cache_max_memory_mb` default: `100`.
 
 This is a per-stream limit. Total GOP cache memory can approach this value

@@ -245,7 +245,11 @@ async fn forward_rtp_packets(
             }
         };
         let packet = match packet_data {
-            PacketData::Video { timestamp, data } => RtpPacket {
+            PacketData::Video {
+                timestamp,
+                data,
+                keyframe,
+            } => RtpPacket {
                 data,
                 timestamp,
                 packet_type: RtpPacketType::Video as i32,
@@ -254,12 +258,14 @@ async fn forward_rtp_packets(
                     .and_then(VideoCodecReader::get)
                     .map_or(RtpVideoCodec::Unspecified, relay_video_codec)
                     as i32,
+                keyframe,
             },
             PacketData::Audio { timestamp, data } => RtpPacket {
                 data,
                 timestamp,
                 packet_type: RtpPacketType::Audio as i32,
                 video_codec: RtpVideoCodec::Unspecified as i32,
+                keyframe: false,
             },
         };
         let send_result = tokio::select! {
@@ -1160,6 +1166,7 @@ mod tests {
                     frame_receiver: None,
                     packet_receiver: Some(packet_rx),
                     video_codec: Some(stated.reader()),
+                    packet_start: None,
                 },
                 None,
             )))
@@ -1171,6 +1178,7 @@ mod tests {
             .send(PacketData::Video {
                 timestamp: 90_000,
                 data: Bytes::from_static(b"rtp-packet"),
+                keyframe: true,
             })
             .await?;
         let forwarded = timeout(Duration::from_secs(1), stream.next())
@@ -1178,6 +1186,7 @@ mod tests {
             .ok_or_else(|| test_error("RTP response stream closed"))??;
         assert_eq!(forwarded.packet_type, RtpPacketType::Video as i32);
         assert_eq!(forwarded.timestamp, 90_000);
+        assert!(forwarded.keyframe, "the key frame is stated on");
         assert_eq!(forwarded.data, Bytes::from_static(b"rtp-packet"));
         // The video codec the publisher stated travels with the video packets.
         assert_eq!(forwarded.video_codec, RtpVideoCodec::Av1 as i32);
@@ -1885,6 +1894,7 @@ mod tests {
                     ),
                     packet_receiver: None,
                     video_codec: None,
+                    packet_start: None,
                 },
                 None,
             )))

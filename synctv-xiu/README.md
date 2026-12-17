@@ -26,10 +26,17 @@ This crate is derived from [xiu](https://github.com/harlanc/xiu) by HarlanC, res
 
 ## WebRTC playback
 
-Every stream in `StreamHub` plays over WHEP. Streams published over WHIP or pulled
-from WHEP sources are forwarded as the RTP packets they arrive as. RTMP, SRT, RTSP,
-HTTP-FLV, and relay inputs arrive as FLV frames: one bridge per stream converts
-them for all of its viewers, and starts each viewer from the cached GOP.
+Every stream in `StreamHub` plays over WHEP, and every viewer starts from the last
+key frame: once its connection is up, it is sent the video packets since that key
+frame, then every packet of the stream from there on. While it connects it is sent
+nothing. Streams published over WHIP or pulled from WHEP sources are forwarded as the
+RTP packets they arrive as, and the hub keeps the packets since the last key frame of
+each of them, at most 2,048 packets or 4 MiB; a GOP beyond that leaves a viewer waiting
+for the next key frame. The cluster relay carries the key frame statement of a stream
+on its packets, so the viewers of any node start the same way. RTMP, SRT, RTSP,
+HTTP-FLV, and relay inputs arrive as FLV frames: one bridge per stream converts them
+for all of its viewers, and keeps the packets since the last key frame for the viewers
+that join.
 
 | Stream input | WebRTC |
 | --- | --- |

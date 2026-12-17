@@ -6,6 +6,7 @@ use super::{
         TransceiverEventExecuteResultSender, TransceiverEventReceiver, VideoCodecCell,
     },
     errors::{StreamHubError, StreamHubErrorValue},
+    packet_cache::PacketCache,
     statistics::{self, StatisticsStream},
     stream::StreamIdentifier,
     utils::Uuid,
@@ -58,6 +59,15 @@ pub(crate) struct FrameDataLoopContext {
     pub(crate) statistics_data: Arc<Mutex<StatisticsStream>>,
     pub(crate) publisher_activity: Option<Arc<PublisherActivityTracker>>,
     pub(crate) video_codec: VideoCodecCell,
+}
+
+/// What the packet loop of a stream shares between its packets.
+struct PacketDataLoopContext {
+    packet_senders: SubscriberMap<PacketDataSender>,
+    generation: Arc<AtomicU64>,
+    statistics_data: Arc<Mutex<StatisticsStream>>,
+    publisher_activity: Option<Arc<PublisherActivityTracker>>,
+    packet_cache: PacketCache,
 }
 
 /// How often to log per-subscriber drop warnings (every N drops).
@@ -122,6 +132,7 @@ pub(crate) struct StreamDataTransceiver {
     identifier: StreamIdentifier,
     publisher_activity: Option<Arc<PublisherActivityTracker>>,
     video_codec: VideoCodecCell,
+    packet_cache: PacketCache,
 }
 
 pub(crate) const PUBLISHER_ACTIVITY_INTERVAL: std::time::Duration =
@@ -189,7 +200,14 @@ impl StreamDataTransceiver {
             identifier,
             publisher_activity: None,
             video_codec: VideoCodecCell::default(),
+            packet_cache: PacketCache::new(),
         }
+    }
+
+    /// The video packets since the last key frame, for the viewers that join mid-GOP.
+    #[must_use]
+    pub(crate) fn packet_cache(&self) -> &PacketCache {
+        &self.packet_cache
     }
 
     /// The video codec the publisher states for the stream, for its packet subscribers.
@@ -357,46 +375,53 @@ impl StreamDataTransceiver {
 
     async fn receive_packet_data(
         data: Option<PacketData>,
-        packet_senders: &SubscriberMap<PacketDataSender>,
-        generation: &Arc<AtomicU64>,
+        context: &PacketDataLoopContext,
         cached_snapshot: &mut Vec<(Uuid, PacketDataSender, Arc<AtomicU64>)>,
         cached_gen: &mut u64,
-        statistics_data: &Arc<Mutex<StatisticsStream>>,
-        publisher_activity: Option<&PublisherActivityTracker>,
     ) {
-        if let Some(val) = data {
-            if let Some(activity) = publisher_activity {
-                activity.record();
-            }
-            let current_gen = generation.load(Ordering::Acquire);
-            if current_gen != *cached_gen {
-                let guard = packet_senders.lock().await;
-                *cached_snapshot = guard
-                    .iter()
-                    .map(|(id, sc)| (*id, sc.sender.clone(), Arc::clone(&sc.drop_count)))
-                    .collect();
-                drop(guard);
-                *cached_gen = current_gen;
-            }
-
-            if cached_snapshot.is_empty() {
-                return;
-            }
-
-            let closed_ids = Self::fan_out_packet(cached_snapshot, &val);
-
-            evict_closed_subscribers(packet_senders, generation, statistics_data, closed_ids).await;
+        let Some(val) = data else {
+            return;
+        };
+        if let Some(activity) = &context.publisher_activity {
+            activity.record();
         }
+        // The packet goes into the start of late viewers and out to the current ones
+        // under one lock: a viewer that takes its start in between gets every packet
+        // exactly once. The viewers are read under the lock too, so none that took its
+        // start before is missed.
+        let mut start = context.packet_cache.lock().await;
+        start.store(&val);
+        let current_gen = context.generation.load(Ordering::Acquire);
+        if current_gen != *cached_gen {
+            let guard = context.packet_senders.lock().await;
+            *cached_snapshot = guard
+                .iter()
+                .map(|(id, sc)| (*id, sc.sender.clone(), Arc::clone(&sc.drop_count)))
+                .collect();
+            drop(guard);
+            *cached_gen = current_gen;
+        }
+        let closed_ids = if cached_snapshot.is_empty() {
+            Vec::new()
+        } else {
+            Self::fan_out_packet(cached_snapshot, &val)
+        };
+        drop(start);
+
+        evict_closed_subscribers(
+            &context.packet_senders,
+            &context.generation,
+            &context.statistics_data,
+            closed_ids,
+        )
+        .await;
     }
 
     fn receive_packet_data_loop(
         mut exit: broadcast::Receiver<()>,
         mut receiver: PacketDataReceiver,
-        packet_senders: SubscriberMap<PacketDataSender>,
-        generation: Arc<AtomicU64>,
+        context: PacketDataLoopContext,
         event_sender: Option<mpsc::UnboundedSender<TransceiverEvent>>,
-        statistics_data: Arc<Mutex<StatisticsStream>>,
-        publisher_activity: Option<Arc<PublisherActivityTracker>>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut cached_snapshot: Vec<(Uuid, PacketDataSender, Arc<AtomicU64>)> = Vec::new();
@@ -410,27 +435,18 @@ impl StreamDataTransceiver {
                             request_synthetic_unpublish(event_sender.as_ref());
                             break;
                         }
-                        Self::receive_packet_data(
-                            data,
-                            &packet_senders,
-                            &generation,
-                            &mut cached_snapshot,
-                            &mut cached_gen,
-                            &statistics_data,
-                            publisher_activity.as_deref(),
-                        ).await;
+                        Self::receive_packet_data(data, &context, &mut cached_snapshot, &mut cached_gen)
+                            .await;
                     }
                     _ = exit.recv() => {
                         while let Ok(data) = receiver.try_recv() {
                             Self::receive_packet_data(
                                 Some(data),
-                                &packet_senders,
-                                &generation,
+                                &context,
                                 &mut cached_snapshot,
                                 &mut cached_gen,
-                                &statistics_data,
-                                publisher_activity.as_deref(),
-                            ).await;
+                            )
+                            .await;
                         }
                         break;
                     }
@@ -592,14 +608,18 @@ impl StreamDataTransceiver {
         }
 
         if let Some(receiver) = self.data_receiver.packet_receiver {
+            let context = PacketDataLoopContext {
+                packet_senders: self.id_to_packet_sender.clone(),
+                generation: Arc::clone(&self.packet_generation),
+                statistics_data: self.statistic_data.clone(),
+                publisher_activity: self.publisher_activity.clone(),
+                packet_cache: self.packet_cache.clone(),
+            };
             let handle = Self::receive_packet_data_loop(
                 tx.subscribe(),
                 receiver,
-                self.id_to_packet_sender.clone(),
-                Arc::clone(&self.packet_generation),
+                context,
                 Some(event_sender.clone()),
-                self.statistic_data.clone(),
-                self.publisher_activity.clone(),
             );
             tasks.spawn(async move {
                 handle

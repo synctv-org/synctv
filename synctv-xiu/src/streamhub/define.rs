@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 
 use {
     super::errors::StreamHubError,
+    super::packet_cache::PacketStart,
     super::stream::StreamIdentifier,
     super::utils::Uuid,
     async_trait::async_trait,
@@ -220,8 +221,18 @@ mod bytes_serde {
 /// Uses `Bytes` (immutable, O(1) clone) since packets are never mutated after creation.
 #[derive(Clone)]
 pub enum PacketData {
-    Video { timestamp: u32, data: Bytes },
-    Audio { timestamp: u32, data: Bytes },
+    Video {
+        timestamp: u32,
+        data: Bytes,
+        /// Whether the frame the packet belongs to is a key frame, which a viewer can
+        /// start from. The producer of the packets states it with the packet that ends
+        /// the frame; the packets before it state `false`.
+        keyframe: bool,
+    },
+    Audio {
+        timestamp: u32,
+        data: Bytes,
+    },
 }
 
 #[derive(Debug)]
@@ -407,6 +418,10 @@ pub type PacketDataReceiver = mpsc::Receiver<PacketData>;
 /// When full, new packets are dropped (non-blocking behavior).
 pub const PACKET_DATA_CHANNEL_CAPACITY: usize = 256;
 
+/// The capacity of the channel of a WebRTC viewer. It holds the video packets since the
+/// keyframe the viewer starts from, and what arrives until the viewer receives.
+pub const WHEP_VIEWER_PACKET_CHANNEL_CAPACITY: usize = 4_096;
+
 pub type StreamHubEventSender = mpsc::Sender<StreamHubEvent>;
 pub type StreamHubEventReceiver = mpsc::Receiver<StreamHubEvent>;
 
@@ -465,6 +480,10 @@ pub struct DataReceiver {
     /// The video codec of the stream as its publisher states it. A subscriber gets one;
     /// a publisher's own receiver leaves it out.
     pub video_codec: Option<VideoCodecReader>,
+    /// Where a WebRTC viewer starts once its connection is up: the packets since the
+    /// keyframe before that moment. Only such a viewer of a stream that reaches the hub
+    /// as packets gets one.
+    pub packet_start: Option<PacketStart>,
 }
 
 //A subscriber only needs to subscribe to one type of stream at a time

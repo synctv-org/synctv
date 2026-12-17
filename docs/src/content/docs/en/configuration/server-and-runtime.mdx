@@ -189,7 +189,7 @@ Container deployments usually use `/data` and mount it as a volume.
 
 ## Logging
 
-Top-level `logging` is the global catch-all output for the database, Redis, caches, proxies, realtime, outbox, migrations, startup, third-party dependencies, and all remaining targets. `server`, `health`, `metrics`, `management`, `cluster`, `livestream`, and `webrtc` use dedicated outputs. Each event enters exactly one output: dedicated targets enter their component output, and every remaining target enters the global output.
+Top-level `logging` is the global catch-all output for the database, Redis, caches, proxies, realtime, outbox, migrations, startup, third-party dependencies, and all remaining targets. `server`, `health`, `metrics`, `management`, `cluster`, `livestream`, and `webrtc` use dedicated outputs. Each event enters exactly one output: dedicated targets enter their component output, and every remaining target enters the global output. The `webrtc` component receives the WebRTC stack (`webrtc`, `rtc*`, `sdp`) and the built-in STUN server; what the server states about its WebRTC service enters the global output.
 
 | Field | Default | Purpose |
 | --- | --- | --- |
@@ -197,7 +197,7 @@ Top-level `logging` is the global catch-all output for the database, Redis, cach
 | `logging.format` | `text` | Global log format (`text` or `json`) |
 | `logging.output` | `stdout` | Global `stdout`, `stderr`, or file output |
 | `logging.color` | `auto` | Global color policy (`auto`, `always`, or `never`) |
-| `<component>.logging.level` | `info` (`warn` for metrics/cluster) | Component log level |
+| `<component>.logging.level` | `info` (`warn` for metrics/cluster, `error` for webrtc) | Component log level; webrtc stays at `error` until a connection problem is looked into |
 | `<component>.logging.format` | `text` | Component log format (`text` or `json`) |
 | `<component>.logging.output` | `stdout` | Independent `stdout`, `stderr`, or file output |
 | `<component>.logging.color` | `auto` | `auto`, `always`, or `never` |

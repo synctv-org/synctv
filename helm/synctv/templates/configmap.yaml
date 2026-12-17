@@ -478,7 +478,7 @@ data:
       {{- end }}
       filter_private_ice_candidates: {{ .Values.config.webrtc.filterPrivateIceCandidates }}
       logging:
-        level: {{ .Values.config.webrtc.logging.level | default "info" | quote }}
+        level: {{ .Values.config.webrtc.logging.level | default "error" | quote }}
         format: {{ .Values.config.webrtc.logging.format | default "text" | quote }}
         {{- if kindIs "map" .Values.config.webrtc.logging.output }}
         output:

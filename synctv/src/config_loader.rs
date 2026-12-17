@@ -930,7 +930,7 @@ mod tests {
         assert_eq!(config.management.logging.level, "info");
         assert_eq!(config.cluster.logging.level, "warn");
         assert_eq!(config.livestream.logging.level, "info");
-        assert_eq!(config.webrtc.logging.level, "info");
+        assert_eq!(config.webrtc.logging.level, "error");
     }
 
     #[cfg(target_os = "macos")]

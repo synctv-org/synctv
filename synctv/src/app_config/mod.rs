@@ -1447,7 +1447,13 @@ impl Default for WebRTCConfig {
             stun_host: "0.0.0.0".to_string(),
             stun_external_addr: String::new(),
             filter_private_ice_candidates: false,
-            logging: LoggingConfig::default(),
+            // The WebRTC stack logs a line for each state a session passes, and
+            // warns for every mDNS answer the network sends while a session
+            // connects. It stays at error until a connection is looked into.
+            logging: LoggingConfig {
+                level: "error".to_string(),
+                ..LoggingConfig::default()
+            },
         }
     }
 }

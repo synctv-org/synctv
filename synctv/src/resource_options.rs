@@ -100,14 +100,40 @@ pub fn logging_options(config: &AppConfig) -> LoggingOptions {
             component_logging(
                 "webrtc",
                 &config.webrtc.logging,
-                vec![
-                    "synctv::bootstrap::webrtc".to_string(),
-                    "synctv_core::service::stun_server".to_string(),
-                ],
+                WEBRTC_STACK_TARGETS
+                    .iter()
+                    .copied()
+                    .map(ToString::to_string)
+                    .chain(["synctv_core::service::stun_server".to_string()])
+                    .collect(),
             ),
         ],
     }
 }
+
+/// The WebRTC stack, with the STUN server its sessions may use. A session of the
+/// stack logs each state it passes, and warns for every mDNS answer the network
+/// sends while it connects.
+const WEBRTC_STACK_TARGETS: [&str; 18] = [
+    "webrtc",
+    "rtc",
+    "rtc_crypto",
+    "rtc_datachannel",
+    "rtc_dtls",
+    "rtc_ice",
+    "rtc_interceptor",
+    "rtc_mdns",
+    "rtc_media",
+    "rtc_rtcp",
+    "rtc_rtp",
+    "rtc_sctp",
+    "rtc_sdp",
+    "rtc_shared",
+    "rtc_srtp",
+    "rtc_stun",
+    "rtc_turn",
+    "sdp",
+];
 
 fn component_logging(
     name: &str,
@@ -798,10 +824,25 @@ mod tests {
                 .iter()
                 .any(|target| target == "synctv_xiu")
         );
+        let webrtc = targets_for("webrtc");
         assert!(
-            targets_for("webrtc")
+            webrtc
                 .iter()
                 .any(|target| target == "synctv_core::service::stun_server")
         );
+        // The level of the component reaches the WebRTC stack, and what the server
+        // states about its WebRTC service is logged with the server.
+        for target in ["rtc_ice", "webrtc"] {
+            assert!(
+                webrtc.iter().any(|owned| owned.as_str() == target),
+                "the webrtc component must own {target}"
+            );
+        }
+        assert!(options.components.iter().all(|component| {
+            !component
+                .targets
+                .iter()
+                .any(|target| target == "synctv::bootstrap::webrtc")
+        }));
     }
 }

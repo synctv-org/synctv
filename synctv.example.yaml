@@ -899,7 +899,10 @@ webrtc:
   # Filter private/internal ICE candidates before sending them to clients.
   filter_private_ice_candidates: false
   logging:
-    level: "info"
+    # The WebRTC stack logs a line for each state a session passes, and warns for
+    # every mDNS answer the network sends while a session connects. Keep it at
+    # "error" unless a connection problem is looked into.
+    level: "error"
     format: "text"
     output: "stdout"
     color: "auto"

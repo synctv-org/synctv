@@ -696,8 +696,10 @@ config:
     stunExternalAddr: ""
     ## External ICE servers are configured dynamically via the settings API.
     filterPrivateIceCandidates: false
+    ## The WebRTC stack logs a line for each state a session passes, so it
+    ## stays at error unless a connection problem is looked into.
     logging:
-      level: info
+      level: error
       format: text
       output: stdout
       color: auto

@@ -6,7 +6,7 @@
 //! Derived from the WHEP sender of xiu by HarlanC.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -99,14 +99,12 @@ struct MediaProbe {
     probed: bool,
 }
 
-/// A viewer attached to the bridge of a stream.
+/// A viewer attached to the bridge of a stream. It gets no packet until the session
+/// of the viewer takes its start, once the connection of the viewer is up.
 pub struct BridgeViewer {
     /// To release the viewer when its session ends.
     pub id: Uuid,
     pub receiver: PacketDataReceiver,
-    /// RTP packets queued for the viewer before it attached: the frames since the last
-    /// keyframe, through which its playback starts without waiting for the next one.
-    pub queued: usize,
     pub media: BridgeMedia,
     pub bridge: Arc<RtpBridge>,
 }
@@ -114,6 +112,8 @@ pub struct BridgeViewer {
 struct Viewer {
     id: Uuid,
     sender: mpsc::Sender<PacketData>,
+    /// The viewer took its start, and gets the packets of the stream.
+    started: bool,
     /// The viewer missed part of a frame, and gets no video until the next keyframe.
     needs_keyframe: bool,
 }
@@ -587,11 +587,14 @@ impl RtpBridge {
         self.leave_state(self.state.lock());
     }
 
-    /// Sends packets to every viewer. A viewer that misses part of a video frame gets no
-    /// video until the next keyframe, which it can decode from.
+    /// Sends packets to every viewer that took its start. A viewer that misses part of
+    /// a video frame gets no video until the next keyframe, which it can decode from.
     fn send(state: &mut BridgeState, packets: &[PacketData], keyframe: Option<bool>) {
         let mut closed = Vec::new();
         for viewer in &mut state.viewers {
+            if !viewer.started {
+                continue;
+            }
             let mut incomplete = false;
             if keyframe == Some(false) && viewer.needs_keyframe {
                 continue;
@@ -624,25 +627,40 @@ impl RtpBridge {
         if state.finished {
             return Err(BridgeError::StreamEnded);
         }
-        // The queue is larger than the cache, so the frames already queued always fit.
-        for packet in &state.gop {
-            let _ = sender.try_send(packet.clone());
-        }
         let id = Uuid::new();
-        let needs_keyframe = state.gop.is_empty();
         state.viewers.push(Viewer {
             id,
             sender,
-            needs_keyframe,
+            started: false,
+            needs_keyframe: false,
         });
         state.interest = state.interest.saturating_sub(1);
         Ok(BridgeViewer {
             id,
             receiver,
-            queued: state.gop.len(),
             media: state.media.clone(),
             bridge: Arc::clone(self),
         })
+    }
+
+    /// The packets a viewer starts from, once its connection is up: the video packets
+    /// since the last keyframe. From then on it gets every packet of the stream.
+    pub fn start(&self, viewer: Uuid, receiver: &mut PacketDataReceiver) -> VecDeque<PacketData> {
+        let mut state = self.state.lock();
+        // A stream that has no keyframe yet is followed from its next one.
+        let from_next_keyframe = state.gop.is_empty();
+        let Some(viewer) = state
+            .viewers
+            .iter_mut()
+            .find(|current| current.id == viewer)
+        else {
+            return VecDeque::new();
+        };
+        // The viewer got nothing so far.
+        debug_assert!(receiver.is_empty());
+        viewer.started = true;
+        viewer.needs_keyframe = from_next_keyframe;
+        state.gop.iter().cloned().collect()
     }
 
     /// Releases a viewer. A bridge without viewers unsubscribes from its stream.
@@ -879,6 +897,12 @@ mod tests {
             .collect()
     }
 
+    /// The packets the viewer starts from, as its session takes them once its
+    /// connection is up.
+    fn start(viewer: &mut BridgeViewer) -> Vec<PacketData> {
+        viewer.bridge.start(viewer.id, &mut viewer.receiver).into()
+    }
+
     /// The next packet of a viewer, or `None` when its stream ended.
     async fn next(receiver: &mut PacketDataReceiver) -> Option<PacketData> {
         tokio::time::timeout(Duration::from_secs(5), receiver.recv())
@@ -927,31 +951,56 @@ mod tests {
             }
         );
         assert_eq!(registry.len(), 1);
-        // The keyframe with its parameter sets, and the two frames that follow it.
-        assert_eq!(first.queued, 5);
-        let queued = payloads(&receive_video(&mut first.receiver, 5).await);
+        // The viewer starts from the keyframe, with its parameter sets and the frames
+        // that follow it.
+        let packets = start(&mut first);
         assert_eq!(
-            queued,
+            payloads(&packets)[..2],
+            [&SPS[..], &PPS[..]],
+            "the start goes back to the parameter sets"
+        );
+        assert_eq!(
+            payloads(&packets),
             [
                 &SPS[..],
                 &PPS[..],
                 &[0x65, 0][..],
                 &[0x41, 40][..],
-                &[0x41, 80][..]
+                &[0x41, 80][..],
             ]
         );
 
-        // A frame published after the viewer attached arrives live.
+        // A frame published after the viewer started arrives live.
         publish_video(&publisher, 120, 0).await;
         let live = receive_video(&mut first.receiver, 1).await;
         assert_eq!(payloads(&live), [&[0x41, 120][..]]);
 
-        let second = registry
+        let mut second = registry
             .attach(ROOM, MEDIA, "192.0.2.1:1001")
             .await
             .expect("a second viewer attaches");
         assert!(Arc::ptr_eq(&first.bridge, &second.bridge));
-        assert_eq!(second.queued, 6);
+        // A viewer gets nothing until its session takes its start.
+        publish_video(&publisher, 160, 0).await;
+        let live = receive_video(&mut first.receiver, 1).await;
+        assert_eq!(payloads(&live), [&[0x41, 160][..]], "the stream goes on");
+        assert!(
+            second.receiver.try_recv().is_err(),
+            "nothing reaches a viewer before its start"
+        );
+        assert_eq!(
+            payloads(&start(&mut second)),
+            [
+                &SPS[..],
+                &PPS[..],
+                &[0x65, 0][..],
+                &[0x41, 40][..],
+                &[0x41, 80][..],
+                &[0x41, 120][..],
+                &[0x41, 160][..],
+            ],
+            "a viewer that joins later starts from the same keyframe"
+        );
 
         // Without viewers the bridge unsubscribes from its stream. A viewer that comes
         // back gets a new bridge, and the frames the stream hub still has cached.
@@ -960,24 +1009,36 @@ mod tests {
         assert_eq!(registry.len(), 1, "a viewer is still attached");
         bridge.detach(second.id).await;
         assert_eq!(registry.len(), 0);
-        publish_video(&publisher, 160, 0).await;
-        let third = registry
+        publish_video(&publisher, 200, 0).await;
+        let mut third = registry
             .attach(ROOM, MEDIA, "192.0.2.1:1002")
             .await
             .expect("a viewer attaches to a new bridge");
         assert!(!Arc::ptr_eq(&bridge, &third.bridge));
-        assert_eq!(third.queued, 7);
+        let mut got = payloads(&start(&mut third));
 
-        // The publisher ends, and the viewers' channels close.
+        // The publisher ends, and the viewer's channel closes.
         drop(publisher);
         let mut receiver = third.receiver;
-        for _ in 0..third.queued {
-            assert!(
-                next(&mut receiver).await.is_some(),
-                "the queued frames arrive"
-            );
+        while let Some(packet) = next(&mut receiver).await {
+            if let packet @ PacketData::Video { .. } = &packet {
+                got.push(payloads(std::slice::from_ref(packet))[0].clone());
+            }
         }
-        assert!(next(&mut receiver).await.is_none());
+        assert_eq!(
+            got,
+            [
+                &SPS[..],
+                &PPS[..],
+                &[0x65, 0][..],
+                &[0x41, 40][..],
+                &[0x41, 80][..],
+                &[0x41, 120][..],
+                &[0x41, 160][..],
+                &[0x41, 200][..],
+            ],
+            "the new bridge starts the viewer from the frames the stream hub cached"
+        );
         hub.abort();
     }
 
@@ -1021,6 +1082,7 @@ mod tests {
             .await
             .expect("a viewer attaches");
         assert!(viewer.media.audio);
+        let _ = start(&mut viewer);
 
         let mut encoded = vec![0_u8; 2_048];
         let mut silence = vec![0_i16; 1_024 * 2];
@@ -1147,7 +1209,7 @@ mod tests {
             .await
             .expect("a viewer attaches");
         assert_eq!(viewer.media.video, Some(VideoCodec::AV1));
-        let packets = receive_video(&mut viewer.receiver, viewer.queued).await;
+        let packets = start(&mut viewer);
 
         // The OBUs of the two frames, and the marker that ends each of them.
         let mut kinds = Vec::new();
@@ -1255,7 +1317,9 @@ mod tests {
             .await
             .expect("a viewer attaches");
         assert!(!viewer.media.video_reordered);
-        let packets = receive_video(&mut viewer.receiver, 5).await;
+        let mut packets = start(&mut viewer);
+        assert!(packets.len() >= 5, "the frames since the keyframe");
+        packets.truncate(5);
         let timestamps: Vec<u32> = packets
             .iter()
             .map(|packet| match packet {

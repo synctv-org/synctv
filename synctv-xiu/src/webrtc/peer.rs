@@ -1,4 +1,7 @@
-use std::{future::Future, io::Cursor, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque, future::Future, io::Cursor, net::IpAddr, pin::Pin, sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -46,13 +49,18 @@ use webrtc::{
 
 use crate::{
     rtmp::auth::RtmpStreamMode,
-    streamhub::define::{
-        FrameData, FrameDataSender, MediaInfo, PacketData, PacketDataReceiver, PacketDataSender,
-        VideoCodecType,
+    streamhub::{
+        PacketStart,
+        define::{
+            FrameData, FrameDataSender, MediaInfo, PacketData, PacketDataReceiver,
+            PacketDataSender, VideoCodecType,
+        },
+        utils::Uuid,
     },
 };
 
 use super::{
+    bridge::RtpBridge,
     media::{TrackFrameEncoder, sprop_parameter_sets},
     packetizer::VideoCodec,
 };
@@ -1089,10 +1097,21 @@ fn spawn_track_reader(
                 }
             };
             marshaled.truncate(marshaled_len);
+            // The packet that ends a frame states whether the frame is a key frame. The
+            // stream hub keeps the packets since the key frame for the viewers that
+            // join the stream later.
+            let (frames, keyframe) = match frame_encoder.push(&rtp_packet) {
+                Ok(frames) => (frames, frame_encoder.ended_frame_is_key() == Some(true)),
+                Err(error) => {
+                    warn!(%error, "failed to convert WebRTC RTP for FLV/HLS");
+                    (Vec::new(), false)
+                }
+            };
             let packet = match kind {
                 RtpCodecKind::Video => PacketData::Video {
                     timestamp: rtp_packet.header.timestamp,
                     data: Bytes::from(marshaled),
+                    keyframe,
                 },
                 RtpCodecKind::Audio => PacketData::Audio {
                     timestamp: rtp_packet.header.timestamp,
@@ -1113,13 +1132,6 @@ fn spawn_track_reader(
                     break;
                 }
             }
-            let frames = match frame_encoder.push(&rtp_packet) {
-                Ok(frames) => frames,
-                Err(error) => {
-                    warn!(%error, "failed to convert WebRTC RTP for FLV/HLS");
-                    continue;
-                }
-            };
             for frame in frames {
                 match tokio::time::timeout(FRAME_SEND_TIMEOUT, frame_sender.send(frame)).await {
                     Ok(Ok(())) => {}
@@ -1347,41 +1359,73 @@ impl BurstPacer {
     }
 }
 
+/// Where a viewer starts once its connection is up, with the video packets since the
+/// key frame before that moment.
+#[derive(Clone)]
+pub enum ViewerStart {
+    /// A stream that reaches the stream hub as packets.
+    Packets(PacketStart),
+    /// A stream the bridge converts from frames, and the viewer the bridge attached.
+    Frames {
+        bridge: Arc<RtpBridge>,
+        viewer: Uuid,
+    },
+    /// A stream the hub states no start for: the viewer gets the packets from the
+    /// moment its connection is up on, and decodes from the next key frame.
+    Live,
+}
+
+impl std::fmt::Debug for ViewerStart {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ViewerStart")
+    }
+}
+
+impl ViewerStart {
+    /// The video packets since the key frame before this moment, oldest first. What
+    /// reached the viewer's channel before is dropped, since the packets include it.
+    async fn start(&self, receiver: &mut PacketDataReceiver) -> VecDeque<PacketData> {
+        match self {
+            Self::Packets(start) => start.start(receiver).await,
+            Self::Frames { bridge, viewer } => bridge.start(*viewer, receiver),
+            Self::Live => {
+                while receiver.try_recv().is_ok() {}
+                VecDeque::new()
+            }
+        }
+    }
+}
+
 fn spawn_packet_writer(
     mut receiver: PacketDataReceiver,
     audio: Option<OutgoingTrack>,
     video: Option<OutgoingTrack>,
-    // The packets queued before the session existed: the frames since the last keyframe.
-    queued: usize,
     cancel_token: CancellationToken,
     mut connection_state: watch::Receiver<RTCPeerConnectionState>,
+    start: ViewerStart,
 ) {
     tokio::spawn(async move {
         // Until the handshake with the viewer completes, the peer connection has no key
-        // to protect packets with, and drops every packet it is handed. The queued frames
-        // are consecutive from a keyframe, so the viewer keeps what arrives until it is
-        // connected, and sends it all then. What arrives for any other viewer before its
-        // connection cannot be decoded without a keyframe: it is dropped, and the viewer
-        // starts from the next one, at no delay.
-        if queued > 0 && !until_connected(&mut connection_state, &cancel_token).await {
+        // to protect packets with, and drops every packet it is handed. The viewer holds
+        // nothing while it connects: what reaches it is dropped. Once its connection is
+        // up, it starts from the key frame before that moment and gets every packet from
+        // there on, so it plays at once, and at no delay.
+        if !until_connected(&mut connection_state, &cancel_token, &mut receiver).await {
+            cancel_token.cancel();
             return;
         }
-        let mut pacer = BurstPacer::new(queued.max(receiver.len()));
-        let mut connected = carries_media(&mut connection_state);
+        let mut start = start.start(&mut receiver).await.into_iter();
+        let burst = start.len().max(receiver.len());
+        let mut pacer = BurstPacer::new(burst);
         loop {
+            // What is left of the start goes out first, then the packets of the stream.
             let packet = tokio::select! {
                 () = cancel_token.cancelled() => break,
-                packet = receiver.recv() => packet,
+                packet = next_packet(&mut start, &mut receiver) => packet,
             };
             let Some(packet) = packet else {
                 break;
             };
-            if !connected {
-                if !carries_media(&mut connection_state) {
-                    continue;
-                }
-                connected = true;
-            }
             let (data, target) = match packet {
                 PacketData::Audio { data, .. } => (data, audio.as_ref()),
                 PacketData::Video { data, .. } => (data, video.as_ref()),
@@ -1414,6 +1458,17 @@ fn spawn_packet_writer(
     });
 }
 
+/// The next packet of a viewer: what is left of its start, then the stream's.
+async fn next_packet(
+    start: &mut std::collections::vec_deque::IntoIter<PacketData>,
+    receiver: &mut PacketDataReceiver,
+) -> Option<PacketData> {
+    if let Some(packet) = start.next() {
+        return Some(packet);
+    }
+    receiver.recv().await
+}
+
 /// Whether the peer connection carries media to the peer: it was connected, and has not
 /// failed since.
 fn carries_media(connection_state: &mut watch::Receiver<RTCPeerConnectionState>) -> bool {
@@ -1423,17 +1478,24 @@ fn carries_media(connection_state: &mut watch::Receiver<RTCPeerConnectionState>)
     )
 }
 
-/// Waits until the peer connection carries media. Returns `false` when the session ends
-/// before that happens.
+/// Waits until the peer connection carries media, dropping what reaches the viewer's
+/// channel meanwhile. Returns `false` when the session ends before that happens.
 async fn until_connected(
     connection_state: &mut watch::Receiver<RTCPeerConnectionState>,
     cancel_token: &CancellationToken,
+    receiver: &mut PacketDataReceiver,
 ) -> bool {
     while !carries_media(connection_state) {
         tokio::select! {
             () = cancel_token.cancelled() => return false,
             changed = connection_state.changed() => {
                 if changed.is_err() {
+                    return false;
+                }
+            }
+            // The viewer cannot receive yet, and starts from a key frame later.
+            packet = receiver.recv() => {
+                if packet.is_none() {
                     return false;
                 }
             }
@@ -1603,14 +1665,14 @@ fn video_codec_capability(codec: VideoCodec) -> RTCRtpCodec {
     capability
 }
 
-/// Answers a WHEP offer with the media of a stream. `queued` is the number of RTP
-/// packets the viewer has waiting, the frames since the last keyframe: they go out
-/// spread over time once the viewer is connected.
+/// Answers a WHEP offer with the media of a stream. Once the connection of the viewer
+/// is up, it starts with what `start` holds, the video packets since the last keyframe,
+/// which go out spread over time, and gets the packets of the stream from there on.
 pub async fn create_whep_session(
     offer_sdp: &str,
     packet_receiver: PacketDataReceiver,
     media: WhepMedia,
-    queued: usize,
+    start: ViewerStart,
     config: &WebRtcConfig,
 ) -> Result<PeerSession, WebRtcError> {
     let (offer, media, h264_formats) = validate_whep_offer(offer_sdp, media, config)?;
@@ -1705,9 +1767,9 @@ pub async fn create_whep_session(
         packet_receiver,
         audio,
         video,
-        queued,
         cancel_token.clone(),
         peer.connection_state,
+        start,
     );
     Ok(PeerSession {
         answer_sdp,
@@ -1729,6 +1791,11 @@ mod tests {
     use crate::flv::define::avc_packet_type;
 
     use super::*;
+
+    /// The start of a viewer of a stream that holds no key frame to start from.
+    fn live_start() -> ViewerStart {
+        ViewerStart::Packets(crate::streamhub::packet_cache::PacketCache::new().reader())
+    }
 
     async fn wait_for_connected(peer: &ManagedPeer, timeout: Duration) -> Result<()> {
         let mut connection_state = peer.connection_state.clone();
@@ -2440,7 +2507,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::H264),
                 audio: true,
             },
-            0,
+            live_start(),
             &config,
         )
         .await?;
@@ -2592,7 +2659,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::AV1),
                 audio: true,
             },
-            0,
+            live_start(),
             &config,
         )
         .await?;
@@ -3279,7 +3346,11 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         if audio {
             PacketData::Audio { timestamp: 0, data }
         } else {
-            PacketData::Video { timestamp: 0, data }
+            PacketData::Video {
+                timestamp: 0,
+                data,
+                keyframe: false,
+            }
         }
     }
 
@@ -3365,7 +3436,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::H264),
                 audio: true,
             },
-            0,
+            live_start(),
             &config,
         )
         .await?;
@@ -3402,20 +3473,27 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
     }
 
     #[tokio::test]
-    async fn the_frames_queued_for_a_whep_viewer_go_out_once_it_is_connected() -> Result<()> {
+    async fn a_whep_viewer_starts_from_the_key_frame_once_it_is_connected() -> Result<()> {
+        use crate::streamhub::packet_cache::PacketCache;
+
         let config = WebRtcConfig {
             ssrf_guard: SsrfGuard::disabled(),
             ..WebRtcConfig::default()
         };
-        let (packets, packet_receiver) = mpsc::channel(4_096);
-        // A viewer that joins mid-GOP starts with the frames since the last keyframe,
-        // which are queued before it has a connection.
+        let (packets, packet_receiver) = mpsc::channel(256);
+        // A viewer joins a stream mid-GOP. The stream hub keeps the video packets since
+        // the key frame, a frame the stream states with the packet that ends it.
+        let cache = Arc::new(PacketCache::new());
         let payloads: Vec<Vec<u8>> = (0..30_u8).map(|sequence| vec![sequence; 60]).collect();
+        let mut state = cache.lock().await;
         for (sequence, payload) in payloads.iter().enumerate() {
-            packets
-                .send(bridge_packet(false, sequence as u16, payload))
-                .await?;
+            let mut packet = bridge_packet(false, sequence as u16, payload);
+            if let PacketData::Video { keyframe, .. } = &mut packet {
+                *keyframe = sequence + 1 == payloads.len();
+            }
+            state.store(&packet);
         }
+        drop(state);
         let (viewer, offer, mut video_receiver, _) = whep_viewer(&config, VideoCodec::H264).await?;
         let whep = create_whep_session(
             &offer,
@@ -3424,17 +3502,23 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::H264),
                 audio: false,
             },
-            payloads.len(),
+            ViewerStart::Packets(cache.reader()),
             &config,
         )
         .await?;
+        // What reaches the viewer before its connection is up goes out to nothing.
+        for sequence in 200..205 {
+            packets
+                .send(bridge_packet(false, sequence, &[0xee; 10]))
+                .await?;
+        }
         viewer
             .connection
             .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
             .await?;
         wait_for_connected(&viewer, Duration::from_secs(5)).await?;
 
-        // Each queued frame arrives once, in order.
+        // Each packet since the key frame arrives once, in order.
         let received = tokio::time::timeout(Duration::from_secs(5), async {
             let mut received = Vec::new();
             while received.len() < payloads.len() {
@@ -3443,18 +3527,62 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
             received
         })
         .await
-        .map_err(|_| anyhow!("timed out waiting for the queued frames"))?;
+        .map_err(|_| anyhow!("timed out waiting for the frames since the key frame"))?;
         for (packet, payload) in received.into_iter().zip(&payloads) {
             let packet = packet.expect("the stream of the viewer is live");
             assert_eq!(packet.payload, payload[..]);
         }
-        // And the frames that follow.
-        assert_eq!(
+        // And the packets that follow, none of before the connection among them.
+        for packet in
             send_until_received(&packets, &mut video_receiver, false, &[0x65, 0x88, 0x84], 3)
                 .await?
-                .len(),
-            3
-        );
+        {
+            assert_eq!(packet.payload, &[0x65, 0x88, 0x84][..]);
+        }
+        whep.close().await?;
+        viewer.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_viewer_of_a_stream_with_no_start_gets_the_packets_from_its_connection_on()
+    -> Result<()> {
+        let config = WebRtcConfig {
+            ssrf_guard: SsrfGuard::disabled(),
+            ..WebRtcConfig::default()
+        };
+        let (packets, packet_receiver) = mpsc::channel(256);
+        let (viewer, offer, mut video_receiver, _) = whep_viewer(&config, VideoCodec::H264).await?;
+        let whep = create_whep_session(
+            &offer,
+            packet_receiver,
+            WhepMedia {
+                video: Some(VideoCodec::H264),
+                audio: false,
+            },
+            ViewerStart::Live,
+            &config,
+        )
+        .await?;
+        for sequence in 200..205 {
+            packets
+                .send(bridge_packet(false, sequence, &[0xee; 10]))
+                .await?;
+        }
+        viewer
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(whep.answer_sdp.clone())?)
+            .await?;
+        wait_for_connected(&viewer, Duration::from_secs(5)).await?;
+
+        // None of what reached the viewer before its connection is up arrives: it
+        // starts mid-GOP. The packets after it do.
+        for packet in
+            send_until_received(&packets, &mut video_receiver, false, &[0x65, 0x88, 0x84], 3)
+                .await?
+        {
+            assert_eq!(packet.payload, &[0x65, 0x88, 0x84][..]);
+        }
         whep.close().await?;
         viewer.connection.close().await?;
         Ok(())
@@ -3477,7 +3605,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::H265),
                 audio: false,
             },
-            0,
+            live_start(),
             &config,
         )
         .await?;
@@ -3533,7 +3661,7 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
                 video: Some(VideoCodec::AV1),
                 audio: false,
             },
-            0,
+            live_start(),
             &config,
         )
         .await?;

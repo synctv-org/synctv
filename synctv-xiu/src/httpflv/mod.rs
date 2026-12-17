@@ -775,6 +775,7 @@ mod tests {
                     )),
                     packet_receiver: None,
                     video_codec: None,
+                    packet_start: None,
                 },
                 None,
             )))

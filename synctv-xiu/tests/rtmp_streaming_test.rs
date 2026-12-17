@@ -126,6 +126,7 @@ async fn test_streams_hub_publish_and_subscribe() {
         frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
         packet_receiver: None,
         video_codec: None,
+        packet_start: None,
     };
 
     // Publish
@@ -144,6 +145,7 @@ async fn test_streams_hub_publish_and_subscribe() {
         frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver2)),
         packet_receiver: None,
         video_codec: None,
+        packet_start: None,
     };
 
     let result2 = hub.publish(
@@ -245,6 +247,7 @@ async fn test_streams_hub_broadcast_event() {
         frame_receiver: Some(FrameDataReceiver::bounded(frame_receiver)),
         packet_receiver: None,
         video_codec: None,
+        packet_start: None,
     };
 
     // Publish should trigger a broadcast event

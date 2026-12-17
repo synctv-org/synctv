@@ -106,6 +106,7 @@ fn decode_rtp_packet(packet: RtpPacket) -> Option<(PacketData, Option<VideoCodec
             PacketData::Video {
                 timestamp: packet.timestamp,
                 data: packet.data,
+                keyframe: packet.keyframe,
             },
             video_codec,
         )),
@@ -677,18 +678,20 @@ mod tests {
     }
 
     #[test]
-    fn a_relayed_video_packet_carries_the_codec_its_publisher_stated() {
+    fn a_relayed_video_packet_carries_what_its_publisher_stated() {
         let packet = RtpPacket {
             data: bytes::Bytes::from_static(b"av1"),
             timestamp: 90_000,
             packet_type: RtpPacketType::Video as i32,
             video_codec: RtpVideoCodec::Av1 as i32,
+            keyframe: true,
         };
         let (data, codec) = decode_rtp_packet(packet).expect("a video packet");
         assert!(matches!(
             data,
             PacketData::Video {
                 timestamp: 90_000,
+                keyframe: true,
                 ..
             }
         ));
@@ -705,6 +708,7 @@ mod tests {
                 } else {
                     RtpVideoCodec::Unspecified as i32
                 },
+                keyframe: false,
             };
             let (_, codec) = decode_rtp_packet(packet).expect("a packet of a known kind");
             assert_eq!(codec, None, "{packet_type:?}");

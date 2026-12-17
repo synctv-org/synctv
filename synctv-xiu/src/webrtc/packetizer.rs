@@ -153,7 +153,7 @@ impl VideoPacketizer {
         let packets = payloads
             .into_iter()
             .enumerate()
-            .map(|(index, payload)| self.rtp_packet(payload, timestamp, index == last))
+            .map(|(index, payload)| self.rtp_packet(payload, timestamp, index == last, keyframe))
             .collect();
         Some((packets, keyframe))
     }
@@ -209,7 +209,7 @@ impl VideoPacketizer {
             with_parameter_sets.append(&mut access_unit);
             access_unit = with_parameter_sets;
         }
-        let packets = self.emit_access_unit(&access_unit, timestamp, config.codec);
+        let packets = self.emit_access_unit(&access_unit, timestamp, config.codec, keyframe);
         Some((packets, keyframe))
     }
 
@@ -218,6 +218,7 @@ impl VideoPacketizer {
         access_unit: &[Bytes],
         timestamp: u32,
         codec: VideoCodec,
+        key_frame: bool,
     ) -> Vec<PacketData> {
         let Some(last) = access_unit.len().checked_sub(1) else {
             return Vec::new();
@@ -226,14 +227,14 @@ impl VideoPacketizer {
         for (index, nalu) in access_unit.iter().enumerate() {
             let last_of_frame = index == last;
             if nalu.len() <= MAX_RTP_PAYLOAD {
-                packets.push(self.rtp_packet(nalu.clone(), timestamp, last_of_frame));
+                packets.push(self.rtp_packet(nalu.clone(), timestamp, last_of_frame, key_frame));
             } else {
                 match codec {
                     VideoCodec::H264 => {
-                        self.fragment_h264(nalu, timestamp, last_of_frame, &mut packets);
+                        self.fragment_h264(nalu, timestamp, last_of_frame, key_frame, &mut packets);
                     }
                     VideoCodec::H265 => {
-                        self.fragment_h265(nalu, timestamp, last_of_frame, &mut packets);
+                        self.fragment_h265(nalu, timestamp, last_of_frame, key_frame, &mut packets);
                     }
                     VideoCodec::AV1 => {}
                 }
@@ -248,6 +249,7 @@ impl VideoPacketizer {
         nalu: &[u8],
         timestamp: u32,
         last_of_frame: bool,
+        key_frame: bool,
         packets: &mut Vec<PacketData>,
     ) {
         let indicator = (nalu[0] & 0xe0) | H264_FU_A;
@@ -267,7 +269,12 @@ impl VideoPacketizer {
             payload.put_u8(indicator);
             payload.put_u8(header);
             payload.extend_from_slice(&nalu[offset..end]);
-            packets.push(self.rtp_packet(payload.freeze(), timestamp, last_of_frame && is_end));
+            packets.push(self.rtp_packet(
+                payload.freeze(),
+                timestamp,
+                last_of_frame && is_end,
+                key_frame,
+            ));
             offset = end;
         }
     }
@@ -278,6 +285,7 @@ impl VideoPacketizer {
         nalu: &[u8],
         timestamp: u32,
         last_of_frame: bool,
+        key_frame: bool,
         packets: &mut Vec<PacketData>,
     ) {
         let indicator = (nalu[0] & 0x81) | (H265_FU << 1);
@@ -298,12 +306,23 @@ impl VideoPacketizer {
             payload.put_u8(nalu[1]);
             payload.put_u8(header);
             payload.extend_from_slice(&nalu[offset..end]);
-            packets.push(self.rtp_packet(payload.freeze(), timestamp, last_of_frame && is_end));
+            packets.push(self.rtp_packet(
+                payload.freeze(),
+                timestamp,
+                last_of_frame && is_end,
+                key_frame,
+            ));
             offset = end;
         }
     }
 
-    fn rtp_packet(&mut self, payload: Bytes, timestamp: u32, marker: bool) -> PacketData {
+    fn rtp_packet(
+        &mut self,
+        payload: Bytes,
+        timestamp: u32,
+        marker: bool,
+        key_frame: bool,
+    ) -> PacketData {
         let sequence = self.sequence;
         self.sequence = self.sequence.wrapping_add(1);
         let packet = Packet {
@@ -320,7 +339,12 @@ impl VideoPacketizer {
         let data = packet
             .marshal()
             .map_or_else(|_| Bytes::new(), bytes::BytesMut::freeze);
-        PacketData::Video { timestamp, data }
+        // The frame is stated with the packet that ends it.
+        PacketData::Video {
+            timestamp,
+            data,
+            keyframe: key_frame && marker,
+        }
     }
 }
 

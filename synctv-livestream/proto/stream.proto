@@ -101,6 +101,9 @@ message RtpPacket {
     RtpPacketType packet_type = 3;
     // The video codec of the stream, as its publisher stated it. Set on video packets.
     RtpVideoCodec video_codec = 4;
+    // Whether the frame the packet belongs to is a key frame, which a viewer can start
+    // from. Set on the video packet that ends the frame.
+    bool keyframe = 5;
 }
 
 enum RtpPacketType {

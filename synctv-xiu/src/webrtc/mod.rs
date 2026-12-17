@@ -12,6 +12,6 @@ mod peer;
 pub use bridge::{BridgeError, BridgeMedia, BridgeViewer, RtpBridge, RtpBridgeRegistry};
 pub use packetizer::VideoCodec;
 pub use peer::{
-    PeerSession, WebRtcConfig, WebRtcError, WebRtcIceServer, WhepClientSession, WhepMedia,
-    create_whep_client_session, create_whep_session, create_whip_session,
+    PeerSession, ViewerStart, WebRtcConfig, WebRtcError, WebRtcIceServer, WhepClientSession,
+    WhepMedia, create_whep_client_session, create_whep_session, create_whip_session,
 };

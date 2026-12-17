@@ -25,8 +25,8 @@ use synctv_xiu::{
         utils::Uuid,
     },
     webrtc::{
-        BridgeError, PeerSession, RtpBridge, RtpBridgeRegistry, VideoCodec, WebRtcConfig,
-        WebRtcError, WhepMedia, create_whep_session, create_whip_session,
+        BridgeError, PeerSession, RtpBridge, RtpBridgeRegistry, VideoCodec, ViewerStart,
+        WebRtcConfig, WebRtcError, WhepMedia, create_whep_session, create_whip_session,
     },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
@@ -510,7 +510,8 @@ impl WebRtcSessionManager {
         room_id: &str,
         media_id: &str,
         remote_addr: &str,
-    ) -> Result<(PacketDataReceiver, VideoCodec, SubscriberInfo), PacketSubscription> {
+    ) -> Result<(PacketDataReceiver, VideoCodec, ViewerStart, SubscriberInfo), PacketSubscription>
+    {
         let subscriber = SubscriberInfo {
             id: session_id,
             sub_type: SubscribeType::WhepPull,
@@ -552,9 +553,14 @@ impl WebRtcSessionManager {
                 .as_ref()
                 .and_then(VideoCodecReader::get)
                 .unwrap_or(VideoCodecType::H264);
+            // The hub states where a viewer starts. A hub that states none serves
+            // the viewer the packets from its connection on.
+            let start = receiver
+                .packet_start
+                .map_or(ViewerStart::Live, ViewerStart::Packets);
             receiver
                 .packet_receiver
-                .map(|packets| (packets, video_codec.into()))
+                .map(|packets| (packets, video_codec.into(), start))
                 .ok_or(PacketSubscription::NoRtp)
         };
         let subscription = tokio::time::timeout(STREAMHUB_RESULT_TIMEOUT, subscribe)
@@ -564,8 +570,8 @@ impl WebRtcSessionManager {
                     "WHEP subscribe timed out".to_string(),
                 ))
             })??;
-        let (packet_receiver, video_codec) = subscription;
-        Ok((packet_receiver, video_codec, subscriber))
+        let (packet_receiver, video_codec, start) = subscription;
+        Ok((packet_receiver, video_codec, start, subscriber))
     }
 
     pub async fn play_whep(
@@ -588,18 +594,19 @@ impl WebRtcSessionManager {
         }
         let capacity_permit = self.acquire_capacity()?;
         let session_id = Uuid::new();
-        // The packets a session sends, the media they belong to, and where they come from.
-        let (packet_receiver, media, queued, source) = match self
+        // The packets a session sends, the media they belong to, where the viewer
+        // starts from, and where the packets come from.
+        let (packet_receiver, media, start, source) = match self
             .subscribe_packets(session_id, room_id, media_id, remote_addr)
             .await
         {
-            Ok((packet_receiver, video_codec, subscriber)) => (
+            Ok((packet_receiver, video_codec, start, subscriber)) => (
                 packet_receiver,
                 WhepMedia {
                     video: Some(video_codec),
                     audio: true,
                 },
-                0,
+                start,
                 WhepSource::Packets(subscriber),
             ),
             Err(PacketSubscription::NoRtp) => {
@@ -609,15 +616,19 @@ impl WebRtcSessionManager {
                     .attach(room_id, media_id, remote_addr)
                     .await
                     .map_err(Self::map_bridge_error)?;
+                let bridge = Arc::clone(&viewer.bridge);
                 (
                     viewer.receiver,
                     WhepMedia {
                         video: viewer.media.video,
                         audio: viewer.media.audio,
                     },
-                    viewer.queued,
+                    ViewerStart::Frames {
+                        bridge: Arc::clone(&bridge),
+                        viewer: viewer.id,
+                    },
                     WhepSource::Frames {
-                        bridge: Arc::clone(&viewer.bridge),
+                        bridge,
                         viewer: viewer.id,
                     },
                 )
@@ -625,7 +636,7 @@ impl WebRtcSessionManager {
             Err(PacketSubscription::Failed(error)) => return Err(error),
         };
         let peer =
-            match create_whep_session(offer_sdp, packet_receiver, media, queued, &self.config.peer)
+            match create_whep_session(offer_sdp, packet_receiver, media, start, &self.config.peer)
                 .await
             {
                 Ok(peer) => peer,
@@ -1737,6 +1748,7 @@ a=end-of-candidates\r\n";
                             frame_receiver: None,
                             packet_receiver: Some(packet_receiver),
                             video_codec: None,
+                            packet_start: None,
                         },
                         None,
                     )));

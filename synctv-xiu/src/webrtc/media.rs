@@ -114,6 +114,17 @@ impl TrackFrameEncoder {
             Self::Audio(encoder) => encoder.push(packet),
         }
     }
+
+    /// Whether the frame that ended with the packet pushed last is a key frame, which a
+    /// viewer can start from. `None` when that packet ended no frame, or when the track
+    /// carries no video frames.
+    pub(crate) fn ended_frame_is_key(&self) -> Option<bool> {
+        match self {
+            Self::Video(encoder) => encoder.ended_key_frame,
+            Self::Av1(encoder) => encoder.ended_key_frame,
+            Self::Audio(_) => None,
+        }
+    }
 }
 
 fn timestamp_millis(base: u32, timestamp: u32, clock_rate: u32) -> u32 {
@@ -192,7 +203,8 @@ fn avc_sequence_header(sps: &[u8], pps: &[u8]) -> Result<Bytes, MediaConversionE
     Ok(video_tag_body(true, avc_packet_type::AVC_SEQHDR, &config))
 }
 
-fn avc_access_unit(nalus: &[Bytes]) -> Result<Bytes, MediaConversionError> {
+/// The access unit as a video message, and whether it is a key frame.
+fn avc_access_unit(nalus: &[Bytes]) -> Result<(Bytes, bool), MediaConversionError> {
     let payload_len = nalus.iter().try_fold(0_usize, |total, nalu| {
         u32::try_from(nalu.len())
             .map_err(|_| MediaConversionError::InvalidH264("NAL is too large".to_string()))?;
@@ -212,10 +224,9 @@ fn avc_access_unit(nalus: &[Bytes]) -> Result<Bytes, MediaConversionError> {
         nalu.first()
             .is_some_and(|value| value & H264_NAL_TYPE_MASK == H264_NAL_IDR)
     });
-    Ok(video_tag_body(
+    Ok((
+        video_tag_body(keyframe, avc_packet_type::AVC_NALU, &payload),
         keyframe,
-        avc_packet_type::AVC_NALU,
-        &payload,
     ))
 }
 
@@ -260,6 +271,8 @@ pub(crate) struct VideoFrameEncoder {
     last_sequence: Option<u16>,
     /// A fragment of the NAL unit being assembled went missing; the rest of it is skipped.
     skipping_fragment: bool,
+    /// Whether the frame that ended with the packet pushed last is a key frame.
+    ended_key_frame: Option<bool>,
 }
 
 impl VideoFrameEncoder {
@@ -280,7 +293,8 @@ impl VideoFrameEncoder {
         if self.access_unit.is_empty() {
             return Ok(None);
         }
-        let data = avc_access_unit(&self.access_unit)?;
+        let (data, keyframe) = avc_access_unit(&self.access_unit)?;
+        self.ended_key_frame = Some(keyframe);
         self.access_unit.clear();
         let base = *self.base_timestamp.get_or_insert(timestamp);
         Ok(Some(FrameData::Video {
@@ -307,6 +321,7 @@ impl VideoFrameEncoder {
 
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
         self.depacketizer.is_avc = true;
+        self.ended_key_frame = None;
         let mut frames = Vec::new();
         let position = fragment_position(&packet.payload);
         let jumped_ahead = sequence_jumped_ahead(self.last_sequence, packet.header.sequence_number);
@@ -396,6 +411,8 @@ pub(crate) struct Av1FrameEncoder {
     /// left of it cannot be decoded and is skipped.
     skipping_unit: bool,
     max_temporal_unit_bytes: usize,
+    /// Whether the frame that ended with the packet pushed last is a key frame.
+    ended_key_frame: Option<bool>,
 }
 
 impl Default for Av1FrameEncoder {
@@ -410,6 +427,7 @@ impl Default for Av1FrameEncoder {
             last_sequence: None,
             skipping_unit: false,
             max_temporal_unit_bytes: MAX_AV1_TEMPORAL_UNIT_BYTES,
+            ended_key_frame: None,
         }
     }
 }
@@ -417,6 +435,7 @@ impl Default for Av1FrameEncoder {
 impl Av1FrameEncoder {
     pub(crate) fn push(&mut self, packet: &Packet) -> Result<Vec<FrameData>, MediaConversionError> {
         let mut frames = Vec::new();
+        self.ended_key_frame = None;
         let sequence = packet.header.sequence_number;
         // Whether the packet opens an OBU instead of continuing one from the packet
         // before it. The first packet of a temporal unit does, and so may a later one.
@@ -486,14 +505,12 @@ impl Av1FrameEncoder {
         }
 
         let base = *self.base_timestamp.get_or_insert(timestamp);
+        let keyframe = av1::is_keyframe(&obus);
         frames.push(FrameData::Video {
             timestamp: timestamp_millis(base, timestamp, H264_CLOCK_RATE),
-            data: av1_tag_body(
-                enhanced_video::PACKET_TYPE_CODED_FRAMES,
-                av1::is_keyframe(&obus),
-                &unit,
-            ),
+            data: av1_tag_body(enhanced_video::PACKET_TYPE_CODED_FRAMES, keyframe, &unit),
         });
+        self.ended_key_frame = Some(keyframe);
         Ok(frames)
     }
 
@@ -1034,9 +1051,12 @@ mod tests {
         assert_eq!(sequence[5], 1);
         assert_eq!(sequence[6], 0x42);
 
-        let frame = avc_access_unit(&[Bytes::from_static(&[0x65, 1, 2])])?;
+        let (frame, keyframe) = avc_access_unit(&[Bytes::from_static(&[0x65, 1, 2])])?;
         assert_eq!(&frame[..5], &[0x17, 1, 0, 0, 0]);
         assert_eq!(&frame[5..9], &[0, 0, 0, 3]);
+        assert!(keyframe, "an IDR slice is a key frame");
+        let (_, keyframe) = avc_access_unit(&[Bytes::from_static(&[0x41, 1, 2])])?;
+        assert!(!keyframe, "a slice that is no IDR is not");
         Ok(())
     }
 
@@ -1334,6 +1354,24 @@ mod tests {
         encoder.push(&video_packet(10, 9_000, true, &[0x65, 0xaa, 0x01]))?;
         let frames = encoder.push(&video_packet(20, 12_000, true, &[0x65, 0xbb, 0x02]))?;
         assert_eq!(video_nalus(&frames), [&[0, 0, 0, 3, 0x65, 0xbb, 0x02][..]]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_packet_that_ends_a_frame_states_whether_it_is_a_key_frame()
+    -> Result<(), MediaConversionError> {
+        let mut encoder = VideoFrameEncoder::default();
+        // A key frame of two fragments.
+        encoder.push(&fragment(0, 0, true, false, false, &[0x65, 1, 2]))?;
+        assert_eq!(
+            encoder.ended_key_frame, None,
+            "the frame did not end with the packet"
+        );
+        encoder.push(&fragment(1, 0, false, true, true, &[3, 4]))?;
+        assert_eq!(encoder.ended_key_frame, Some(true));
+
+        encoder.push(&video_packet(2, 3_000, true, &[0x41, 5, 6]))?;
+        assert_eq!(encoder.ended_key_frame, Some(false));
         Ok(())
     }
 
@@ -1708,6 +1746,30 @@ mod tests {
             frames.extend(encoder.push(&packet)?);
         }
         assert_eq!(frames.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_packet_that_ends_a_temporal_unit_states_whether_it_is_a_key_frame() -> Result<()> {
+        let mut encoder = Av1FrameEncoder::default();
+        // A key temporal unit with its sequence header, too large for one packet.
+        let key = av1_packets(
+            0,
+            0,
+            &av1_unit(&[av1_sequence_header_obu(), av1_frame(true, 1_500)]),
+        )?;
+        assert!(key.len() > 1, "the unit spans several packets");
+        for packet in &key[..key.len() - 1] {
+            encoder.push(packet)?;
+            assert_eq!(encoder.ended_key_frame, None);
+        }
+        encoder.push(key.last().expect("a last packet"))?;
+        assert_eq!(encoder.ended_key_frame, Some(true));
+
+        for packet in av1_packets(10, 3_000, &av1_unit(&[av1_frame(false, 40)]))? {
+            encoder.push(&packet)?;
+        }
+        assert_eq!(encoder.ended_key_frame, Some(false));
         Ok(())
     }
 }

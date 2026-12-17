@@ -121,7 +121,7 @@ impl ClientSession {
 
         let remote_addr = match stream.peer_addr() {
             Ok(addr) => {
-                tracing::info!("client session peer: {addr}");
+                tracing::debug!("client session peer: {addr}");
                 Some(addr)
             }
             Err(err) => {
@@ -178,7 +178,7 @@ impl ClientSession {
     /// Clean up `StreamHub` subscriptions/publications on disconnect
     async fn cleanup(&mut self) -> Result<(), SessionError> {
         if self.is_publishing {
-            tracing::info!(
+            tracing::debug!(
                 "ClientSession cleanup: unpublishing app={} stream={}",
                 self.app_name,
                 self.stream_name
@@ -195,7 +195,7 @@ impl ClientSession {
                 } else {
                     (self.app_name.clone(), self.stream_name.clone())
                 };
-            tracing::info!(
+            tracing::debug!(
                 "ClientSession cleanup: unsubscribing app={} stream={}",
                 app,
                 stream
@@ -210,36 +210,36 @@ impl ClientSession {
         loop {
             match self.state {
                 ClientSessionState::Handshake => {
-                    tracing::info!("[C -> S] handshake...");
+                    tracing::debug!("[C -> S] handshake...");
                     self.handshake().await?;
                     continue;
                 }
                 ClientSessionState::Connect => {
-                    tracing::info!("[C -> S] connect...");
+                    tracing::debug!("[C -> S] connect...");
                     self.send_connect(&f64::from(define::TRANSACTION_ID_CONNECT))
                         .await?;
                     self.state = ClientSessionState::WaitStateChange;
                 }
                 ClientSessionState::CreateStream => {
-                    tracing::info!("[C -> S] CreateStream...");
+                    tracing::debug!("[C -> S] CreateStream...");
                     self.send_create_stream(&f64::from(define::TRANSACTION_ID_CREATE_STREAM))
                         .await?;
                     self.state = ClientSessionState::WaitStateChange;
                 }
                 ClientSessionState::Play => {
-                    tracing::info!("[C -> S] Play...");
+                    tracing::debug!("[C -> S] Play...");
                     self.send_play(&0.0, &self.raw_stream_name.clone(), &0.0, &0.0, &false)
                         .await?;
                     self.state = ClientSessionState::WaitStateChange;
                 }
                 ClientSessionState::PublishingContent => {
-                    tracing::info!("[C -> S] PublishingContent...");
+                    tracing::debug!("[C -> S] PublishingContent...");
                     self.send_publish(&3.0, &self.raw_stream_name.clone(), &"live".to_string())
                         .await?;
                     self.state = ClientSessionState::WaitStateChange;
                 }
                 ClientSessionState::StartPublish => {
-                    tracing::info!("[C -> S] StartPublish...");
+                    tracing::debug!("[C -> S] StartPublish...");
                     self.common.send_channel_data().await?;
                 }
                 ClientSessionState::WaitStateChange => {}
@@ -286,7 +286,7 @@ impl ClientSession {
         loop {
             self.handshaker.handshake().await?;
             if self.handshaker.state == ClientHandshakeState::Finish {
-                tracing::info!("handshake finish");
+                tracing::debug!("handshake finish");
                 break;
             }
 
@@ -341,7 +341,7 @@ impl ClientSession {
     ) -> Result<(), SessionError> {
         match msg {
             RtmpMessageData::Amf0Command(command) => {
-                tracing::info!("[C <- S] on_amf0_command_message...");
+                tracing::debug!("[C <- S] on_amf0_command_message...");
                 self.on_amf0_command_message(
                     &command.command_name,
                     &command.transaction_id,
@@ -351,22 +351,22 @@ impl ClientSession {
                 .await?;
             }
             RtmpMessageData::SetPeerBandwidth { .. } => {
-                tracing::info!("[C <- S] on_set_peer_bandwidth...");
+                tracing::debug!("[C <- S] on_set_peer_bandwidth...");
                 self.on_set_peer_bandwidth().await?;
             }
             RtmpMessageData::WindowAcknowledgementSize { .. } => {
-                tracing::info!("[C <- S] on_windows_acknowledgement_size...");
+                tracing::debug!("[C <- S] on_windows_acknowledgement_size...");
             }
             RtmpMessageData::SetChunkSize { chunk_size } => {
-                tracing::info!("[C <- S] on_set_chunk_size...");
+                tracing::debug!("[C <- S] on_set_chunk_size...");
                 self.on_set_chunk_size(chunk_size);
             }
             RtmpMessageData::StreamBegin { stream_id } => {
-                tracing::info!("[C <- S] on_stream_begin...");
+                tracing::debug!("[C <- S] on_stream_begin...");
                 Self::on_stream_begin(*stream_id);
             }
             RtmpMessageData::StreamIsRecorded { stream_id } => {
-                tracing::info!("[C <- S] on_stream_is_recorded...");
+                tracing::debug!("[C <- S] on_stream_is_recorded...");
                 Self::on_stream_is_recorded(*stream_id);
             }
             RtmpMessageData::AudioData { data } => {
@@ -395,7 +395,7 @@ impl ClientSession {
         command_object: &Amf0ValueType,
         others: &mut Vec<Amf0ValueType>,
     ) -> Result<(), SessionError> {
-        tracing::info!("[C <- S] on_amf0_command_message...");
+        tracing::debug!("[C <- S] on_amf0_command_message...");
         let empty_cmd_name = &String::new();
         let cmd_name = match command_name {
             Amf0ValueType::UTF8String(str) => str,
@@ -410,7 +410,7 @@ impl ClientSession {
                 Amf0ValueType::Number(number)
                     if is_transaction_id(*number, define::TRANSACTION_ID_CONNECT) =>
                 {
-                    tracing::info!("[C <- S] on_result_connect...");
+                    tracing::debug!("[C <- S] on_result_connect...");
                     // The server may state the Enhanced RTMP codecs it takes in either object.
                     let takes_hevc = std::iter::once(command_object)
                         .chain(others.first())
@@ -425,7 +425,7 @@ impl ClientSession {
                 Amf0ValueType::Number(number)
                     if is_transaction_id(*number, define::TRANSACTION_ID_CREATE_STREAM) =>
                 {
-                    tracing::info!("[C <- S] on_result_create_stream...");
+                    tracing::debug!("[C <- S] on_result_create_stream...");
                     self.on_result_create_stream();
                 }
                 _ => {}

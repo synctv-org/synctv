@@ -12,6 +12,7 @@ use {
     crate::rtmp::{
         cache::SplitCache,
         cache::errors::CacheError,
+        cache::gop::Gop,
         chunk::{
             ChunkInfo,
             define::{chunk_type, csid_type},
@@ -59,7 +60,7 @@ enum FrameType {
 
 const FRAME_TYPES: usize = 3;
 
-/// How often a track that keeps exceeding the frame rate limit is reported.
+/// How often a track of a publisher that keeps having frames dropped is reported.
 const RATE_LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(1);
 
 impl FrameType {
@@ -207,17 +208,12 @@ fn enhance_hevc_video(data: Bytes) -> Bytes {
     enhanced.freeze()
 }
 
-fn try_send_prior(
-    sender: &FrameDataSender,
-    data: FrameData,
-    name: &str,
-) -> Result<(), StreamHubError> {
+/// Sends a frame of the cache to a subscriber that just joined. Returns `false` when the
+/// channel of the subscriber has no room for it.
+fn try_send_prior(sender: &FrameDataSender, data: FrameData) -> Result<bool, StreamHubError> {
     match sender.try_send(data) {
-        Ok(()) => Ok(()),
-        Err(FrameTrySendError::Full(_)) => {
-            tracing::warn!("send_prior_data: {} dropped due to channel full", name);
-            Ok(())
-        }
+        Ok(()) => Ok(true),
+        Err(FrameTrySendError::Full(_)) => Ok(false),
         Err(FrameTrySendError::Closed(_)) => Err(StreamHubError {
             value: StreamHubErrorValue::SubscriberClosed,
         }),
@@ -366,27 +362,43 @@ impl Common {
 
         // A publisher that floods keeps having frames dropped; it is reported
         // once in a while, not for each frame.
-        let last_warning = &mut self.rate_limit_warnings[frame_type as usize];
-        if last_warning.is_none_or(|last| last.elapsed() >= RATE_LIMIT_WARNING_INTERVAL) {
-            *last_warning = Some(Instant::now());
-            tracing::warn!(
-                frame_type = frame_type.name(),
-                "frames dropped because the per-track rate limit was exceeded"
-            );
-        }
+        Self::report_dropped_frames(
+            &mut self.rate_limit_warnings[frame_type as usize],
+            frame_type,
+            "the per-track rate limit was exceeded",
+        );
         false
     }
 
+    /// Reports a track of a publisher once in a while while it keeps having frames dropped.
+    fn report_dropped_frames(
+        last_report: &mut Option<Instant>,
+        frame_type: FrameType,
+        reason: &str,
+    ) {
+        if last_report.is_none_or(|last| last.elapsed() >= RATE_LIMIT_WARNING_INTERVAL) {
+            *last_report = Some(Instant::now());
+            tracing::warn!(
+                frame_type = frame_type.name(),
+                "frames dropped because {reason}"
+            );
+        }
+    }
+
     fn send_frame_to_channel(
-        &self,
+        &mut self,
         channel_data: FrameData,
-        label: &str,
+        frame_type: FrameType,
     ) -> Result<(), SessionError> {
         if let Some(sender) = &self.data_sender {
             match sender.try_send(channel_data) {
                 Ok(()) => {}
                 Err(FrameTrySendError::Full(_)) => {
-                    tracing::warn!("{label} frame dropped due to channel full");
+                    Self::report_dropped_frames(
+                        &mut self.rate_limit_warnings[frame_type as usize],
+                        frame_type,
+                        "the channel to the stream hub is full",
+                    );
                 }
                 Err(FrameTrySendError::Closed(_)) => {
                     return Err(SessionError {
@@ -531,7 +543,7 @@ impl Common {
             data: frame,
         };
 
-        self.send_frame_to_channel(channel_data, "Video")
+        self.send_frame_to_channel(channel_data, FrameType::Video)
     }
 
     pub(crate) fn on_audio_data(
@@ -553,7 +565,7 @@ impl Common {
             data: frame,
         };
 
-        self.send_frame_to_channel(channel_data, "Audio")
+        self.send_frame_to_channel(channel_data, FrameType::Audio)
     }
 
     /// An audio message in the enhanced RTMP form. AAC goes on in the classic
@@ -583,7 +595,7 @@ impl Common {
                         timestamp,
                         data: frame,
                     },
-                    "Audio",
+                    FrameType::Audio,
                 )
             }
             (b"Opus", enhanced::PACKET_TYPE_SEQUENCE_START) => {
@@ -598,7 +610,7 @@ impl Common {
                 let sequence_header = opus_to_aac.take_sequence_header();
                 self.opus_to_aac = Some(opus_to_aac);
                 match sequence_header {
-                    Some(frame) => self.send_frame_to_channel(frame, "Audio"),
+                    Some(frame) => self.send_frame_to_channel(frame, FrameType::Audio),
                     None => Ok(()),
                 }
             }
@@ -617,7 +629,7 @@ impl Common {
                         invalid_audio(format!("the Opus audio cannot be decoded: {error}"))
                     })?;
                 for frame in frames {
-                    self.send_frame_to_channel(frame, "Audio")?;
+                    self.send_frame_to_channel(frame, FrameType::Audio)?;
                 }
                 Ok(())
             }
@@ -652,7 +664,7 @@ impl Common {
             data: frame,
         };
 
-        self.send_frame_to_channel(channel_data, "Metadata")
+        self.send_frame_to_channel(channel_data, FrameType::Metadata)
     }
 
     fn get_subscriber_info(&self) -> SubscriberInfo {
@@ -698,7 +710,7 @@ impl Common {
         app_name: String,
         stream_name: String,
     ) -> Result<(), SessionError> {
-        tracing::info!(
+        tracing::debug!(
             "subscribe_from_stream_hub, app_name: {} stream_name: {} subscribe_id: {}",
             app_name,
             stream_name,
@@ -816,7 +828,7 @@ impl Common {
         app_name: String,
         stream_name: String,
     ) -> Result<(), SessionError> {
-        tracing::info!("unpublish_to_stream_hub, app_name:{app_name}, stream_name:{stream_name}");
+        tracing::debug!("unpublish_to_stream_hub, app_name:{app_name}, stream_name:{stream_name}");
         let unpublish_event = StreamHubEvent::UnPublish {
             identifier: StreamIdentifier::Rtmp {
                 app_name: app_name.clone(),
@@ -835,7 +847,7 @@ impl Common {
                 });
             }
             Ok(()) => {
-                tracing::info!(
+                tracing::debug!(
                     "unpublish_to_stream_hub succeeded, app_name: {app_name}, stream_name: {stream_name}"
                 );
             }
@@ -961,20 +973,17 @@ impl TStreamHandler for RtmpStreamHandler {
         if let Some(cache) = cache_ref {
             // Send metadata (uses separate read lock from audio/video seq)
             if let Some(meta_body_data) = cache.get_metadata() {
-                tracing::info!("send_prior_data: meta_body_data: ");
-                try_send_prior(&sender, meta_body_data, "metadata")?;
+                try_send_prior(&sender, meta_body_data)?;
             }
 
             // Send audio sequence header (uses separate read lock)
             if let Some(audio_seq_data) = cache.get_audio_seq() {
-                tracing::info!("send_prior_data: audio_seq_data: ",);
-                try_send_prior(&sender, audio_seq_data, "audio seq")?;
+                try_send_prior(&sender, audio_seq_data)?;
             }
 
             // Send video sequence header (uses separate read lock)
             if let Some(video_seq_data) = cache.get_video_seq() {
-                tracing::info!("send_prior_data: video_seq_data:");
-                try_send_prior(&sender, video_seq_data, "video seq")?;
+                try_send_prior(&sender, video_seq_data)?;
             }
 
             // Send GOP data for relevant subscriber types
@@ -985,10 +994,21 @@ impl TStreamHandler for RtmpStreamHandler {
                 | SubscribeType::RtmpRemux2Webrtc => {
                     // get_gops_data clones the GOPs, so we can send without holding the lock
                     if let Some(gops_data) = cache.get_gops_data() {
-                        for gop in gops_data {
-                            for channel_data in gop.frame_data() {
-                                try_send_prior(&sender, channel_data.clone(), "gop frame")?;
+                        let mut frames = gops_data.iter().flat_map(Gop::frame_data);
+                        let mut dropped = 0;
+                        for channel_data in frames.by_ref() {
+                            if !try_send_prior(&sender, channel_data.clone())? {
+                                dropped = 1 + frames.count();
+                                break;
                             }
+                        }
+                        if dropped > 0 {
+                            // The subscriber gets what fit, and decodes from the next key
+                            // frame on.
+                            tracing::warn!(
+                                dropped,
+                                "the cached frames went beyond the channel of the subscriber"
+                            );
                         }
                     }
                 }
@@ -1633,6 +1653,30 @@ mod tests {
                 (40, Bytes::from_static(&[0xaf, 0x01, 0x11, 0x22])),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn frames_dropped_on_a_full_channel_are_reported_once_in_a_while() {
+        let (mut common, _receiver) = publisher_frames(1);
+        let message = || BytesMut::from(&[0xaf, 0x01, 0x00][..]);
+        let reports = |common: &Common| common.rate_limit_warnings[FrameType::Audio as usize];
+        common
+            .on_audio_data(&mut message(), 0)
+            .expect("the channel takes the first frame");
+        assert!(reports(&common).is_none());
+
+        // The channel is full: the frame is dropped, which is reported.
+        common
+            .on_audio_data(&mut message(), 40)
+            .expect("a dropped frame is no error of the publisher");
+        let first_report = reports(&common);
+        assert!(first_report.is_some(), "the dropped frame is reported");
+
+        // Soon after, another one is dropped: it is reported once in a while only.
+        common
+            .on_audio_data(&mut message(), 80)
+            .expect("a dropped frame is no error of the publisher");
+        assert_eq!(reports(&common), first_report);
     }
 
     #[tokio::test]

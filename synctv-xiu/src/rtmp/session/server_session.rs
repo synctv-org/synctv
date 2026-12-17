@@ -128,7 +128,7 @@ impl ServerSession {
 
         let remote_addr = match stream.peer_addr() {
             Ok(addr) => {
-                tracing::info!("server session peer: {addr}");
+                tracing::debug!("server session peer: {addr}");
                 Some(addr)
             }
             Err(err) => {
@@ -326,7 +326,7 @@ impl ServerSession {
                 self.unpacketizer.extend_data(&left_bytes[..])?;
                 self.has_remaing_data = true;
             }
-            tracing::info!("[ S->C ] [send_set_chunk_size] ");
+            tracing::debug!("[ S->C ] [send_set_chunk_size] ");
             self.send_set_chunk_size().await?;
             return Ok(());
         }
@@ -490,11 +490,11 @@ impl ServerSession {
 
         match cmd_name.as_str() {
             "connect" => {
-                tracing::info!("[ S<-C ] [connect] ");
+                tracing::debug!("[ S<-C ] [connect] ");
                 self.on_connect(transaction_id, obj).await?;
             }
             "createStream" => {
-                tracing::info!("[ S<-C ] [create stream] ");
+                tracing::debug!("[ S<-C ] [create stream] ");
                 self.on_create_stream(transaction_id).await?;
             }
             "deleteStream" if !others.is_empty() => {
@@ -503,7 +503,7 @@ impl ServerSession {
                     _ => 0.0,
                 };
 
-                tracing::info!(
+                tracing::debug!(
                     "[ S<-C ] [delete stream] app_name: {}, stream_name: {}",
                     self.app_name,
                     self.stream_name
@@ -514,7 +514,7 @@ impl ServerSession {
                 self.state = ServerSessionState::DeleteStream;
             }
             "play" => {
-                tracing::info!(
+                tracing::debug!(
                     "[ S<-C ] [play]  app_name: {}, stream_name: {}",
                     self.app_name,
                     self.stream_name
@@ -539,7 +539,7 @@ impl ServerSession {
         const MAX_CHUNK_SIZE: usize = 65536;
         let clamped = chunk_size.clamp(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
         if clamped == chunk_size {
-            tracing::info!(
+            tracing::debug!(
                 "[ S<-C ] [set chunk size]  app_name: {}, stream_name: {}, chunk size: {}",
                 self.app_name,
                 self.stream_name,
@@ -611,10 +611,12 @@ impl ServerSession {
                     }
                 }
                 // The Enhanced RTMP support of the client only decides what the
-                // connect response states.
-                "fourCcList" | "videoFourCcInfoMap" | "audioFourCcInfoMap" | "capsEx" => {}
-                _ => {
-                    tracing::warn!("unknown connect properties: {property}:{value:?}");
+                // connect response states. Encoders state the application type and
+                // their capabilities too; nothing on the server depends on them.
+                "fourCcList" | "videoFourCcInfoMap" | "audioFourCcInfoMap" | "capsEx" | "type"
+                | "capabilities" => {}
+                other => {
+                    tracing::debug!("connect property the server does not read: {other}");
                 }
             }
         }
@@ -626,15 +628,20 @@ impl ServerSession {
         command_obj: &IndexMap<String, Amf0ValueType>,
     ) -> Result<(), SessionError> {
         self.parse_connect_properties(command_obj);
-        tracing::info!("connect properties: {:?}", self.connect_properties);
+        // The URL of the connecting encoder may carry a credential.
+        tracing::debug!(
+            "connect properties: app: {:?}, flash_ver: {:?}",
+            self.connect_properties.app,
+            self.connect_properties.flash_ver
+        );
         let mut control_message =
             ProtocolControlMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
-        tracing::info!("[ S->C ] [set window_acknowledgement_size]");
+        tracing::debug!("[ S->C ] [set window_acknowledgement_size]");
         control_message
             .write_window_acknowledgement_size(define::WINDOW_ACKNOWLEDGEMENT_SIZE)
             .await?;
 
-        tracing::info!("[ S->C ] [set set_peer_bandwidth]",);
+        tracing::debug!("[ S->C ] [set set_peer_bandwidth]",);
         control_message
             .write_set_peer_bandwidth(
                 define::PEER_BANDWIDTH,
@@ -669,7 +676,7 @@ impl ServerSession {
         };
 
         let mut netconnection = NetConnection::new(Arc::clone(&self.io));
-        tracing::info!("[ S->C ] [set connect_response]",);
+        tracing::debug!("[ S->C ] [set connect_response]",);
         netconnection
             .write_connect_response(ConnectResponse {
                 transaction_id: *transaction_id,
@@ -692,7 +699,7 @@ impl ServerSession {
             .write_create_stream_response(transaction_id, &define::STREAM_ID)
             .await?;
 
-        tracing::info!(
+        tracing::debug!(
             "[ S->C ] [create_stream_response]  app_name: {}",
             self.app_name,
         );
@@ -718,7 +725,7 @@ impl ServerSession {
             .await?;
 
         //self.unsubscribe_from_channels().await?;
-        tracing::info!(
+        tracing::debug!(
             "[ S->C ] [delete stream success]  app_name: {}, stream_name: {}",
             self.app_name,
             self.stream_name
@@ -790,7 +797,7 @@ impl ServerSession {
     ) -> Result<(), SessionError> {
         let mut event_messages = EventMessagesWriter::new(AsyncBytesWriter::new(self.io.clone()));
         event_messages.write_stream_begin(*stream_id).await?;
-        tracing::info!(
+        tracing::debug!(
             "[ S->C ] [stream begin]  app_name: {}, stream_name: {}",
             self.app_name,
             self.stream_name
@@ -846,16 +853,11 @@ impl ServerSession {
                 })?;
         }
 
-        let query = self
-            .query
-            .as_ref()
-            .map_or_else(|| String::from("none"), std::clone::Clone::clone);
-
-        tracing::info!(
-            "[ S->C ] [stream is record]  app_name: {}, stream_name: {}, query: {}",
+        // The query carries the credential of the publisher or the viewer.
+        tracing::debug!(
+            "[ S->C ] [stream is record]  app_name: {}, stream_name: {}",
             self.app_name,
-            self.stream_name,
-            query
+            self.stream_name
         );
 
         // Publish/play command data is now available, so the session request URL can be finalized.
@@ -942,7 +944,7 @@ impl ServerSession {
             // Apply identifier rewrite if the auth callback resolved a JWT token
             // to a canonical (room_id, media_id) pair.
             if let Some(rewrite) = rewrite {
-                tracing::info!(
+                tracing::debug!(
                     "Auth rewrite: ({}, {}) -> ({}, {})",
                     self.app_name,
                     self.stream_name,
@@ -964,23 +966,17 @@ impl ServerSession {
             });
         };
 
-        let query = self
-            .query
-            .as_ref()
-            .map_or_else(|| String::from("none"), std::clone::Clone::clone);
-
-        tracing::info!(
-            "[ S<-C ] [publish]  app_name: {}, stream_name: {}, query: {}",
+        // The query carries the credential of the publisher.
+        tracing::debug!(
+            "[ S<-C ] [publish]  app_name: {}, stream_name: {}",
             self.app_name,
-            self.stream_name,
-            query
+            self.stream_name
         );
 
-        tracing::info!(
-            "[ S->C ] [stream begin]  app_name: {}, stream_name: {}, query: {}",
+        tracing::debug!(
+            "[ S->C ] [stream begin]  app_name: {}, stream_name: {}",
             self.app_name,
-            self.stream_name,
-            query
+            self.stream_name
         );
 
         // Helper closure for cleanup on error - use rollback for proper Redis cleanup
@@ -1045,7 +1041,7 @@ impl ServerSession {
             }
             return Err(error.into());
         }
-        tracing::info!(
+        tracing::debug!(
             "[ S->C ] [NetStream.Publish.Start]  app_name: {}, stream_name: {}",
             self.app_name,
             self.stream_name

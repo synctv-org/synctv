@@ -1,4 +1,9 @@
-use {crate::streamhub::define::FrameData, std::collections::VecDeque, std::sync::Arc};
+use {
+    crate::streamhub::define::FrameData,
+    std::collections::VecDeque,
+    std::sync::Arc,
+    tracing::{debug, warn},
+};
 
 /// Max frames per GOP to prevent unbounded memory growth.
 /// 1500 frames ≈ 1 minute at 24fps, generous for any reasonable GOP.
@@ -34,6 +39,8 @@ pub struct Gop {
     pending: Vec<FrameData>,
     /// Estimated memory usage in bytes.
     memory_bytes: usize,
+    /// Whether the frames of this GOP that went beyond the memory limit were reported.
+    memory_limit_reported: bool,
 }
 
 impl Default for Gop {
@@ -49,6 +56,7 @@ impl Gop {
             frozen: Arc::new(Vec::new()),
             pending: Vec::new(),
             memory_bytes: 0,
+            memory_limit_reported: false,
         }
     }
 
@@ -85,12 +93,17 @@ impl Gop {
         // Check memory limit
         let frame_size = Self::frame_memory_size(&data);
         if self.memory_bytes + frame_size > MAX_MEMORY_PER_GOP {
-            tracing::warn!(
-                current_memory_mb = (self.memory_bytes / 1024 / 1024),
-                frame_size_kb = (frame_size / 1024),
-                max_memory_mb = (MAX_MEMORY_PER_GOP / 1024 / 1024),
-                "GOP reached memory limit, dropping frame"
-            );
+            // A GOP that went beyond the limit keeps having its frames dropped: it is
+            // reported once, with what it held by then.
+            if !self.memory_limit_reported {
+                self.memory_limit_reported = true;
+                warn!(
+                    gop_memory_mb = (self.memory_bytes / 1024 / 1024),
+                    frame_size_kb = (frame_size / 1024),
+                    max_memory_mb = (MAX_MEMORY_PER_GOP / 1024 / 1024),
+                    "GOP reached memory limit, dropping its frames until the next keyframe"
+                );
+            }
             return false;
         }
 
@@ -230,7 +243,7 @@ impl Gops {
 
     /// Evict the oldest GOP from this stream, updating per-stream and global counters.
     /// Returns the number of bytes evicted, or 0 if nothing could be evicted.
-    fn evict_oldest_gop(&mut self, reason: &str) -> usize {
+    fn evict_oldest_gop(&mut self) -> usize {
         if self.entries.len() <= 1 {
             return 0;
         }
@@ -238,14 +251,6 @@ impl Gops {
             Some(evicted) => {
                 let evicted_bytes = evicted.memory_bytes();
                 self.current_total_bytes = self.current_total_bytes.saturating_sub(evicted_bytes);
-                tracing::warn!(
-                    evicted_bytes,
-                    remaining_gops = self.entries.len(),
-                    stream_bytes = self.current_total_bytes,
-                    max_total_bytes = self.max_total_bytes,
-                    reason,
-                    "GOP evicted"
-                );
                 evicted_bytes
             }
             _ => 0,
@@ -285,7 +290,14 @@ impl Gops {
                 // deque grew one GOP per rotation with only the memory cap to
                 // bound it.
                 if self.entries.len() >= self.size {
-                    self.evict_oldest_gop("GOP count limit reached");
+                    // The cache keeps as many GOPs as it holds: the oldest one makes
+                    // room for each key frame.
+                    let evicted_bytes = self.evict_oldest_gop();
+                    debug!(
+                        evicted_bytes,
+                        remaining_gops = self.entries.len(),
+                        "the oldest GOP left the cache for the one a key frame started"
+                    );
                 }
                 self.entries.push_back(Gop::new());
             }
@@ -293,12 +305,25 @@ impl Gops {
 
         // Check memory limit BEFORE adding the frame to keep accounting precise.
         let frame_bytes = Gop::frame_memory_size(&data);
+        let mut evicted_gops = 0;
         while self.current_total_bytes + frame_bytes > self.max_total_bytes
             && self.entries.len() > 1
         {
-            if self.evict_oldest_gop("per-stream memory limit (pre-frame)") == 0 {
+            if self.evict_oldest_gop() == 0 {
                 break;
             }
+            evicted_gops += 1;
+        }
+        if evicted_gops > 0 {
+            // The stream went beyond the bytes its cache may hold: what a viewer starts
+            // from reaches back less far than a GOP count suggests.
+            warn!(
+                evicted_gops,
+                remaining_gops = self.entries.len(),
+                stream_bytes = self.current_total_bytes,
+                max_total_bytes = self.max_total_bytes,
+                "GOPs left the cache as the stream went beyond the bytes it may hold"
+            );
         }
 
         if self.entries.is_empty() {

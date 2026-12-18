@@ -215,6 +215,15 @@ livestream:
 
 `s3` backend 使用 S3 兼容对象存储。
 
+## WebRTC 直播与多副本部署
+
+WHIP 和 WHEP 信令走 HTTP API，推流端和观众可以连接到任意副本。会话固定在应答 offer 的那个副本上，媒体通过 UDP 直接在客户端与该副本之间传输；落到其他副本的会话请求（如 trickle ICE candidate、删除会话）会转发给会话所在的副本。
+
+- 每个副本都需要一个客户端可通过 UDP 访问的地址。位于 1:1 NAT 后的副本配置 `livestream.webrtc.ice_listen_ips` 和 `livestream.webrtc.ice_advertise_ip`；在 Kubernetes 或严格防火墙下通过 `livestream.webrtc.ice_servers` 配置 TURN。详见[直播](../livestream/)。
+- 观众连接任意副本都能观看推到其他副本的流：观众所在的副本中继该流，并从最近一个关键帧开始送出。
+- 副本停止时，其上的 WebRTC 会话随之结束；客户端重连后落到其他副本。
+- Helm chart 不为 WebRTC 媒体创建 Service，因为 ICE 为每个会话动态选择 UDP 端口。请使用 TURN，或以 `hostNetwork` 运行并放行 ICE 的 UDP 端口范围。
+
 ## Helm 中的集群建议
 
 Helm chart 默认不启用集群模式。扩容前显式设置 `config.cluster.enabled=true`。HLS 可以先使用 publisher-node proxy；需要更稳定的分片存储和恢复边界时，使用 `shared_file` 或 `s3`。
@@ -224,4 +233,5 @@ Helm chart 默认不启用集群模式。扩容前显式设置 `config.cluster.e
 - Redis 可用。
 - `cluster.secret` 稳定且所有副本一致。
 - HLS 模型已明确：小规模使用本地 backend + publisher-node proxy；需要持久共享存储时使用 `shared_file + RWX/PVC` 或 `s3`。
+- 每个副本对外声明的 WebRTC 地址都能被客户端通过 UDP 访问，或已配置 TURN。
 - gRPC Service/Ingress 与内部节点访问符合你的网络设计。

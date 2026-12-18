@@ -217,6 +217,15 @@ livestream:
 
 The `s3` backend uses S3-compatible object storage.
 
+## WebRTC Livestreaming and Multi-Replica Deployments
+
+WHIP and WHEP signaling goes through the HTTP API, so a publisher or a viewer reaches any replica. The session lives on the replica that answered the offer. Its media flows over UDP between the client and that replica alone, and a request for the session that lands on another replica, such as trickled ICE candidates or its deletion, is forwarded to the replica that owns it.
+
+- Every replica needs an address its clients can reach over UDP. For a replica behind a 1:1 NAT set `livestream.webrtc.ice_listen_ips` and `livestream.webrtc.ice_advertise_ip`; in Kubernetes or behind a strict firewall configure a TURN server in `livestream.webrtc.ice_servers`. See [A node behind a 1:1 NAT](../livestream/#a-node-behind-a-11-nat).
+- A viewer on any replica can watch a stream published to another one: the viewer's replica relays the stream and starts the viewer from the last key frame.
+- When a replica stops, its WebRTC sessions end with it. The clients reconnect and land on another replica.
+- The Helm chart creates no Service for the WebRTC media, because ICE picks a UDP port per session. Use a TURN server, or run with `hostNetwork` and expose the ICE UDP port range.
+
 ## Helm Checklist
 
 The Helm chart does not enable cluster mode by default. Before scaling replicas, explicitly set `config.cluster.enabled=true`. HLS can start with the publisher-node proxy model; when you need a more stable segment storage and recovery boundary, configure `shared_file` HLS or S3-backed HLS.
@@ -226,5 +235,6 @@ Before scaling replicas:
 - Redis is configured and reachable.
 - `cluster.secret` is stable and shared by every replica.
 - The HLS model is explicit: local backend with publisher-node proxying for small deployments; `shared_file + RWX/PVC` or `s3` when durable shared segment storage is required.
+- Every replica is reachable over UDP at the address it advertises for WebRTC, or a TURN server is configured.
 - HTTP and gRPC Services/Ingresses match your network design.
 - Leader election mode matches your platform.

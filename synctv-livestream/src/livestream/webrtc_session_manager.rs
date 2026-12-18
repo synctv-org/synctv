@@ -41,6 +41,31 @@ use crate::{
 
 const STREAMHUB_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAMHUB_RESULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a viewer waits for a stream to state its video codec. The publication of
+/// a stream on the node that relays it states the codec with the first video packets
+/// it receives.
+const VIDEO_CODEC_STATEMENT_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// The video codec of a stream, as its publisher stated it. A stream that states no
+/// codec within [`VIDEO_CODEC_STATEMENT_TIMEOUT`], or that ends before it states one,
+/// is H.264: the codec every publisher of packets sent with before codecs were stated.
+async fn stated_video_codec(codec: Option<&mut VideoCodecReader>) -> VideoCodecType {
+    let Some(codec) = codec else {
+        return VideoCodecType::H264;
+    };
+    let deadline = tokio::time::Instant::now() + VIDEO_CODEC_STATEMENT_TIMEOUT;
+    loop {
+        if let Some(stated) = codec.get() {
+            return stated;
+        }
+        let changed = tokio::time::timeout_at(deadline, codec.changed()).await;
+        match changed {
+            Ok(Ok(())) => {}
+            // The stream is gone, or it states no codec in time.
+            Ok(Err(_)) | Err(_) => return VideoCodecType::H264,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WebRtcAnswer {
@@ -533,7 +558,7 @@ impl WebRtcSessionManager {
         .await
         .map_err(PacketSubscription::failed)?;
         let subscribe = async {
-            let (receiver, _) = result_receiver
+            let (mut receiver, _) = result_receiver
                 .await
                 .map_err(|_| {
                     PacketSubscription::failed(StreamError::StreamHubError(
@@ -547,12 +572,10 @@ impl WebRtcSessionManager {
                     }
                 })?;
             // A stream whose publisher stated no video codec is H.264, the codec every
-            // publisher of packets sent with before codecs were stated.
-            let video_codec = receiver
-                .video_codec
-                .as_ref()
-                .and_then(VideoCodecReader::get)
-                .unwrap_or(VideoCodecType::H264);
+            // publisher of packets sent with before codecs were stated. A publisher
+            // that has not stated its codec yet gets a moment to: the publication of
+            // another node states it with the first video packets it relays.
+            let video_codec = stated_video_codec(receiver.video_codec.as_mut()).await;
             // The hub states where a viewer starts. A hub that states none serves
             // the viewer the packets from its connection on.
             let start = receiver

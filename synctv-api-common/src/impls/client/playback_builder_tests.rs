@@ -1,7 +1,7 @@
 use super::{
     PlaybackBuildActor, apply_live_stream_generation, apply_static_direct_url_thumbnail,
     build_playback_state_update, build_start_playback_request, filter_unavailable_live_whep,
-    generation_supports_whep, remove_unavailable_live_whep, retain_live_whep_if_enabled,
+    generation_is_ready_for_whep, remove_unavailable_live_whep, retain_live_whep_if_enabled,
     static_media_source_provider,
 };
 use synctv_core::models::{
@@ -133,16 +133,19 @@ fn live_stream_generation_maps_to_authoritative_playback_availability() {
 }
 
 #[test]
-fn whep_requires_a_ready_rtp_generation() {
+fn whep_requires_a_ready_generation() {
+    // A publisher of frames reaches its viewers through a bridge as much as a
+    // publisher of packets reaches them directly.
     let mut generation = live_generation(true);
-    assert!(!generation_supports_whep(Some(&generation)));
+    assert!(!generation.supports_rtp);
+    assert!(generation_is_ready_for_whep(Some(&generation)));
 
     generation.supports_rtp = true;
-    assert!(generation_supports_whep(Some(&generation)));
+    assert!(generation_is_ready_for_whep(Some(&generation)));
 
     generation.ready_at = None;
-    assert!(!generation_supports_whep(Some(&generation)));
-    assert!(!generation_supports_whep(None));
+    assert!(!generation_is_ready_for_whep(Some(&generation)));
+    assert!(!generation_is_ready_for_whep(None));
 }
 
 #[test]

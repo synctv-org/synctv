@@ -594,6 +594,12 @@ config:
       #       - "turn:turn.example.com:3478?transport=udp"
       #     username: "synctv"
       #     credentialFile: "/run/secrets/livestream-turn/credential"
+      ## The local addresses the media sessions listen on. Empty listens on
+      ## every interface of the node.
+      iceListenIps: []
+      ## The address the sessions state in place of the one they listen on,
+      ## for a node behind a 1:1 NAT. Takes one entry of iceListenIps.
+      iceAdvertiseIp: ""
       iceGatheringTimeoutSeconds: 10
       maxSdpBytes: 262144
       maxSessions: 1000

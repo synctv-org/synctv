@@ -363,6 +363,8 @@ livestream:
           - "turn:turn.example.com:3478?transport=udp"
         username: "synctv"
         credential_file: "/run/secrets/livestream_turn_credential"
+    ice_listen_ips: []
+    ice_advertise_ip: ""
     ice_gathering_timeout_seconds: 10
     max_sdp_bytes: 262144
     max_sessions: 1000

@@ -944,6 +944,44 @@ impl AppConfig {
                     .to_string(),
             );
         }
+        let ice_listen_ips = self
+            .livestream
+            .webrtc
+            .ice_listen_ips
+            .iter()
+            .map(|ip| ip.parse::<std::net::IpAddr>())
+            .collect::<Vec<_>>();
+        for (index, listen_ip) in ice_listen_ips.iter().enumerate() {
+            if listen_ip.is_err() {
+                errors.push(format!(
+                    "livestream.webrtc.ice_listen_ips[{index}] must be an IP address"
+                ));
+            }
+        }
+        let ice_advertise_ip = &self.livestream.webrtc.ice_advertise_ip;
+        if !ice_advertise_ip.is_empty() {
+            match ice_advertise_ip.parse::<std::net::IpAddr>() {
+                Ok(advertise_ip) => match ice_listen_ips.as_slice() {
+                    [Ok(listen_ip)] if !listen_ip.is_unspecified() => {
+                        if listen_ip.is_ipv4() != advertise_ip.is_ipv4() {
+                            errors.push(
+                                "livestream.webrtc.ice_advertise_ip must have the IP version of livestream.webrtc.ice_listen_ips"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    [Ok(_)] => errors.push(
+                        "livestream.webrtc.ice_listen_ips must name the address of an interface when livestream.webrtc.ice_advertise_ip is set"
+                            .to_string(),
+                    ),
+                    _ => errors.push(
+                        "livestream.webrtc.ice_advertise_ip takes one entry in livestream.webrtc.ice_listen_ips"
+                            .to_string(),
+                    ),
+                },
+                Err(_) => errors.push("livestream.webrtc.ice_advertise_ip must be an IP address".to_string()),
+            }
+        }
         if let Some(srt) = self.srt_server_config()
             && let Err(error) = srt.validate()
         {
@@ -1530,6 +1568,63 @@ mod tests {
             errors
                 .iter()
                 .any(|error| error.contains("server.quic is enabled but server.tls is disabled"))
+        );
+    }
+
+    #[test]
+    fn webrtc_ice_addresses_take_one_interface_and_its_reachable_address() {
+        let webrtc_errors = |config: &AppConfig| -> Vec<String> {
+            config
+                .validate()
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|error| error.starts_with("livestream.webrtc.ice_"))
+                .collect()
+        };
+
+        let mut config = AppConfig::default();
+        config.livestream.webrtc.ice_listen_ips = vec!["10.0.0.5".to_string()];
+        config.livestream.webrtc.ice_advertise_ip = "203.0.113.10".to_string();
+        assert!(webrtc_errors(&config).is_empty());
+
+        // A node that states its listening addresses takes as many as it has.
+        config.livestream.webrtc.ice_advertise_ip.clear();
+        config.livestream.webrtc.ice_listen_ips = vec!["10.0.0.5".into(), "fe80::1".into()];
+        assert!(webrtc_errors(&config).is_empty());
+
+        config.livestream.webrtc.ice_advertise_ip = "203.0.113.10".into();
+        assert_eq!(
+            webrtc_errors(&config),
+            [
+                "livestream.webrtc.ice_advertise_ip takes one entry in livestream.webrtc.ice_listen_ips"
+            ]
+        );
+
+        config.livestream.webrtc.ice_listen_ips = vec!["0.0.0.0".into()];
+        assert_eq!(
+            webrtc_errors(&config),
+            [
+                "livestream.webrtc.ice_listen_ips must name the address of an interface when livestream.webrtc.ice_advertise_ip is set",
+            ]
+        );
+
+        config.livestream.webrtc.ice_listen_ips = vec!["fe80::1".into()];
+        assert_eq!(
+            webrtc_errors(&config),
+            [
+                "livestream.webrtc.ice_advertise_ip must have the IP version of livestream.webrtc.ice_listen_ips",
+            ]
+        );
+
+        config.livestream.webrtc.ice_listen_ips = vec!["node-1".into()];
+        config.livestream.webrtc.ice_advertise_ip = "203.0.113.10.1".into();
+        assert_eq!(
+            webrtc_errors(&config),
+            [
+                "livestream.webrtc.ice_listen_ips[0] must be an IP address",
+                "livestream.webrtc.ice_advertise_ip must be an IP address",
+            ]
         );
     }
 

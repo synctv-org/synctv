@@ -163,6 +163,23 @@ pub async fn init_livestream(
         None => None,
     };
 
+    // A media session binds its own sockets, so an address the node does not
+    // have would fail every session. Bind each one once here instead.
+    if config.livestream.webrtc.enabled {
+        for listen_ip in &config.livestream.webrtc.ice_listen_ips {
+            let address = std::net::SocketAddr::new(
+                listen_ip
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("Invalid WebRTC listen address '{listen_ip}'"))?,
+                0,
+            );
+            tokio::net::UdpSocket::bind(address).await.map_err(|e| {
+                anyhow::anyhow!("Failed to bind WebRTC listen address {address}: {e}")
+            })?;
+        }
+    }
+    let (ice_listen_ips, ice_advertise_ip) = config.livestream.webrtc.ice_addresses();
+
     let publisher_registry_for_auth = publisher_registry.clone();
     let user_stream_tracker_for_auth = user_stream_tracker.clone();
 
@@ -207,6 +224,8 @@ pub async fn init_livestream(
                             credential: server.credential.clone(),
                         })
                         .collect(),
+                    listen_ips: ice_listen_ips,
+                    advertise_ip: ice_advertise_ip,
                     ice_gathering_timeout: std::time::Duration::from_secs(
                         config.livestream.webrtc.ice_gathering_timeout_seconds,
                     ),

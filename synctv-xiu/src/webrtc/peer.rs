@@ -1,5 +1,11 @@
 use std::{
-    collections::VecDeque, future::Future, io::Cursor, net::IpAddr, pin::Pin, sync::Arc,
+    borrow::Cow,
+    collections::VecDeque,
+    future::Future,
+    io::Cursor,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -99,6 +105,12 @@ impl std::fmt::Debug for WebRtcIceServer {
 #[derive(Debug, Clone)]
 pub struct WebRtcConfig {
     pub ice_servers: Vec<WebRtcIceServer>,
+    /// The addresses the media sessions listen on. Empty listens on every
+    /// interface that can carry media.
+    pub listen_ips: Vec<IpAddr>,
+    /// The address a session states in place of the addresses it listens on,
+    /// for a node that a 1:1 NAT puts behind another address.
+    pub advertise_ip: Option<IpAddr>,
     pub ice_gathering_timeout: Duration,
     pub max_sdp_bytes: usize,
     pub ssrf_guard: SsrfGuard,
@@ -108,11 +120,64 @@ impl Default for WebRtcConfig {
     fn default() -> Self {
         Self {
             ice_servers: Vec::new(),
+            listen_ips: Vec::new(),
+            advertise_ip: None,
             ice_gathering_timeout: Duration::from_secs(10),
             max_sdp_bytes: 256 * 1024,
             ssrf_guard: SsrfGuard::strict_policy(),
         }
     }
+}
+
+impl WebRtcConfig {
+    /// The UDP sockets a media session binds.
+    fn udp_addrs(&self) -> Vec<String> {
+        if self.listen_ips.is_empty() {
+            return vec!["0.0.0.0:0".to_string()];
+        }
+        self.listen_ips
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, 0).to_string())
+            .collect()
+    }
+}
+
+/// States the advertised address in place of the address a host candidate
+/// listens on. A publisher that reads one candidate of an answer, as the WHIP
+/// publisher of FFmpeg does, dials the first one, so it has to be an address
+/// that reaches the node.
+fn advertise_listen_addresses(sdp: &str, listen_ips: &[IpAddr], advertise_ip: IpAddr) -> String {
+    let advertised_address = advertise_ip.to_string();
+    sdp.split_inclusive("\r\n")
+        .map(|line| {
+            // candidate:<foundation> <component> <transport> <priority>
+            // <address> <port> typ <type>
+            let Some(mut fields) = line
+                .strip_prefix("a=candidate:")
+                .map(|candidate| candidate.split_whitespace().collect::<Vec<_>>())
+            else {
+                return Cow::Borrowed(line);
+            };
+            if fields.len() < 8
+                || !fields[6].eq_ignore_ascii_case("typ")
+                || !fields[7].eq_ignore_ascii_case("host")
+            {
+                return Cow::Borrowed(line);
+            }
+            let listens_here = fields[4]
+                .parse::<IpAddr>()
+                .is_ok_and(|address| listen_ips.is_empty() || listen_ips.contains(&address));
+            if !listens_here {
+                return Cow::Borrowed(line);
+            }
+            fields[4] = &advertised_address;
+            let mut advertised = format!("a=candidate:{}", fields.join(" "));
+            if line.ends_with("\r\n") {
+                advertised.push_str("\r\n");
+            }
+            Cow::Owned(advertised)
+        })
+        .collect()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -732,7 +797,7 @@ async fn create_peer_connection(
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
         .with_handler(handler)
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()]);
+        .with_udp_addrs(config.udp_addrs());
     if options.answering_dtls_role != RTCDtlsRole::Unspecified {
         builder = builder.with_setting_engine(
             SettingEngineBuilder::new()
@@ -863,11 +928,16 @@ async fn gather_local_description(
     tokio::time::timeout(config.ice_gathering_timeout, wait_for_gathering)
         .await
         .map_err(|_| WebRtcError::IceGatheringTimeout(config.ice_gathering_timeout))??;
-    peer.connection
+    let sdp = peer
+        .connection
         .local_description()
         .await
         .map(|description| description.sdp)
-        .ok_or(WebRtcError::MissingLocalDescription)
+        .ok_or(WebRtcError::MissingLocalDescription)?;
+    Ok(match config.advertise_ip {
+        Some(advertise_ip) => advertise_listen_addresses(&sdp, &config.listen_ips, advertise_ip),
+        None => sdp,
+    })
 }
 
 pub async fn create_whep_client_session(
@@ -2303,6 +2373,116 @@ a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
         assert_eq!(rtc.ice_servers()[0].urls, config.ice_servers[0].urls);
         assert_eq!(rtc.ice_servers()[0].username, "stream-user");
         assert_eq!(rtc.ice_servers()[0].credential, "stream-password");
+    }
+
+    /// The addresses of the host candidates of a description, each once.
+    fn host_addresses(sdp: &str) -> Vec<String> {
+        let mut addresses: Vec<String> = sdp
+            .lines()
+            .filter_map(|line| line.strip_prefix("a=candidate:"))
+            .filter(|candidate| candidate.to_ascii_lowercase().contains(" typ host"))
+            .filter_map(|candidate| candidate.split_whitespace().nth(4))
+            .map(str::to_owned)
+            .collect();
+        addresses.sort();
+        addresses.dedup();
+        addresses
+    }
+
+    /// A session that offers to send a video track.
+    async fn offering_session(config: &WebRtcConfig) -> Result<(ManagedPeer, String)> {
+        let peer = create_peer_connection(config, CancellationToken::new(), PeerOptions::default())
+            .await?;
+        let (track, _ssrc, _payload_type) = sample_track(RtpCodecKind::Video)?;
+        peer.connection
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await?;
+        let offer = peer.connection.create_offer(None).await?;
+        let offer = gather_local_description(&peer, offer, config).await?;
+        Ok((peer, offer))
+    }
+
+    #[test]
+    fn advertised_address_takes_the_place_of_the_listening_one() {
+        let listen: IpAddr = "10.0.0.5".parse().unwrap();
+        let advertise: IpAddr = "203.0.113.10".parse().unwrap();
+        let sdp = "v=0\r\n\
+            a=candidate:1 1 UDP 2130706431 10.0.0.5 50000 typ host\r\n\
+            a=candidate:2 1 UDP 2130706430 192.168.1.20 50001 typ host\r\n\
+            a=candidate:3 1 UDP 1694498815 203.0.113.10 50002 typ srflx raddr 10.0.0.5 rport 50000\r\n\
+            a=end-of-candidates\r\n";
+        // The host candidate on the listening address states the advertised
+        // one. The host candidate on another address, the server reflexive
+        // candidate, and every other line stay as they were.
+        assert_eq!(
+            advertise_listen_addresses(sdp, &[listen], advertise),
+            sdp.replacen("10.0.0.5 50000", "203.0.113.10 50000", 1)
+        );
+    }
+
+    #[test]
+    fn advertised_address_of_every_interface_takes_every_host_candidate() {
+        let sdp = "a=candidate:1 1 udp 1 fe80::1 50000 typ host\r\n\
+            a=candidate:2 1 udp 1 ::1 50001 typ host";
+        let advertised = advertise_listen_addresses(sdp, &[], "::1".parse().unwrap());
+        assert_eq!(
+            advertised,
+            "a=candidate:1 1 udp 1 ::1 50000 typ host\r\n\
+            a=candidate:2 1 udp 1 ::1 50001 typ host"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_states_the_advertised_address_of_its_listen_address() -> Result<()> {
+        let listening = WebRtcConfig {
+            listen_ips: vec!["127.0.0.1".parse()?],
+            ice_gathering_timeout: Duration::from_secs(5),
+            ..WebRtcConfig::default()
+        };
+        let (peer, offer) = offering_session(&listening).await?;
+        assert_eq!(host_addresses(&offer), ["127.0.0.1"]);
+        peer.connection.close().await?;
+
+        let behind_nat = WebRtcConfig {
+            advertise_ip: Some("127.0.0.2".parse()?),
+            ..listening
+        };
+        let (peer, offer) = offering_session(&behind_nat).await?;
+        assert_eq!(host_addresses(&offer), ["127.0.0.2"]);
+        peer.connection.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sessions_listening_on_one_address_connect() -> Result<()> {
+        let config = WebRtcConfig {
+            listen_ips: vec!["127.0.0.1".parse()?],
+            // The address stated is the address listened on, as it is behind
+            // no NAT.
+            advertise_ip: Some("127.0.0.1".parse()?),
+            ice_gathering_timeout: Duration::from_secs(5),
+            ..WebRtcConfig::default()
+        };
+        let (sender, offer) = offering_session(&config).await?;
+        let receiver =
+            create_peer_connection(&config, CancellationToken::new(), PeerOptions::default())
+                .await?;
+        receiver
+            .connection
+            .set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
+        let answer = receiver.connection.create_answer(None).await?;
+        let answer = gather_local_description(&receiver, answer, &config).await?;
+        assert_eq!(host_addresses(&answer), ["127.0.0.1"]);
+        sender
+            .connection
+            .set_remote_description(RTCSessionDescription::answer(answer)?)
+            .await?;
+        wait_for_connected(&sender, Duration::from_secs(5)).await?;
+        wait_for_connected(&receiver, Duration::from_secs(5)).await?;
+        sender.connection.close().await?;
+        receiver.connection.close().await?;
+        Ok(())
     }
 
     #[test]

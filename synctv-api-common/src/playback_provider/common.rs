@@ -619,12 +619,6 @@ struct MasterPlaylistVariant {
     url: String,
 }
 
-/// Cap on how long an HLS master request waits for the best eligible rung
-/// to come live before answering with the variants that are live already.
-/// The warm-up itself always runs to completion in its own task; only this
-/// response waits, so a slow start degrades one session, never the rung.
-const HLS_MASTER_RUNG_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-
 pub async fn get_live_hls_master_chunks(
     deps: LivePlaybackDeps<'_>,
     req: LiveHlsMasterChunksRequest,
@@ -678,7 +672,7 @@ pub async fn get_live_hls_master_chunks(
         bandwidth: rung_hls_bandwidth(infrastructure, None),
         url: source_url,
     })
-    .chain(live_rung_variants(deps, &req).await)
+    .chain(live_rung_variants(infrastructure, deps.proxy_signing_key, &req).await)
     .collect::<Vec<_>>();
 
     let content = build_hls_master_playlist(&variants);
@@ -687,52 +681,31 @@ pub async fn get_live_hls_master_chunks(
 
 /// The transcode rungs of the requested source that are live right now,
 /// each as a signed master-playlist variant. A master request is the HLS
-/// viewer's only chance to see the quality ladder, so when the best
-/// eligible rung is not live yet this waits (bounded) while the
-/// source-owning node warms it; on relay nodes that warm-up is refused
-/// immediately and only already-live rungs are advertised.
+/// viewer's only chance to see the quality ladder, so it is also the demand
+/// for the best rung that is not live yet: the node that owns the stream
+/// brings it live, and the answer waits (bounded) for it.
 async fn live_rung_variants(
-    deps: LivePlaybackDeps<'_>,
+    infrastructure: &Arc<synctv_livestream::LiveStreamingInfrastructure>,
+    proxy_signing_key: &ProxySigningKey,
     req: &LiveHlsMasterChunksRequest,
 ) -> Vec<MasterPlaylistVariant> {
-    let Some(infrastructure) = deps.live_streaming_infrastructure else {
-        return Vec::new();
-    };
     let room_id_key = req.room_id.to_string();
     let media_id_key = req.media_id.to_string();
     let Some(manager) = infrastructure.transcode_manager() else {
         return Vec::new();
     };
-
-    // Warm the best eligible rung that is not live yet; rungs already live
-    // keep their place in the ladder without another warm-up.
-    let mut best_cold: Option<String> = None;
-    for preset in manager.eligible_presets(&room_id_key, &media_id_key) {
-        let rung_key = synctv_livestream::rung_stream_name(&media_id_key, &preset.name);
-        match infrastructure.find_publisher(&room_id_key, &rung_key).await {
-            Ok(Some(_)) => continue,
-            Ok(None) => best_cold = Some(preset.name.clone()),
-            Err(_) => break,
-        }
-        break;
-    }
-    if let Some(preset_name) = best_cold {
-        let manager = std::sync::Arc::clone(&manager);
-        let room = room_id_key.clone();
-        let media = media_id_key.clone();
-        let warm_up = tokio::spawn(async move {
-            // The guard lives and drops inside this task: abandoning the
-            // wait must never leak the waiting-viewer count.
-            let _ = manager
-                .ensure_rung_stream(&room, &media, &preset_name)
-                .await;
-        });
-        let _ = tokio::time::timeout(HLS_MASTER_RUNG_READY_WAIT, warm_up).await;
-    }
+    let live = manager
+        .ladder(
+            &room_id_key,
+            &media_id_key,
+            synctv_livestream::TranscodeManager::LADDER_WARM_WAIT,
+        )
+        .await
+        .unwrap_or_default();
 
     let mut variants = Vec::new();
-    for preset in manager.presets() {
-        let rung_key = synctv_livestream::rung_stream_name(&media_id_key, &preset.name);
+    for rung in live {
+        let rung_key = synctv_livestream::rung_stream_name(&media_id_key, &rung);
         let Ok(Some(rung_generation)) =
             infrastructure.find_publisher(&room_id_key, &rung_key).await
         else {
@@ -741,24 +714,24 @@ async fn live_rung_variants(
         let claims = ProxyUrlClaims {
             provider: req.provider_name.clone(),
             version: req.version.clone(),
-            resource: hls_playlist_resource(&rung_generation.generation_id, Some(&preset.name)),
+            resource: hls_playlist_resource(&rung_generation.generation_id, Some(&rung)),
             room_id: req.signature_room_id.clone(),
             user_id: req.signature_user_id.clone(),
             expires_at: req.signature_expires_at,
             target_url: None,
         };
-        let signed_query = deps.proxy_signing_key.build_signed_playback_query(&claims);
+        let signed_query = proxy_signing_key.build_signed_playback_query(&claims);
         let url = build_hls_playlist_path(
             &claims.room_id,
             &req.route_provider,
             &req.version,
             &rung_generation.generation_id,
-            Some(&preset.name),
+            Some(&rung),
             &signed_query,
         );
         variants.push(MasterPlaylistVariant {
-            name: Some(preset.name.clone()),
-            bandwidth: rung_hls_bandwidth(infrastructure, Some(&preset.name)),
+            name: Some(rung.clone()),
+            bandwidth: rung_hls_bandwidth(infrastructure, Some(&rung)),
             url,
         });
     }
@@ -800,6 +773,20 @@ pub async fn get_live_hls_playlist_chunks(
             .saturating_add(HLS_ROLLING_RESOURCE_SIGNATURE_TTL_SECONDS),
     );
     let rung = req.rung.clone();
+    // The playlist of a rung is served from the rung's current generation: a
+    // rung that is not live is brought live for it.
+    let generation_id = match rung.as_deref() {
+        Some(rung) => synctv_livestream::HlsStreamingApi::rung_generation(
+            infrastructure,
+            &req.room_id.to_string(),
+            &req.media_id.to_string(),
+            rung,
+            &generation_id,
+        )
+        .await
+        .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))?,
+        None => generation_id,
+    };
     let playlist = synctv_livestream::HlsStreamingApi::generate_playlist(
         infrastructure,
         &req.room_id.to_string(),

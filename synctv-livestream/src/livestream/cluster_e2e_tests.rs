@@ -589,20 +589,26 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
     Ok(())
 }
 
-/// Cluster rung behavior end to end: the source-owning node schedules the
-/// transcode rung on demand, a remote node relays the already-registered
-/// rung (FLV and HLS) instead of scheduling its own worker, and a rung no
-/// node started is an immediate error on the remote node rather than a
-/// request for the owner to transcode. Requires Docker and a host `ffmpeg`.
+/// The transcode ladder across two nodes, end to end: the node that owns the
+/// source is the only one that transcodes, and the viewers of any node get
+/// the same ladder. A ladder request on another node has the owner warm the
+/// best rung worth running; a viewer there naming a rung has the owner start
+/// it, taking the slot of a rung nobody watches; a rung the source does not
+/// need is refused at once; and the rung serves FLV and HLS through the
+/// relay. Requires Docker and a host `ffmpeg`.
 #[tokio::test]
 #[ignore = "Requires Docker (testcontainers) and a host ffmpeg binary"]
-async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result<()> {
+async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()> {
     use crate::livestream::transcode::{
         FfmpegWorkerConfig, TranscodeConfig, TranscodePreset, WorkerConfig, WorkerEngine,
     };
 
-    const RUNG: &str = "360p";
-    const UNSTARTED_RUNG: &str = "480p";
+    /// Best-first ladder: `720p` only re-encodes the 720p source at its own
+    /// quality, `480p` is the best rung worth running, `360p` the next.
+    const WARMED_RUNG: &str = "480p";
+    const DEMANDED_RUNG: &str = "360p";
+    const POINTLESS_RUNG: &str = "720p";
+    const LADDER_WAIT: Duration = Duration::from_secs(25);
 
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
@@ -632,7 +638,8 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
 
     // Both nodes carry the same transcode configuration: the rung key must
     // be recognized wherever a viewer connects, yet only the source-owning
-    // node may schedule a worker.
+    // node may schedule a worker. One slot: a second rung can only start by
+    // taking the slot of a rung nobody watches.
     let transcode = TranscodeConfig {
         enabled: true,
         workers: vec![WorkerConfig {
@@ -646,16 +653,23 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
         }],
         presets: vec![
             TranscodePreset {
-                name: RUNG.to_string(),
-                height: 360,
-                video_kbps: 400,
+                name: POINTLESS_RUNG.to_string(),
+                height: 720,
+                video_kbps: 2500,
                 audio_kbps: 64,
                 max_fps: 24,
             },
             TranscodePreset {
-                name: UNSTARTED_RUNG.to_string(),
+                name: WARMED_RUNG.to_string(),
                 height: 480,
-                video_kbps: 600,
+                video_kbps: 900,
+                audio_kbps: 64,
+                max_fps: 24,
+            },
+            TranscodePreset {
+                name: DEMANDED_RUNG.to_string(),
+                height: 360,
+                video_kbps: 500,
                 audio_kbps: 64,
                 max_fps: 24,
             },
@@ -747,61 +761,105 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
         .spawn()?;
     let source_info = wait_for_publisher(&node_b.infrastructure, RUNG_SOURCE_MEDIA).await?;
     assert_eq!(source_info.node_id, "node-a");
+    let ladder_of_b = node_b
+        .infrastructure
+        .transcode_manager()
+        .context("node-b runs the transcode manager")?;
 
-    let rung_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, RUNG);
+    // The ladder asked on node-b is answered by the owner: it brings the best
+    // rung the 720p source needs live, and lists no other.
+    let ladder = ladder_of_b
+        .ladder(ROOM, RUNG_SOURCE_MEDIA, LADDER_WAIT)
+        .await
+        .context("the ladder of node-b did not resolve")?;
+    assert_eq!(
+        ladder,
+        [WARMED_RUNG],
+        "the owner warms the best rung worth running"
+    );
 
-    // The owner's own viewer brings the rung live.
-    let owner_demand = tokio::time::timeout(
-        Duration::from_secs(25),
+    // A further ladder request lists the same rung and warms nothing else:
+    // the single slot is taken, and a ladder request never evicts a rung.
+    let again_started_at = Instant::now();
+    let ladder_again = ladder_of_b
+        .ladder(ROOM, RUNG_SOURCE_MEDIA, LADDER_WAIT)
+        .await
+        .context("the ladder of node-b did not resolve")?;
+    assert_eq!(ladder_again, [WARMED_RUNG], "the live rung stays listed");
+    assert!(
+        again_started_at.elapsed() < Duration::from_secs(5),
+        "a ladder request does not wait for a rung that cannot start: {:?}",
+        again_started_at.elapsed()
+    );
+
+    // A variant URL names the generation the ladder listed. The rung stops
+    // and starts again with new generations, so its playlist is served from
+    // the rung's current generation under that URL.
+    let warmed_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, WARMED_RUNG);
+    let live_warmed = node_b
+        .infrastructure
+        .registry
+        .get_active_generation(ROOM, &warmed_media_id)
+        .await?
+        .context("the warmed rung is registered")?;
+    let served_generation = HlsStreamingApi::rung_generation(
+        &node_b.infrastructure,
+        ROOM,
+        RUNG_SOURCE_MEDIA,
+        WARMED_RUNG,
+        "a-generation-of-an-earlier-run",
+    )
+    .await?;
+    assert_eq!(served_generation, live_warmed.generation_id);
+
+    // A viewer on node-b naming a rung nobody started has the owner start
+    // it. The single slot belongs to the warmed rung, which nobody watches.
+    let demanded_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, DEMANDED_RUNG);
+    let (mut remote_flv, remote_guards) = tokio::time::timeout(
+        LADDER_WAIT,
         FlvStreamingApi::create_session_with_pull(
-            &node_a.infrastructure,
+            &node_b.infrastructure,
             ROOM,
-            &rung_media_id,
+            &demanded_media_id,
             None,
         ),
     )
     .await
-    .context("owner rung demand did not resolve in time")??;
-    let (mut owner_flv, owner_guards) = owner_demand;
-    expect_flv_av(&mut owner_flv).await?;
-
-    // A viewer on the remote node relays the already-registered rung.
-    let (mut remote_flv, remote_guards) = FlvStreamingApi::create_session_with_pull(
+    .context("the owner did not bring the demanded rung live in time")??;
+    expect_flv_av(&mut remote_flv).await?;
+    wait_for_registry_absent(
         &node_b.infrastructure,
-        ROOM,
-        &rung_media_id,
-        None,
+        &warmed_media_id,
+        Duration::from_secs(10),
     )
     .await?;
-    expect_flv_av(&mut remote_flv).await?;
 
-    // A configured rung that no node started is an immediate fallback on
-    // the remote node: it never asks the owner to transcode.
-    let unstarted_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, UNSTARTED_RUNG);
-    let fallback_started_at = Instant::now();
-    let fallback = FlvStreamingApi::create_session_with_pull(
+    // A rung the source does not need is refused at once, with the owner's
+    // reason; an unconfigured rung never resolves.
+    let refused_started_at = Instant::now();
+    let refused = FlvStreamingApi::create_session_with_pull(
         &node_b.infrastructure,
         ROOM,
-        &unstarted_media_id,
+        &crate::rung_stream_name(RUNG_SOURCE_MEDIA, POINTLESS_RUNG),
         None,
     )
     .await;
-    let fallback_elapsed = fallback_started_at.elapsed();
+    let refused_elapsed = refused_started_at.elapsed();
+    let Err(refused_reason) = refused else {
+        anyhow::bail!("the owner refuses a rung the source does not need");
+    };
     assert!(
-        fallback.is_err(),
-        "remote nodes must not schedule rungs they do not own"
+        refused_reason.to_string().contains("would only re-encode"),
+        "the reason of the owner reaches the viewer: {refused_reason}"
     );
     assert!(
-        fallback_elapsed < Duration::from_secs(2),
-        "remote fallback must be immediate, took {fallback_elapsed:?}"
+        refused_elapsed < Duration::from_secs(5),
+        "the refusal must not wait for a rung, took {refused_elapsed:?}"
     );
-
-    // An unconfigured rung never falls back to the source quality.
-    let unknown_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, "1080p");
     let unknown = FlvStreamingApi::create_session_with_pull(
         &node_b.infrastructure,
         ROOM,
-        &unknown_media_id,
+        &crate::rung_stream_name(RUNG_SOURCE_MEDIA, "1080p"),
         None,
     )
     .await;
@@ -812,7 +870,7 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
     let rung_generation = HlsStreamingApi::resolve_active_generation_with_pull(
         &node_b.infrastructure,
         ROOM,
-        &rung_media_id,
+        &demanded_media_id,
         None,
     )
     .await?
@@ -823,7 +881,7 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
     );
     let playlist = wait_for_remote_playlist(
         &node_b.infrastructure,
-        &rung_media_id,
+        &demanded_media_id,
         &rung_generation.generation_id,
     )
     .await?;
@@ -831,7 +889,7 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
     let segment = HlsStreamingApi::get_segment(
         &node_b.infrastructure,
         ROOM,
-        &rung_media_id,
+        &demanded_media_id,
         &rung_generation.generation_id,
         &segment_name,
     )
@@ -841,8 +899,6 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
     // Ending the source tears the rung down everywhere it is visible.
     drop(remote_guards);
     drop(remote_flv);
-    drop(owner_guards);
-    drop(owner_flv);
     let _ = publisher.start_kill();
     let _ = publisher.wait().await;
     wait_for_registry_absent(
@@ -853,7 +909,7 @@ async fn two_nodes_relay_transcode_rung_and_remote_demand_falls_back() -> Result
     .await?;
     wait_for_registry_absent(
         &node_b.infrastructure,
-        &rung_media_id,
+        &demanded_media_id,
         Duration::from_secs(10),
     )
     .await?;

@@ -226,6 +226,15 @@ WHIP and WHEP signaling goes through the HTTP API, so a publisher or a viewer re
 - When a replica stops, its WebRTC sessions end with it. The clients reconnect and land on another replica.
 - The Helm chart creates no Service for the WebRTC media, because ICE picks a UDP port per session. Use a TURN server, or run with `hostNetwork` and expose the ICE UDP port range.
 
+## Live Transcoding and Multi-Replica Deployments
+
+Only the replica that owns a live stream runs ffmpeg for it. Size the workers of each replica for the streams it may own; `max_concurrent` is per replica, so with the default of one job a replica runs one rung at a time across all of its streams.
+
+- Viewers get the same qualities on every replica. A quality list requested on another replica has the owner warm the next rung, and a viewer there naming a rung has the owner start it. The demand travels over the relay connection that `cluster.secret` authenticates.
+- Rungs end with their stream. When the owning replica stops, the rungs stop with it, and a stream that publishes again on another replica starts with a fresh ladder.
+
+See [Live Transcoding (Quality Rungs)](../livestream/#live-transcoding-quality-rungs).
+
 ## Helm Checklist
 
 The Helm chart does not enable cluster mode by default. Before scaling replicas, explicitly set `config.cluster.enabled=true`. HLS can start with the publisher-node proxy model; when you need a more stable segment storage and recovery boundary, configure `shared_file` HLS or S3-backed HLS.

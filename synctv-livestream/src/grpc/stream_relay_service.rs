@@ -22,15 +22,17 @@ use tracing::{info, warn};
 
 use super::proto::{
     AddWebRtcIceCandidatesRequest, AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionRequest,
-    DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
-    GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
-    RtpPacketType, RtpVideoCodec, WebRtcSessionKind as ProtoWebRtcSessionKind,
-    stream_relay_service_server,
+    DeleteWebRtcSessionResponse, EnsureTranscodeRungRequest, EnsureTranscodeRungResponse,
+    FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse, GetHlsSegmentRequest,
+    GetHlsSegmentResponse, GetTranscodeLadderRequest, GetTranscodeLadderResponse,
+    PullRtmpStreamRequest, RtmpPacket, RtpPacket, RtpPacketType, RtpVideoCodec,
+    WebRtcSessionKind as ProtoWebRtcSessionKind, stream_relay_service_server,
 };
 use crate::IceCandidateOutcome;
 use crate::error::StreamError;
 use crate::livestream::SegmentManager;
 use crate::livestream::external_publish_manager::ExternalPublishManager;
+use crate::livestream::transcode::RUNG_READY_TIMEOUT;
 use crate::livestream::webrtc_session_manager::WebRtcSessionManager;
 use crate::relay::StreamRegistryTrait;
 use crate::util::{
@@ -1032,6 +1034,75 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
             added: outcome == IceCandidateOutcome::Added,
             restart_requested: outcome == IceCandidateOutcome::RestartUnsupported,
         }))
+    }
+
+    /// Bring a rung of a stream of this node live for a viewer on another node.
+    async fn ensure_transcode_rung(
+        &self,
+        request: Request<EnsureTranscodeRungRequest>,
+    ) -> Result<Response<EnsureTranscodeRungResponse>, Status> {
+        self.authenticate(&request)?;
+        let req = request.into_inner();
+        validate_relay_stream_ids(&req.room_id, &req.media_id)?;
+        if req.rung.is_empty() {
+            return Err(Status::invalid_argument("the name of the rung is required"));
+        }
+        let manager = self
+            .transcode_manager
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("Live transcoding is not enabled on this node"))?;
+        // The demand of this request only brings the rung live. From then on the
+        // rung counts the viewers it gets: the relay of the node that asked, and
+        // the playlists and segments that node reads for its HLS viewers.
+        let response = match manager
+            .ensure_rung_stream(&req.room_id, &req.media_id, &req.rung)
+            .await
+        {
+            Ok(started) => {
+                drop(started);
+                info!(
+                    room_id = req.room_id,
+                    media_id = req.media_id,
+                    rung = req.rung,
+                    "Transcode rung is live for a viewer on another node"
+                );
+                EnsureTranscodeRungResponse {
+                    ready: true,
+                    reason: String::new(),
+                }
+            }
+            Err(StreamError::RegistryError(message)) => return Err(Status::unavailable(message)),
+            Err(error) => EnsureTranscodeRungResponse {
+                ready: false,
+                reason: error.to_string(),
+            },
+        };
+        Ok(Response::new(response))
+    }
+
+    /// Answer the ladder of a stream of this node: the rungs that are live,
+    /// after the best rung that is not live yet is brought live.
+    async fn get_transcode_ladder(
+        &self,
+        request: Request<GetTranscodeLadderRequest>,
+    ) -> Result<Response<GetTranscodeLadderResponse>, Status> {
+        self.authenticate(&request)?;
+        let req = request.into_inner();
+        validate_relay_stream_ids(&req.room_id, &req.media_id)?;
+        let manager = self
+            .transcode_manager
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("Live transcoding is not enabled on this node"))?;
+        // No node makes another wait longer than a rung takes to come live.
+        let wait = std::time::Duration::from_millis(u64::from(req.wait_ms)).min(RUNG_READY_TIMEOUT);
+        let rungs = manager
+            .ladder(&req.room_id, &req.media_id, wait)
+            .await
+            .map_err(|error| match error {
+                StreamError::RegistryError(message) => Status::unavailable(message),
+                other => Status::internal(other.to_string()),
+            })?;
+        Ok(Response::new(GetTranscodeLadderResponse { rungs }))
     }
 }
 
@@ -2138,6 +2209,232 @@ mod tests {
 
         drop(stream);
         drop(publisher);
+        hub_task.abort();
+        Ok(())
+    }
+
+    /// A transcode manager with one rung, on the node `test-node`.
+    fn rung_manager(
+        registry: &Arc<dyn crate::relay::StreamRegistryTrait>,
+    ) -> Arc<crate::livestream::transcode::TranscodeManager> {
+        use crate::livestream::transcode::{
+            FfmpegWorker, FfmpegWorkerConfig, TranscodeConfig, TranscodePreset, WorkerConfig,
+            WorkerEngine,
+        };
+
+        let ffmpeg = FfmpegWorkerConfig {
+            max_concurrent: 1,
+            binary: "ffmpeg".to_owned(),
+            x264_preset: Default::default(),
+        };
+        let config = TranscodeConfig {
+            enabled: true,
+            workers: vec![WorkerConfig {
+                name: None,
+                priority: 100,
+                engine: WorkerEngine::Ffmpeg(ffmpeg.clone()),
+            }],
+            presets: vec![TranscodePreset {
+                name: "480p".to_string(),
+                height: 480,
+                video_kbps: 600,
+                audio_kbps: 64,
+                max_fps: 24,
+            }],
+        };
+        assert!(config.validate().is_empty());
+        let (hub, _hub_events) = mpsc::channel(4);
+        crate::livestream::transcode::TranscodeManager::new(
+            config,
+            vec![FfmpegWorker::new(&ffmpeg)],
+            Arc::clone(registry),
+            hub,
+            "test-node".to_string(),
+            "127.0.0.1:50051".to_string(),
+        )
+    }
+
+    fn rung_request(rung: &str) -> Request<EnsureTranscodeRungRequest> {
+        Request::new(EnsureTranscodeRungRequest {
+            room_id: "room1".to_string(),
+            media_id: "media1".to_string(),
+            rung: rung.to_string(),
+        })
+    }
+
+    fn ladder_request(media_id: &str) -> Request<GetTranscodeLadderRequest> {
+        Request::new(GetTranscodeLadderRequest {
+            room_id: "room1".to_string(),
+            media_id: media_id.to_string(),
+            wait_ms: 0,
+        })
+    }
+
+    async fn register_live_rung(
+        registry: &Arc<dyn crate::relay::StreamRegistryTrait>,
+    ) -> TestResult {
+        registry
+            .try_activate_generation(
+                "room1",
+                "media1-480p",
+                "test-node",
+                "",
+                "127.0.0.1:50051",
+                &synctv_xiu::streamhub::utils::Uuid::new().to_string(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_without_transcoding_brings_no_rung_live() -> TestResult {
+        let registry = crate::relay::local_stream_registry();
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let service = StreamRelayServiceImpl::new(
+            registry,
+            "test-node".to_string(),
+            event_tx,
+            CancellationToken::new(),
+        )
+        .with_cluster_secret("cluster-secret");
+
+        let status = expect_status(
+            service.ensure_transcode_rung(rung_request("480p")).await,
+            "a request without the cluster secret must fail",
+        )?;
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let mut request = rung_request("480p");
+        attach_test_auth(&mut request)?;
+        let status = expect_status(
+            service.ensure_transcode_rung(request).await,
+            "a node without transcoding must refuse",
+        )?;
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+
+        let mut request = rung_request("");
+        attach_test_auth(&mut request)?;
+        let status = expect_status(
+            service.ensure_transcode_rung(request).await,
+            "a request without a rung must fail",
+        )?;
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        let mut request = ladder_request("media1");
+        attach_test_auth(&mut request)?;
+        let status = expect_status(
+            service.get_transcode_ladder(request).await,
+            "a node without transcoding has no ladder",
+        )?;
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owner_answers_that_a_live_rung_is_live() -> TestResult {
+        let registry = crate::relay::local_stream_registry();
+        register_test_publisher(&registry).await?;
+        register_live_rung(&registry).await?;
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let service = StreamRelayServiceImpl::new(
+            Arc::clone(&registry),
+            "test-node".to_string(),
+            event_tx,
+            CancellationToken::new(),
+        )
+        .with_cluster_secret("cluster-secret")
+        .with_transcode_manager(Some(rung_manager(&registry)));
+        let mut request = rung_request("480p");
+        attach_test_auth(&mut request)?;
+
+        let response = service.ensure_transcode_rung(request).await?;
+        assert!(response.into_inner().ready);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owner_answers_why_a_rung_is_not_live() -> TestResult {
+        // The source belongs to another node, which this node has no way to ask.
+        let registry = crate::relay::local_stream_registry();
+        registry
+            .try_activate_generation(
+                "room1",
+                "media1",
+                "node-a",
+                "",
+                "127.0.0.1:50052",
+                &Uuid::new().to_string(),
+            )
+            .await?;
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let service = StreamRelayServiceImpl::new(
+            Arc::clone(&registry),
+            "test-node".to_string(),
+            event_tx,
+            CancellationToken::new(),
+        )
+        .with_cluster_secret("cluster-secret")
+        .with_transcode_manager(Some(rung_manager(&registry)));
+
+        let mut request = rung_request("720p");
+        attach_test_auth(&mut request)?;
+        let response = service.ensure_transcode_rung(request).await?.into_inner();
+        assert!(!response.ready);
+        assert!(
+            response.reason.contains("unknown transcode rung '720p'"),
+            "the owner states why: {}",
+            response.reason
+        );
+
+        let mut request = rung_request("480p");
+        attach_test_auth(&mut request)?;
+        let response = service.ensure_transcode_rung(request).await?.into_inner();
+        assert!(!response.ready);
+        assert!(
+            response.reason.contains("is not available"),
+            "the owner states why: {}",
+            response.reason
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owner_answers_the_ladder_of_its_stream() -> TestResult {
+        let registry = crate::relay::local_stream_registry();
+        register_test_publisher(&registry).await?;
+        let (hub, hub_task) = live_hub();
+        let service = StreamRelayServiceImpl::new(
+            Arc::clone(&registry),
+            "test-node".to_string(),
+            hub,
+            CancellationToken::new(),
+        )
+        .with_cluster_secret("cluster-secret")
+        .with_transcode_manager(Some(rung_manager(&registry)));
+
+        let status = expect_status(
+            service.get_transcode_ladder(ladder_request("media1")).await,
+            "a request without the cluster secret must fail",
+        )?;
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        // A rung that is not live is not offered, and nothing warms it here:
+        // the source is not in this node's hub.
+        let mut request = ladder_request("media1");
+        attach_test_auth(&mut request)?;
+        let response = service.get_transcode_ladder(request).await?.into_inner();
+        assert!(response.rungs.is_empty());
+
+        register_live_rung(&registry).await?;
+        let mut request = ladder_request("media1");
+        attach_test_auth(&mut request)?;
+        let response = service.get_transcode_ladder(request).await?.into_inner();
+        assert_eq!(response.rungs, ["480p"], "the live rungs of the stream");
+
+        let mut request = ladder_request("media2");
+        attach_test_auth(&mut request)?;
+        let response = service.get_transcode_ladder(request).await?.into_inner();
+        assert!(response.rungs.is_empty(), "a stream that is not live");
         hub_task.abort();
         Ok(())
     }

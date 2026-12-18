@@ -184,34 +184,21 @@ fn retain_live_whep_if_enabled(
     Ok(true)
 }
 
-/// Append the configured transcode rungs to a live playback result.
+/// Append the transcode rungs that are live to a live playback result.
 ///
 /// HTTP-FLV has no manifest of its own, so each flv source entry gains one
-/// sibling per eligible rung preset, labeled with the preset name; the rung
-/// rides in the media payload and becomes part of the signed URL resource.
+/// sibling per live rung, labeled with the preset name; the rung rides in
+/// the media payload and becomes part of the signed URL resource. A viewer
+/// is offered a quality only while it is transcoding: asking for the rungs
+/// is also the demand that brings the best one that is not live yet live
+/// (see `TranscodeManager::ladder`), and every later request that names a
+/// rung brings it back when it has stopped in the meantime.
 /// HLS needs no siblings: its master playlist carries the quality ladder as
 /// variants and the player adapts between them.
-pub(crate) fn append_live_transcode_rungs(
+pub(crate) async fn append_live_transcode_rungs(
     infrastructure: Option<&std::sync::Arc<synctv_livestream::LiveStreamingInfrastructure>>,
     result: &mut synctv_core::models::media::PlaybackResult,
 ) {
-    use synctv_core::models::media::{
-        PlaybackLiveProxyMedia, PlaybackMediaProvider, PlaybackRtmpMedia,
-    };
-
-    fn with_rung(provider: &PlaybackMediaProvider, rung: &str) -> Option<PlaybackMediaProvider> {
-        let mut provider = provider.clone();
-        match &mut provider {
-            PlaybackMediaProvider::Rtmp(PlaybackRtmpMedia::FlvStream { rung: slot, .. })
-            | PlaybackMediaProvider::LiveProxy(PlaybackLiveProxyMedia::FlvStream {
-                rung: slot,
-                ..
-            }) => *slot = Some(rung.to_string()),
-            _ => return None,
-        }
-        Some(provider)
-    }
-
     let Some(infrastructure) = infrastructure else {
         return;
     };
@@ -232,20 +219,41 @@ pub(crate) fn append_live_transcode_rungs(
         }
         _ => None,
     });
-    let rungs: Vec<String> = match media_id {
-        Some(media_id) => manager
-            .eligible_presets(&result.room_id.to_string(), &media_id.to_string())
-            .into_iter()
-            .map(|preset| preset.name.clone())
-            .collect(),
-        None => manager
-            .presets()
-            .iter()
-            .map(|preset| preset.name.clone())
-            .collect(),
-    };
-    if rungs.is_empty() {
+    let Some(media_id) = media_id else {
         return;
+    };
+    let rungs = manager
+        .ladder(
+            &result.room_id.to_string(),
+            &media_id.to_string(),
+            synctv_livestream::TranscodeManager::LADDER_WARM_WAIT,
+        )
+        .await
+        .unwrap_or_default();
+    append_rung_siblings(result, &rungs);
+}
+
+/// Give each flv source entry of a live playback result one sibling per name
+/// in `rungs`. An entry that names a rung itself gains none.
+pub(crate) fn append_rung_siblings(
+    result: &mut synctv_core::models::media::PlaybackResult,
+    rungs: &[String],
+) {
+    use synctv_core::models::media::{
+        PlaybackLiveProxyMedia, PlaybackMediaProvider, PlaybackRtmpMedia,
+    };
+
+    fn with_rung(provider: &PlaybackMediaProvider, rung: &str) -> Option<PlaybackMediaProvider> {
+        let mut provider = provider.clone();
+        match &mut provider {
+            PlaybackMediaProvider::Rtmp(PlaybackRtmpMedia::FlvStream { rung: slot, .. })
+            | PlaybackMediaProvider::LiveProxy(PlaybackLiveProxyMedia::FlvStream {
+                rung: slot,
+                ..
+            }) => *slot = Some(rung.to_string()),
+            _ => return None,
+        }
+        Some(provider)
     }
 
     let Some(info) = result.playback_infos.get_mut("flv") else {
@@ -254,14 +262,20 @@ pub(crate) fn append_live_transcode_rungs(
     let sources = info.medias.clone();
     let mut rung_medias = Vec::new();
     for media in &sources {
-        if !matches!(
+        // RTMP pushes and LiveProxy pulls both publish into the stream hub, so
+        // transcode rungs serve either source kind.
+        let is_source = matches!(
             &media.provider,
-            PlaybackMediaProvider::Rtmp(PlaybackRtmpMedia::FlvStream { .. })
-                | PlaybackMediaProvider::LiveProxy(PlaybackLiveProxyMedia::FlvStream { .. })
-        ) {
+            PlaybackMediaProvider::Rtmp(PlaybackRtmpMedia::FlvStream { rung: None, .. })
+                | PlaybackMediaProvider::LiveProxy(PlaybackLiveProxyMedia::FlvStream {
+                    rung: None,
+                    ..
+                })
+        );
+        if !is_source {
             continue;
         }
-        for rung in &rungs {
+        for rung in rungs {
             let Some(provider) = with_rung(&media.provider, rung) else {
                 continue;
             };
@@ -614,7 +628,8 @@ impl ClientApiImpl {
         append_live_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
-        );
+        )
+        .await;
         let mut playback =
             self.sign_and_finalize_playback(&full_result, &ctx, actor, proxy_authorizer_id)?;
         attach_live_stream_generation(&mut playback, generation.as_ref());
@@ -757,7 +772,8 @@ impl ClientApiImpl {
         append_live_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
-        );
+        )
+        .await;
         let mut playback =
             self.sign_and_finalize_playback(&full_result, &ctx, actor, proxy_authorizer_id)?;
         attach_live_stream_generation(&mut playback, generation.as_ref());

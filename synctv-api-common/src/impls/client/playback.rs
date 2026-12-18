@@ -161,8 +161,13 @@ fn remove_unavailable_live_whep(
     Ok(())
 }
 
-fn generation_supports_whep(generation: Option<&synctv_livestream::StreamGeneration>) -> bool {
-    generation.is_some_and(|generation| generation.ready_at.is_some() && generation.supports_rtp)
+/// A stream a viewer can ask a WebRTC session for: one whose media already
+/// reached the server. The packets of a WebRTC publisher go to the viewer as
+/// they arrive, and a bridge converts the frames of every other publisher. A
+/// stream the bridge cannot carry is refused when the viewer asks for its
+/// session, and the viewer plays another route.
+fn generation_is_ready_for_whep(generation: Option<&synctv_livestream::StreamGeneration>) -> bool {
+    generation.is_some_and(|generation| generation.ready_at.is_some())
 }
 
 fn retain_live_whep_if_enabled(
@@ -298,7 +303,7 @@ async fn filter_unavailable_live_whep(
         .find_publisher(&result.room_id.to_string(), &media_id.to_string())
         .await
         .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))?;
-    if whep_retained && !generation_supports_whep(generation.as_ref()) {
+    if whep_retained && !generation_is_ready_for_whep(generation.as_ref()) {
         remove_unavailable_live_whep(result)?;
     }
     Ok(generation)

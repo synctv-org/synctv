@@ -255,6 +255,8 @@ curl -fsS http://localhost:8081/health/ready
 | `livestream.flv_write_timeout_seconds` | 秒数 | `30` | HTTP-FLV 写超时 |
 | `livestream.webrtc.enabled` | 布尔值 | `true` | 启用 WHIP/WHEP 直播会话 |
 | `livestream.webrtc.ice_servers` | ICE server 列表 | `[]` | 直播 PeerConnection 使用的 STUN/TURN server |
+| `livestream.webrtc.ice_listen_ips` | IP 地址列表 | `[]` | WHIP/WHEP 会话监听的本地地址，为空时监听全部接口 |
+| `livestream.webrtc.ice_advertise_ip` | IP 地址 | 空 | 会话对外的地址，用于位于 1:1 NAT 后的节点；需要恰好一个监听地址 |
 | `livestream.webrtc.ice_gathering_timeout_seconds` | 秒数 | `10` | 等待本地 ICE candidate 收集完成的时间 |
 | `livestream.webrtc.max_sdp_bytes` | 字节数 | `262144` | WHIP/WHEP SDP 请求和上游 WHEP SDP 响应上限 |
 | `livestream.webrtc.max_sessions` | 整数 | `1000` | 当前节点 WHIP/WHEP 会话总数上限 |

@@ -942,6 +942,16 @@ pub(crate) fn apply_env_overrides_with(
         &mut config.livestream.webrtc.ice_servers,
         get_env,
     )?;
+    apply_json_env_override(
+        "SYNCTV_LIVESTREAM_WEBRTC_ICE_LISTEN_IPS",
+        &mut config.livestream.webrtc.ice_listen_ips,
+        get_env,
+    )?;
+    apply_json_env_override(
+        "SYNCTV_LIVESTREAM_WEBRTC_ICE_ADVERTISE_IP",
+        &mut config.livestream.webrtc.ice_advertise_ip,
+        get_env,
+    )?;
     env_override_parse(
         "SYNCTV_LIVESTREAM_WEBRTC_ICE_GATHERING_TIMEOUT_SECONDS",
         &mut config.livestream.webrtc.ice_gathering_timeout_seconds,
@@ -1510,6 +1520,34 @@ mod tests {
         assert!(error.to_string().contains(
             "Invalid JSON value for environment variable SYNCTV_LIVESTREAM_WEBRTC_ICE_SERVERS"
         ));
+    }
+
+    #[test]
+    fn livestream_webrtc_ice_addresses_accept_json_environment_override() {
+        let mut config = Config::default();
+        let env = HashMap::from([
+            (
+                "SYNCTV_LIVESTREAM_WEBRTC_ICE_LISTEN_IPS",
+                r#"["10.0.0.5"]"#.to_string(),
+            ),
+            (
+                "SYNCTV_LIVESTREAM_WEBRTC_ICE_ADVERTISE_IP",
+                r#""203.0.113.10""#.to_string(),
+            ),
+        ]);
+
+        apply_env_overrides_with(&mut config, &|name| env.get(name).cloned())
+            .expect("ICE address environment overrides should apply");
+
+        assert_eq!(config.livestream.webrtc.ice_listen_ips, ["10.0.0.5"]);
+        assert_eq!(config.livestream.webrtc.ice_advertise_ip, "203.0.113.10");
+        assert_eq!(
+            config.livestream.webrtc.ice_addresses(),
+            (
+                vec!["10.0.0.5".parse().expect("a listening address")],
+                Some("203.0.113.10".parse().expect("an advertised address")),
+            )
+        );
     }
 
     #[test]

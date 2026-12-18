@@ -356,6 +356,12 @@ data:
         {{- else }}
         ice_servers: []
         {{- end }}
+        {{- with $livestreamWebRtc.iceListenIps }}
+        ice_listen_ips: {{ toJson . }}
+        {{- end }}
+        {{- with $livestreamWebRtc.iceAdvertiseIp }}
+        ice_advertise_ip: {{ . | quote }}
+        {{- end }}
         ice_gathering_timeout_seconds: {{ $livestreamWebRtc.iceGatheringTimeoutSeconds | default 10 }}
         max_sdp_bytes: {{ printf "%d" (int64 ($livestreamWebRtc.maxSdpBytes | default 262144)) }}
         max_sessions: {{ $livestreamWebRtc.maxSessions | default 1000 }}

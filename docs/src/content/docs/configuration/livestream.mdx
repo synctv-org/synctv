@@ -190,6 +190,19 @@ livestream:
 
 STUN 只帮助 peer 发现地址。服务器位于 Kubernetes、NAT 或严格防火墙后时，部署一个客户端和 Pod 都可访问的 TURN 服务。TURN UDP 提供较低延迟，TURN/TLS over TCP 适合限制 UDP 的网络。
 
+### 节点位于 1:1 NAT 后
+
+`ice_servers` 为空时会话只提供 host candidate。节点位于 1:1 NAT 后（私有地址映射到一个公网地址的云主机），或拥有多个接口时，监听一个地址并公布它对外的地址：
+
+```yaml
+livestream:
+  webrtc:
+    ice_listen_ips: ["10.0.0.5"]
+    ice_advertise_ip: "203.0.113.10"
+```
+
+FFmpeg 的 WHIP 推流只拨打 answer 里第一个 UDP host candidate，所以该地址必须能到达节点。浏览器的 viewer 通过同一个地址连接，无需 STUN。`ice_advertise_ip` 需要恰好一个监听地址，并与它属于同一 IP 版本；NAT 仍需放行 ICE 使用的 UDP 端口。
+
 WHIP/WHEP 信令走现有 HTTP Service。ICE 媒体使用动态 UDP 端口，Helm chart 不创建固定的 WebRTC media UDP Service。Kubernetes 部署应使用 TURN；采用 `hostNetwork` 时需同时开放节点的 ICE UDP 端口范围。`stunService` 只暴露内置 STUN listener，不转发媒体。
 
 ## RTSP 外部源

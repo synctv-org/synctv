@@ -191,6 +191,19 @@ livestream:
 
 STUN lets a peer discover an address. A server behind Kubernetes, NAT, or a strict firewall needs a TURN service reachable by clients and pods. TURN/UDP gives lower latency. TURN/TLS over TCP works on networks that block UDP.
 
+### A node behind a 1:1 NAT
+
+With no `ice_servers`, a session offers host candidates alone. For a node behind a 1:1 NAT, as a cloud instance with a private address behind a public one is, or a node with several interfaces, listen on one address and state the address its peers reach:
+
+```yaml
+livestream:
+  webrtc:
+    ice_listen_ips: ["10.0.0.5"]
+    ice_advertise_ip: "203.0.113.10"
+```
+
+The WHIP publisher of FFmpeg dials the first UDP host candidate of the answer alone, so that address has to reach the node. Browser viewers connect through the same address without a STUN server. `ice_advertise_ip` takes exactly one listen address and shares its IP version. The NAT still has to forward the UDP ports ICE uses.
+
 WHIP/WHEP signaling uses the existing HTTP Service. ICE media uses dynamic UDP ports, so the Helm chart does not create a fixed WebRTC media UDP Service. Kubernetes deployments should use TURN. A `hostNetwork` deployment must expose the node's ICE UDP port range. `stunService` exposes the built-in STUN listener and does not relay media.
 
 ## External RTSP Sources

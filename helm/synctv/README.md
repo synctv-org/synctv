@@ -287,6 +287,8 @@ Networking notes:
 
 WebRTC media uses dynamic ICE UDP ports. The chart does not create a fixed media UDP Service. Configure `config.livestream.webrtc.iceServers` with a TURN service reachable from pods and clients for Kubernetes or NAT deployments. `stunService` exposes address discovery only and cannot relay media. Mount TURN credentials with `extraVolumes` and `extraVolumeMounts`, then reference the mounted file through `credentialFile`.
 
+For a node behind a 1:1 NAT, as a virtual machine with a private address behind a public one is, set `config.livestream.webrtc.iceListenIps` to that private address and `iceAdvertiseIp` to the public one instead. The sessions then state the public address, which the WHIP publisher of FFmpeg dials with the first host candidate of the answer.
+
 WHIP and upstream WHEP keep raw RTP for local or cross-node WHEP playback. The same streams also produce frames for HLS and HTTP-FLV. RTMP, RTSP, and HTTP-FLV inputs have frame data only; WHEP viewers of those streams are served by one bridge per stream, which packetizes H.264 and H.265 and transcodes AAC to Opus, so every input plays over WHEP, HLS, or HTTP-FLV. A stream whose video or audio codec WebRTC cannot carry, or whose video reorders its frames, is refused with a client error and plays over HLS or HTTP-FLV.
 
 Important transport defaults:

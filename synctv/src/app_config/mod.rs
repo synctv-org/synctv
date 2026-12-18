@@ -1016,6 +1016,13 @@ impl std::fmt::Debug for LivestreamWebRtcIceServerConfig {
 pub struct LivestreamWebRtcConfig {
     pub enabled: bool,
     pub ice_servers: Vec<LivestreamWebRtcIceServerConfig>,
+    /// The local addresses the media sessions listen on. Empty listens on
+    /// every interface of the node.
+    pub ice_listen_ips: Vec<String>,
+    /// The address the media sessions state in place of the one they listen
+    /// on, for a node that a 1:1 NAT puts behind another address. Empty states
+    /// the listening addresses. Takes one listen address.
+    pub ice_advertise_ip: String,
     pub ice_gathering_timeout_seconds: u64,
     pub max_sdp_bytes: usize,
     pub max_sessions: usize,
@@ -1027,11 +1034,28 @@ impl Default for LivestreamWebRtcConfig {
         Self {
             enabled: true,
             ice_servers: Vec::new(),
+            ice_listen_ips: Vec::new(),
+            ice_advertise_ip: String::new(),
             ice_gathering_timeout_seconds: 10,
             max_sdp_bytes: 256 * 1024,
             max_sessions: 1_000,
             max_session_duration_seconds: 24 * 60 * 60,
         }
+    }
+}
+
+impl LivestreamWebRtcConfig {
+    /// The addresses the media sessions listen on, and the one they state in
+    /// place of them. The validation of the configuration rejects an entry
+    /// that does not parse.
+    pub(crate) fn ice_addresses(&self) -> (Vec<std::net::IpAddr>, Option<std::net::IpAddr>) {
+        (
+            self.ice_listen_ips
+                .iter()
+                .filter_map(|ip| ip.parse().ok())
+                .collect(),
+            self.ice_advertise_ip.parse().ok(),
+        )
     }
 }
 

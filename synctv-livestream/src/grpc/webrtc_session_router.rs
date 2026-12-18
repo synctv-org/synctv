@@ -248,9 +248,10 @@ mod tests {
 
     use super::*;
     use crate::grpc::proto::{
-        AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionResponse, GetHlsPlaylistRequest,
-        GetHlsPlaylistResponse, GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest,
-        RtmpPacket, RtpPacket,
+        AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionResponse, EnsureTranscodeRungRequest,
+        EnsureTranscodeRungResponse, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
+        GetHlsSegmentRequest, GetHlsSegmentResponse, GetTranscodeLadderRequest,
+        GetTranscodeLadderResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
         stream_relay_service_server::{StreamRelayService, StreamRelayServiceServer},
     };
 
@@ -347,6 +348,24 @@ mod tests {
                 added: !restart,
                 restart_requested: restart,
             }))
+        }
+
+        async fn ensure_transcode_rung(
+            &self,
+            _request: Request<EnsureTranscodeRungRequest>,
+        ) -> Result<Response<EnsureTranscodeRungResponse>, Status> {
+            Err(Status::unimplemented(
+                "transcode rungs are outside this router test",
+            ))
+        }
+
+        async fn get_transcode_ladder(
+            &self,
+            _request: Request<GetTranscodeLadderRequest>,
+        ) -> Result<Response<GetTranscodeLadderResponse>, Status> {
+            Err(Status::unimplemented(
+                "transcode rungs are outside this router test",
+            ))
         }
     }
 

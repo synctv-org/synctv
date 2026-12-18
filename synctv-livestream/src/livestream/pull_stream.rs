@@ -653,8 +653,10 @@ mod tests {
     use crate::grpc::StreamRelayServiceImpl;
     use crate::grpc::proto::{
         AddWebRtcIceCandidatesRequest, AddWebRtcIceCandidatesResponse, DeleteWebRtcSessionRequest,
-        DeleteWebRtcSessionResponse, FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse,
-        GetHlsSegmentRequest, GetHlsSegmentResponse, PullRtmpStreamRequest, RtmpPacket, RtpPacket,
+        DeleteWebRtcSessionResponse, EnsureTranscodeRungRequest, EnsureTranscodeRungResponse,
+        FrameType, GetHlsPlaylistRequest, GetHlsPlaylistResponse, GetHlsSegmentRequest,
+        GetHlsSegmentResponse, GetTranscodeLadderRequest, GetTranscodeLadderResponse,
+        PullRtmpStreamRequest, RtmpPacket, RtpPacket,
         stream_relay_service_server::{StreamRelayService, StreamRelayServiceServer},
     };
     use crate::relay::TestStreamRegistry;
@@ -744,6 +746,24 @@ mod tests {
             _request: Request<AddWebRtcIceCandidatesRequest>,
         ) -> Result<Response<AddWebRtcIceCandidatesResponse>, Status> {
             Err(Status::unimplemented("WebRTC is outside this relay test"))
+        }
+
+        async fn ensure_transcode_rung(
+            &self,
+            _request: Request<EnsureTranscodeRungRequest>,
+        ) -> Result<Response<EnsureTranscodeRungResponse>, Status> {
+            Err(Status::unimplemented(
+                "transcode rungs are outside this relay test",
+            ))
+        }
+
+        async fn get_transcode_ladder(
+            &self,
+            _request: Request<GetTranscodeLadderRequest>,
+        ) -> Result<Response<GetTranscodeLadderResponse>, Status> {
+            Err(Status::unimplemented(
+                "transcode rungs are outside this relay test",
+            ))
         }
     }
 

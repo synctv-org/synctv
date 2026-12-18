@@ -237,6 +237,101 @@ async fn live_generation_is_resolved_for_clients_without_whep() -> TestResult {
     Ok(())
 }
 
+/// A live FLV playback result with one source entry of `provider`.
+fn flv_source_result(provider: SourceProvider, rung: Option<&str>) -> PlaybackResult {
+    use synctv_core::models::{PlaybackLiveProxyMedia, PlaybackRtmpMedia};
+
+    let media_id = MediaId::expect_positive(1);
+    let mut result = live_playback_result("flv", &["flv"]);
+    result.provider = provider;
+    let source = |rung: Option<&str>| {
+        PlaybackMediaProvider::Rtmp(PlaybackRtmpMedia::FlvStream {
+            version: "v1".to_string(),
+            expires_at: i64::MAX,
+            room_id: result.room_id,
+            media_id,
+            rung: rung.map(ToOwned::to_owned),
+        })
+    };
+    let proxy = |rung: Option<&str>| {
+        PlaybackMediaProvider::LiveProxy(PlaybackLiveProxyMedia::FlvStream {
+            version: "v1".to_string(),
+            expires_at: i64::MAX,
+            room_id: result.room_id,
+            media_id,
+            rung: rung.map(ToOwned::to_owned),
+        })
+    };
+    let provider = match provider {
+        SourceProvider::Rtmp => source(rung),
+        SourceProvider::LiveProxy => proxy(rung),
+        _ => unreachable!("the live source kinds"),
+    };
+    if let Some(info) = result.playback_infos.get_mut("flv") {
+        info.medias.push(PlaybackMedia {
+            name: rung.unwrap_or("source").to_string(),
+            format: "flv".to_string(),
+            expire_at: None,
+            metadata: None,
+            p2p_swarm_id: None,
+            provider,
+        });
+    }
+    result
+}
+
+fn listed_rungs(result: &PlaybackResult) -> Vec<(String, Option<String>)> {
+    result.playback_infos["flv"]
+        .medias
+        .iter()
+        .filter_map(|media| match &media.provider {
+            PlaybackMediaProvider::Rtmp(synctv_core::models::PlaybackRtmpMedia::FlvStream {
+                rung,
+                ..
+            })
+            | PlaybackMediaProvider::LiveProxy(
+                synctv_core::models::PlaybackLiveProxyMedia::FlvStream { rung, .. },
+            ) => Some((media.name.clone(), rung.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A viewer picks from the qualities that are transcoding: the source entry
+/// gains one sibling per live rung and nothing else, whatever lists them.
+#[test]
+fn live_flv_playback_gains_one_sibling_per_live_rung() -> TestResult {
+    for provider in [SourceProvider::Rtmp, SourceProvider::LiveProxy] {
+        let rungs = ["720p".to_string(), "480p".to_string()];
+
+        let mut result = flv_source_result(provider, None);
+        super::append_rung_siblings(&mut result, &rungs);
+        assert_eq!(
+            listed_rungs(&result),
+            [
+                ("source".to_string(), None),
+                ("720p".to_string(), Some("720p".to_string())),
+                ("480p".to_string(), Some("480p".to_string())),
+            ]
+        );
+
+        // No rung is live: the source alone is offered.
+        let mut result = flv_source_result(provider, None);
+        super::append_rung_siblings(&mut result, &[]);
+        assert_eq!(listed_rungs(&result), [("source".to_string(), None)]);
+
+        // An entry that names a rung is no source: it gains no sibling.
+        let mut result = flv_source_result(provider, Some("720p"));
+        super::append_rung_siblings(&mut result, &rungs);
+        assert_eq!(
+            listed_rungs(&result),
+            [("720p".to_string(), Some("720p".to_string()))],
+            "only the source entry gains siblings"
+        );
+    }
+    Ok(())
+}
+
 fn proto_alist_target(relative_path: &str) -> Option<synctv_proto::client::ProviderTarget> {
     Some(synctv_proto::client::ProviderTarget {
         target: Some(synctv_proto::client::provider_target::Target::Alist(

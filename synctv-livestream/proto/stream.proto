@@ -26,6 +26,16 @@ service StreamRelayService {
     // Add the ICE candidates a WHIP/WHEP client trickles (RFC 8840) to the session on
     // the node that owns its peer connection.
     rpc AddWebRtcIceCandidates(AddWebRtcIceCandidatesRequest) returns (AddWebRtcIceCandidatesResponse);
+
+    // Bring a transcode rung of a stream live on the node that owns the stream, for a
+    // viewer on another node. The owner schedules the rung and answers once it is live
+    // or it has decided that the rung cannot run.
+    rpc EnsureTranscodeRung(EnsureTranscodeRungRequest) returns (EnsureTranscodeRungResponse);
+
+    // Ask the node that owns a stream for the qualities it serves right now. The owner
+    // brings the best rung that is not live yet live, waits up to the given time for
+    // it, and answers with the rungs that are live.
+    rpc GetTranscodeLadder(GetTranscodeLadderRequest) returns (GetTranscodeLadderResponse);
 }
 
 enum WebRtcSessionKind {
@@ -63,6 +73,34 @@ message AddWebRtcIceCandidatesResponse {
     bool added = 1;
     // True when the fragment restarts ICE, which the owner does not support.
     bool restart_requested = 2;
+}
+
+message EnsureTranscodeRungRequest {
+    string room_id = 1;
+    // The stream the rung is a quality of.
+    string media_id = 2;
+    // The name of a rung the owner has configured.
+    string rung = 3;
+}
+
+message EnsureTranscodeRungResponse {
+    // True once the rung is registered and any node can serve it.
+    bool ready = 1;
+    // Why the rung is not ready, when it is not.
+    string reason = 2;
+}
+
+message GetTranscodeLadderRequest {
+    string room_id = 1;
+    // The stream the rungs are qualities of.
+    string media_id = 2;
+    // How long the owner waits for a rung it brings live before it answers.
+    uint32 wait_ms = 3;
+}
+
+message GetTranscodeLadderResponse {
+    // The names of the rungs that are live, best first.
+    repeated string rungs = 1;
 }
 
 // Pull RTMP stream from publisher node

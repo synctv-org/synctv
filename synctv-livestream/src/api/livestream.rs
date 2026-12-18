@@ -1130,6 +1130,56 @@ impl HlsStreamingApi {
         Self::wait_for_active_generation(infrastructure, room_id, &route.stream_media_id).await
     }
 
+    /// The generation to serve the media playlist of a transcode rung from.
+    ///
+    /// A rung stops once nobody watches it and starts again on demand, so the
+    /// generation a variant URL names is the one the ladder listed when the
+    /// player fetched it. The rung's current generation is served under that
+    /// URL. A rung that is not live is brought live when its stream is: a
+    /// player asking for the playlist of a rung watches it.
+    pub async fn rung_generation(
+        infrastructure: &LiveStreamingInfrastructure,
+        room_id: &str,
+        media_id: &str,
+        rung: &str,
+        listed_generation_id: &str,
+    ) -> Result<String> {
+        async fn current_generation(
+            infrastructure: &LiveStreamingInfrastructure,
+            room_id: &str,
+            media_id: &str,
+            rung: &str,
+        ) -> std::result::Result<Option<String>, StreamError> {
+            infrastructure
+                .registry
+                .get_active_generation(
+                    room_id,
+                    &crate::livestream::transcode::rung_stream_name(media_id, rung),
+                )
+                .await
+                .map(|generation| generation.map(|generation| generation.generation_id))
+                .map_err(|error| {
+                    StreamError::RegistryError(format!(
+                        "Failed to resolve rung '{rung}' of {room_id}/{media_id}: {error}"
+                    ))
+                })
+        }
+
+        if let Some(current) = current_generation(infrastructure, room_id, media_id, rung).await? {
+            return Ok(current);
+        }
+        if let Some(manager) = infrastructure.transcode.as_ref() {
+            // The demand lasts until the playlist is generated.
+            if let Ok(_demand) = manager.ensure_rung_stream(room_id, media_id, rung).await
+                && let Some(current) =
+                    current_generation(infrastructure, room_id, media_id, rung).await?
+            {
+                return Ok(current);
+            }
+        }
+        Ok(listed_generation_id.to_string())
+    }
+
     /// Returns `Ok(Some(playlist))` when a stream is found, `Ok(None)` when
     /// the stream is not yet available (caller should return HTTP 404 or retry),
     /// and `Err` on infrastructure failures.

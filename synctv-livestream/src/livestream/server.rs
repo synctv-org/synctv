@@ -999,7 +999,7 @@ impl LivestreamServer {
                 self.config.cleanup_check_interval_seconds,
                 self.config.stream_timeout_seconds,
             )
-            .with_connection_pool(shared_grpc_pool)
+            .with_connection_pool(shared_grpc_pool.clone())
             .with_grpc_max_message_size(self.config.grpc_max_message_size_bytes)
             .with_grpc_compression(self.config.grpc_compression_enabled)
             .with_cluster_secret(self.config.cluster_secret.clone()),
@@ -1447,6 +1447,12 @@ impl LivestreamServer {
         // own metadata instead of the previous session's.
         if let Some(manager) = &transcode_manager {
             manager.spawn_lifecycle_watcher(external_broadcast_tx_for_transcode.subscribe());
+            // The viewers of this node ask the owner of a source that publishes
+            // elsewhere to bring a rung of it live for them.
+            manager.set_rung_starter(Arc::new(
+                crate::grpc::TranscodeRungClient::with_defaults(self.config.cluster_secret.clone())
+                    .with_connection_pool(shared_grpc_pool),
+            ));
         }
         let infrastructure = Arc::new(
             LiveStreamingInfrastructure::from_parts(
@@ -2810,7 +2816,10 @@ mod tests {
 
         const ROOM: &str = "room-midstream";
         const MEDIA: &str = "1001";
-        const RUNG: &str = "360p";
+        // Below both resolutions of the source: a rung at or above the
+        // source's published height is withheld as a re-encode at its own
+        // quality, now that the source's shape is read before the first rung.
+        const RUNG: &str = "180p";
 
         anyhow::ensure!(
             std::process::Command::new("ffmpeg")
@@ -2878,7 +2887,7 @@ mod tests {
             }],
             presets: vec![TranscodePreset {
                 name: RUNG.to_string(),
-                height: 360,
+                height: 180,
                 video_kbps: 400,
                 audio_kbps: 64,
                 max_fps: 30,

@@ -104,7 +104,8 @@ impl AdminApiImpl {
         crate::impls::client::playback::append_live_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
-        );
+        )
+        .await;
 
         let room_id = ctx.room_id().ok_or_else(|| {
             ApiError::Internal("Missing room_id in provider context for playback signing".into())
@@ -220,7 +221,8 @@ impl AdminApiImpl {
         crate::impls::client::playback::append_live_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
-        );
+        )
+        .await;
         let public_room_id = self
             .public_id_codec
             .encode_room_id(*room_id_model)

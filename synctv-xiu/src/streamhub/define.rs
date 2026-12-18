@@ -154,6 +154,12 @@ impl VideoCodecReader {
     pub fn get(&self) -> Option<VideoCodecType> {
         *self.0.borrow()
     }
+
+    /// Resolves once the publisher states its video codec after the last read, or
+    /// fails once the stream is gone. Read the codec again with [`Self::get`].
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.0.changed().await
+    }
 }
 
 impl MediaInfo {

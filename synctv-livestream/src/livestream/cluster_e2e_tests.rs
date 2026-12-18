@@ -1086,3 +1086,515 @@ async fn two_nodes_proxy_playlist_and_read_rustfs_segment_directly() -> Result<(
     )
     .await
 }
+
+/// A WHEP offer of a viewer that receives H.264 video and Opus audio.
+const WHEP_VIEWER_OFFER: &str = "v=0\r\n\
+o=- 2 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0 1\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:8zhY\r\n\
+a=ice-pwd:Sdf0rdqGqZU9Nkz9H8DsTJE\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=recvonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:96 H264/90000\r\n\
+a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:8zhY\r\n\
+a=ice-pwd:Sdf0rdqGqZU9Nkz9H8DsTJE\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 D2:FA:0E:C3:22:59:5E:14:95:69:92:3D:13:B4:84:24:2C:C2:A2:C0:3E:FD:34:8E:5E:EA:6F:AF:52:CE:E6:0F\r\n\
+a=setup:actpass\r\n\
+a=mid:1\r\n\
+a=recvonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+";
+
+/// A WHEP offer of a viewer that receives AV1 video and Opus audio. AV1 states no
+/// format parameters.
+fn whep_av1_offer() -> String {
+    WHEP_VIEWER_OFFER
+        .replace("H264/90000", "AV1/90000")
+        .replace(
+            "a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+            "",
+        )
+}
+
+/// The lines of the media section of a description that is of a kind, from its
+/// `m=` line to the next one.
+fn media_section_of<'a>(description: &'a str, kind: &str) -> Result<&'a str> {
+    let start = description
+        .find(&format!("m={kind} ")[..])
+        .with_context(|| format!("the answer has no {kind} section: {description}"))?;
+    let rest = &description[start..];
+    let end = rest[1..].find("\nm=").map_or(rest.len(), |end| end + 1);
+    Ok(&rest[..end])
+}
+
+/// Serves the relay service of a node until the cluster stops.
+fn serve_relay(
+    node: &crate::LivestreamHandle,
+    node_id: &str,
+    listener: TcpListener,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let relay_service = StreamRelayServiceServer::new(node.infrastructure.relay_service(
+        node_id.to_string(),
+        CLUSTER_SECRET.to_string(),
+        cancel.clone(),
+    ))
+    .accept_compressed(CompressionEncoding::Gzip)
+    .send_compressed(CompressionEncoding::Gzip);
+    tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(relay_service)
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(listener),
+                cancel.cancelled_owned(),
+            )
+            .await;
+    })
+}
+
+/// Two livestream nodes of one cluster. Each serves the relay service on the
+/// address it advertises to the registry.
+struct Cluster {
+    _redis: synctv_core_testing::RedisContainer,
+    registry_a: Arc<dyn StreamRegistryTrait>,
+    node_a: crate::LivestreamHandle,
+    node_b: crate::LivestreamHandle,
+    rtmp_address_a: std::net::SocketAddr,
+    relay_address_a: std::net::SocketAddr,
+    relay_cancel: CancellationToken,
+    relay_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Cluster {
+    async fn start(label: &str) -> Result<Self> {
+        let (redis, _client, manager) =
+            synctv_core_testing::start_redis_client_manager_with_label(label).await;
+        let prefix = synctv_core_testing::test_redis_key_prefix(label);
+        let registry_a = shared_registry(manager.clone(), &prefix);
+        let registry_b = shared_registry(manager, &prefix);
+
+        let rtmp_listener_a = TcpListener::bind("127.0.0.1:0").await?;
+        let rtmp_listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_listener_a = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let rtmp_address_a = rtmp_listener_a.local_addr()?;
+        let rtmp_address_b = rtmp_listener_b.local_addr()?;
+        let relay_address_a = relay_listener_a.local_addr()?;
+        let relay_address_b = relay_listener_b.local_addr()?;
+
+        let server_a = LivestreamServer::new(
+            config("node-a", rtmp_address_a, relay_address_a),
+            Arc::clone(&registry_a),
+            Arc::new(StreamTracker::new()),
+        )
+        .with_auth(Arc::new(RegistryAuth {
+            registry: Arc::clone(&registry_a),
+            node_id: "node-a".to_string(),
+            cluster_address: relay_address_a.to_string(),
+        }))
+        .with_rtmp_listener(rtmp_listener_a);
+        let control_a = server_a.publisher_control_handle();
+        let node_a = server_a.start()?;
+        let server_b = LivestreamServer::new(
+            config("node-b", rtmp_address_b, relay_address_b),
+            Arc::clone(&registry_b),
+            Arc::new(StreamTracker::new()),
+        )
+        .with_auth(Arc::new(RegistryAuth {
+            registry: Arc::clone(&registry_b),
+            node_id: "node-b".to_string(),
+            cluster_address: relay_address_b.to_string(),
+        }))
+        .with_rtmp_listener(rtmp_listener_b);
+        let control_b = server_b.publisher_control_handle();
+        let node_b = server_b.start()?;
+        wait_for_node_start(&control_a).await?;
+        wait_for_node_start(&control_b).await?;
+
+        let relay_cancel = CancellationToken::new();
+        let relay_tasks = vec![
+            serve_relay(&node_a, "node-a", relay_listener_a, relay_cancel.clone()),
+            serve_relay(&node_b, "node-b", relay_listener_b, relay_cancel.clone()),
+        ];
+
+        Ok(Self {
+            _redis: redis,
+            registry_a,
+            node_a,
+            node_b,
+            rtmp_address_a,
+            relay_address_a,
+            relay_cancel,
+            relay_tasks,
+        })
+    }
+
+    async fn stop(mut self) -> Result<()> {
+        assert!(self.node_b.shutdown_graceful(3).await);
+        self.relay_cancel.cancel();
+        for task in self.relay_tasks.drain(..) {
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .context("relay server did not shut down")??;
+        }
+        assert!(self.node_a.shutdown_graceful(3).await);
+        Ok(())
+    }
+}
+
+/// Waits for a node to finish starting. A node removes the registrations a previous
+/// process of it left behind while it starts, which takes the registration of a
+/// publisher that is registered before that is done. The node handles no maintenance
+/// before then, so a request through its control channel returns once it is done.
+async fn wait_for_node_start(control: &crate::PublisherControlHandle) -> Result<()> {
+    let probe = crate::PublisherStopRequest::new("startup-probe", "startup-probe", "none", 0);
+    control
+        .stop_publisher(probe)
+        .await
+        .context("a node starts maintaining its publishers")
+        .map(|_| ())
+}
+
+/// A viewer on a node asks for a WebRTC session for a stream another node owns.
+async fn play_whep_on(
+    infrastructure: &crate::LiveStreamingInfrastructure,
+    offer: &str,
+) -> Result<crate::WebRtcAnswer> {
+    let guard = infrastructure.ensure_pull_stream(ROOM, MEDIA, None).await?;
+    infrastructure
+        .webrtc_session_manager()
+        .play_whep(ROOM, MEDIA, offer, "192.0.2.1:1000", guard)
+        .await
+        .map_err(anyhow::Error::msg)
+}
+
+/// A publisher of RTP packets, as one that publishes over WHIP: it states the video
+/// codec of its stream and is registered as one viewers can be served the packets of.
+/// Both of its channels stay open while the returned senders are alive.
+async fn publish_packets(
+    cluster: &Cluster,
+    vcodec: synctv_xiu::streamhub::define::VideoCodecType,
+) -> Result<(
+    synctv_xiu::streamhub::define::FrameDataSender,
+    synctv_xiu::streamhub::define::PacketDataSender,
+)> {
+    use synctv_xiu::{
+        rtmp::session::common::RtmpStreamHandler,
+        streamhub::{
+            define::{
+                FrameData, MediaInfo, NotifyInfo, PubDataType, PublishType, PublisherInfo,
+                StreamHubEvent,
+            },
+            send_event_with_backpressure_timeout_for,
+            stream::StreamIdentifier,
+            utils::Uuid,
+        },
+    };
+
+    let generation_id = Uuid::new();
+    let registered = cluster
+        .registry_a
+        .try_activate_generation_with_capabilities(
+            crate::StreamGenerationRegistration::new(
+                ROOM,
+                MEDIA,
+                "node-a",
+                "cluster-user",
+                &cluster.relay_address_a.to_string(),
+                &generation_id.to_string(),
+            )
+            .with_rtp_support(true),
+        )
+        .await?;
+    anyhow::ensure!(registered, "the packet publication takes its stream key");
+    let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+    send_event_with_backpressure_timeout_for(
+        &cluster.node_a.infrastructure.stream_hub_event_sender,
+        StreamHubEvent::Publish {
+            identifier: StreamIdentifier::Rtmp {
+                app_name: ROOM.to_string(),
+                stream_name: MEDIA.to_string(),
+            },
+            info: PublisherInfo {
+                id: generation_id,
+                pub_type: PublishType::WhipPush,
+                pub_data_type: PubDataType::Both,
+                notify_info: NotifyInfo {
+                    request_url: format!("whip://{ROOM}/{MEDIA}"),
+                    remote_addr: "192.0.2.2:2000".to_string(),
+                },
+            },
+            stream_handler: Arc::new(RtmpStreamHandler::new()),
+            result_sender,
+        },
+        Duration::from_secs(5),
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("the hub takes the publish event: {error}"))?;
+    let (frames, packets, _) = result_receiver
+        .await
+        .context("the hub answers the publish event")?
+        .context("the hub publishes the stream")?;
+    let frames = frames.context("a publisher of packets gets a frame sender")?;
+    let packets = packets.context("a publisher of packets gets a packet sender")?;
+    frames
+        .send(FrameData::MediaInfo {
+            media_info: MediaInfo {
+                audio_clock_rate: 48_000,
+                video_clock_rate: 90_000,
+                vcodec,
+            },
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the hub takes the media info: {error:?}"))?;
+    Ok((frames, packets))
+}
+
+#[tokio::test]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn whep_viewers_on_another_node_watch_a_stream_published_over_rtmp() -> Result<()> {
+    let cluster = Cluster::start("livestream-cluster-whep-frames").await?;
+    let mut publisher = RtmpPublisher::connect(cluster.rtmp_address_a, ROOM, MEDIA).await?;
+    let publisher_info = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(publisher_info.node_id, "node-a");
+    publisher.send_video(0, true).await?;
+    publisher.send_audio(0).await?;
+    for timestamp in [40_u32, 80, 120, 160, 200] {
+        publisher.send_video(timestamp, false).await?;
+        publisher.send_audio(timestamp).await?;
+    }
+
+    let answer = play_whep_on(&cluster.node_b.infrastructure, WHEP_VIEWER_OFFER).await?;
+    let video = media_section_of(&answer.answer_sdp, "video")?;
+    anyhow::ensure!(
+        video.contains("a=sendonly") && video.contains("H264/90000"),
+        "the viewer is promised the video of the stream: {video}"
+    );
+    let audio = media_section_of(&answer.answer_sdp, "audio")?;
+    anyhow::ensure!(
+        audio.contains("a=sendonly") && audio.contains("opus/48000/2"),
+        "the audio of the stream reaches the viewer as Opus: {audio}"
+    );
+
+    // The ICE candidates and the deletion of the session reach its owner when
+    // the viewer's requests land on the node that does not own it.
+    let fragment = "a=candidate:1387637174 1 udp 2122260223 192.0.2.1 61764 typ host generation 0 ufrag 8zhY network-id 1\r\n\
+a=end-of-candidates\r\n";
+    let routed = cluster
+        .node_a
+        .infrastructure
+        .add_whep_ice_candidates(&answer.session_id, ROOM, MEDIA, fragment)
+        .await?;
+    assert_eq!(routed, crate::IceCandidateOutcome::Added);
+    assert!(
+        cluster
+            .node_a
+            .infrastructure
+            .delete_whep_session(&answer.session_id, ROOM, MEDIA)
+            .await?
+    );
+    assert!(
+        !cluster
+            .node_b
+            .infrastructure
+            .delete_whep_session(&answer.session_id, ROOM, MEDIA)
+            .await?,
+        "a session is deleted once"
+    );
+
+    drop(publisher);
+    cluster.stop().await
+}
+
+#[tokio::test]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn whep_viewers_on_another_node_watch_the_packets_of_a_stream() -> Result<()> {
+    use synctv_xiu::streamhub::define::{PacketData, VideoCodecType};
+
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let cluster = Cluster::start("livestream-cluster-whep-packets").await?;
+    let (frames, packets) = publish_packets(&cluster, VideoCodecType::AV1).await?;
+    // A key frame and the frames after it reach the owner before anyone relays the
+    // stream.
+    let mut index = 0_u32;
+    for _ in 0..8 {
+        send_packets(&packets, index, index == 0).await?;
+        index += 1;
+    }
+    let publisher_info = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert!(
+        publisher_info.supports_rtp,
+        "a publisher of packets lets the other nodes relay them"
+    );
+
+    // The stream keeps flowing, without another key frame, while the other node relays it.
+    let (stop_live, mut stopped) = tokio::sync::watch::channel(false);
+    let live = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stopped.changed() => break,
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            if send_packets(&packets, index, false).await.is_err() {
+                break;
+            }
+            index += 1;
+        }
+    });
+
+    // The codec the publisher stated travels with its packets. The relaying node
+    // learns it from the first packets it relays, and the viewer waits for that.
+    let answer = play_whep_on(&cluster.node_b.infrastructure, &whep_av1_offer()).await?;
+    let video = media_section_of(&answer.answer_sdp, "video")?;
+    anyhow::ensure!(
+        video.contains("a=sendonly") && video.contains("AV1/90000"),
+        "the viewer is promised the packets of the stream as AV1: {video}"
+    );
+    assert!(
+        cluster
+            .node_a
+            .infrastructure
+            .delete_whep_session(&answer.session_id, ROOM, MEDIA)
+            .await?
+    );
+
+    // The relaying node holds the key frame the owner holds, so its viewers start
+    // from it instead of waiting for the next one.
+    let start = whep_start_on(&cluster.node_b.infrastructure).await;
+    let _ = stop_live.send(true);
+    live.await.context("the live publisher task panicked")?;
+    let start = start?;
+    let first_is_the_first_key_frame = matches!(
+        start.front(),
+        Some(PacketData::Video {
+            timestamp: 0,
+            keyframe: true,
+            ..
+        })
+    );
+    anyhow::ensure!(
+        first_is_the_first_key_frame,
+        "the relaying node must start its viewers from the key frame the owner held, but holds {} packets since another one",
+        start.len()
+    );
+
+    drop(frames);
+
+    cluster.stop().await
+}
+
+/// Sends a video frame of the packet stream and the audio that goes with it.
+async fn send_packets(
+    packets: &synctv_xiu::streamhub::define::PacketDataSender,
+    index: u32,
+    keyframe: bool,
+) -> Result<()> {
+    use synctv_xiu::streamhub::define::PacketData;
+
+    packets
+        .send(PacketData::Video {
+            timestamp: index * 3_000,
+            data: Bytes::from_static(&[0x12, 0x80, 0x10]),
+            keyframe,
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the hub takes the video packet: {error}"))?;
+    packets
+        .send(PacketData::Audio {
+            timestamp: index * 960,
+            data: Bytes::from_static(&[0xF8, 0xFF, 0xFE]),
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("the hub takes the audio packet: {error}"))?;
+    Ok(())
+}
+
+/// What a WebRTC viewer that connects to a node is sent first: the video packets since
+/// the key frame the node holds. Waits for the node to hold one.
+async fn whep_start_on(
+    infrastructure: &crate::LiveStreamingInfrastructure,
+) -> Result<std::collections::VecDeque<synctv_xiu::streamhub::define::PacketData>> {
+    use synctv_xiu::streamhub::{
+        define::{NotifyInfo, StreamHubEvent, SubDataType, SubscribeType, SubscriberInfo},
+        send_event_with_backpressure_timeout_for,
+        stream::StreamIdentifier,
+        utils::Uuid,
+    };
+
+    let identifier = StreamIdentifier::Rtmp {
+        app_name: ROOM.to_string(),
+        stream_name: MEDIA.to_string(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+        let subscriber = SubscriberInfo {
+            id: Uuid::new(),
+            sub_type: SubscribeType::WhepPull,
+            sub_data_type: SubDataType::Packet,
+            notify_info: NotifyInfo {
+                request_url: format!("whep://{ROOM}/{MEDIA}"),
+                remote_addr: "192.0.2.1:1000".to_string(),
+            },
+        };
+        send_event_with_backpressure_timeout_for(
+            &infrastructure.stream_hub_event_sender,
+            StreamHubEvent::Subscribe {
+                identifier: identifier.clone(),
+                info: subscriber.clone(),
+                result_sender,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("the hub takes the subscribe event: {error}"))?;
+        let (mut receiver, _) = result_receiver
+            .await
+            .context("the hub answers the subscribe event")?
+            .map_err(|error| anyhow::anyhow!("the hub takes the subscriber: {error}"))?;
+        let packets = receiver
+            .packet_start
+            .context("a viewer of a stream of packets starts from a key frame")?
+            .start(
+                receiver
+                    .packet_receiver
+                    .as_mut()
+                    .context("the viewer receives packets")?,
+            )
+            .await;
+        send_event_with_backpressure_timeout_for(
+            &infrastructure.stream_hub_event_sender,
+            StreamHubEvent::UnSubscribe {
+                identifier: identifier.clone(),
+                info: subscriber,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("the hub takes the unsubscribe event: {error}"))?;
+        let holds_key_frame = packets.front().is_some_and(|packet| {
+            matches!(
+                packet,
+                synctv_xiu::streamhub::define::PacketData::Video { keyframe: true, .. }
+            )
+        });
+        if holds_key_frame || Instant::now() >= deadline {
+            return Ok(packets);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

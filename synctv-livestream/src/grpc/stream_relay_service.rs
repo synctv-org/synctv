@@ -1,8 +1,10 @@
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use synctv_xiu::hls::{HlsPart, StreamRegistry as HlsStreamRegistry};
 use synctv_xiu::streamhub::{
+    PacketStart,
     define::{
         NotifyInfo, PacketData, StreamHubEvent, StreamHubEventSender, SubDataType, SubscribeType,
         SubscriberInfo, VideoCodecReader, VideoCodecType,
@@ -224,25 +226,45 @@ fn relay_video_codec(codec: VideoCodecType) -> RtpVideoCodec {
 
 /// Forwards the packets of a stream to the node that serves viewers of it. Every video
 /// packet names the video codec the publisher stated, so that the viewers there are told
-/// the codec in the answer to their offer.
+/// the codec in the answer to their offer. The packets go from the key frame this node
+/// holds, so that the viewers there start from it as the viewers here do.
 async fn forward_rtp_packets(
     mut packet_receiver: synctv_xiu::streamhub::define::PacketDataReceiver,
+    packet_start: Option<PacketStart>,
     video_codec: Option<VideoCodecReader>,
     tx: mpsc::Sender<Result<RtpPacket, Status>>,
     cancel_token: CancellationToken,
 ) {
     info!("Streaming RTP data to puller");
 
+    let since_key_frame = async {
+        match packet_start {
+            Some(start) => start.start(&mut packet_receiver).await,
+            None => VecDeque::new(),
+        }
+    };
+    let mut first = tokio::select! {
+        () = cancel_token.cancelled() => return,
+        () = tx.closed() => return,
+        packets = since_key_frame => packets,
+    };
+
     loop {
-        let packet_data = tokio::select! {
-            () = cancel_token.cancelled() => break,
-            () = tx.closed() => break,
-            result = packet_receiver.recv() => {
-                match result {
-                    Some(data) => data,
-                    None => break,
-                }
+        let next = async {
+            tokio::select! {
+                () = cancel_token.cancelled() => None,
+                () = tx.closed() => None,
+                result = packet_receiver.recv() => result,
             }
+        };
+        let next_packet = if first.is_empty() {
+            next.await
+        } else {
+            first.pop_front()
+        };
+        // `None` once the stream ends or the puller is gone.
+        let Some(packet_data) = next_packet else {
+            break;
         };
         let packet = match packet_data {
             PacketData::Video {
@@ -747,6 +769,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         }
 
         let video_codec = subscribe_result.0.video_codec;
+        let packet_start = subscribe_result.0.packet_start;
         let packet_receiver = subscribe_result
             .0
             .packet_receiver
@@ -757,7 +780,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         let event_sender = self.stream_hub_event_sender.clone();
         let child_token = self.cancel_token.child_token();
         tokio::spawn(async move {
-            forward_rtp_packets(packet_receiver, video_codec, tx, child_token).await;
+            forward_rtp_packets(packet_receiver, packet_start, video_codec, tx, child_token).await;
             Self::unsubscribe_from_hub(
                 event_sender,
                 subscriber_id,
@@ -807,6 +830,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         } else {
             None
         };
+        let _rung_guard = self.attach_rung_viewer(&req.room_id, &req.media_id);
 
         let hls_registry = self
             .hls_stream_registry
@@ -880,6 +904,7 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         } else {
             None
         };
+        let _rung_guard = self.attach_rung_viewer(&req.room_id, &req.media_id);
 
         let segment_manager = self
             .segment_manager
@@ -1011,6 +1036,19 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
 }
 
 impl StreamRelayServiceImpl {
+    /// Counts the reading of a playlist or a segment of a rung as a viewer of
+    /// it until the response is sent: a rung that viewers on another node watch
+    /// over HLS stays live while they do.
+    fn attach_rung_viewer(
+        &self,
+        room_id: &str,
+        media_id: &str,
+    ) -> Option<crate::livestream::transcode::RungViewerGuard> {
+        self.transcode_manager
+            .as_ref()
+            .and_then(|manager| manager.attach_rung_viewer_for_stream_key(room_id, media_id))
+    }
+
     /// Unsubscribe from `StreamHub`
     async fn unsubscribe_from_hub(
         event_sender: StreamHubEventSender,
@@ -1980,6 +2018,127 @@ mod tests {
             "closed streamhub queue should report backend unavailability, got: {}",
             status.message()
         );
+        Ok(())
+    }
+
+    /// A running stream hub, as the node that owns a stream runs it.
+    fn live_hub() -> (StreamHubEventSender, tokio::task::JoinHandle<()>) {
+        let (event_sender, event_receiver) = tokio::sync::mpsc::channel(256);
+        let mut hub = synctv_xiu::streamhub::StreamsHub::new(event_sender.clone(), event_receiver);
+        let task = tokio::spawn(async move { hub.event_loop().await });
+        (event_sender, task)
+    }
+
+    /// Publishes a stream of packets to the hub the way a WHIP publisher does, under
+    /// the generation the registry states. Both of its senders stay open while the
+    /// returned ones are alive.
+    async fn publish_packets(
+        event_sender: &StreamHubEventSender,
+        generation_id: synctv_xiu::streamhub::utils::Uuid,
+    ) -> anyhow::Result<(
+        synctv_xiu::streamhub::define::FrameDataSender,
+        synctv_xiu::streamhub::define::PacketDataSender,
+    )> {
+        use synctv_xiu::rtmp::session::common::RtmpStreamHandler;
+        use synctv_xiu::streamhub::{
+            define::{PubDataType, PublishType, PublisherInfo},
+            send_event_with_backpressure_timeout_for,
+        };
+
+        let (result_sender, result_receiver) = tokio::sync::oneshot::channel();
+        send_event_with_backpressure_timeout_for(
+            event_sender,
+            StreamHubEvent::Publish {
+                identifier: StreamIdentifier::Rtmp {
+                    app_name: "room1".to_string(),
+                    stream_name: "media1".to_string(),
+                },
+                info: PublisherInfo {
+                    id: generation_id,
+                    pub_type: PublishType::WhipPush,
+                    pub_data_type: PubDataType::Both,
+                    notify_info: NotifyInfo {
+                        request_url: "whip://room1/media1".to_string(),
+                        remote_addr: "192.0.2.2:2000".to_string(),
+                    },
+                },
+                stream_handler: Arc::new(RtmpStreamHandler::new()),
+                result_sender,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .map_err(|_| test_error("the hub takes the publish event"))?;
+        let answer = result_receiver.await;
+        let (frames, packets, _) = match answer {
+            Ok(Ok(published)) => published,
+            Ok(Err(error)) => {
+                return Err(test_error(format!("the hub publishes the stream: {error}")));
+            }
+            Err(_) => return Err(test_error("the hub answers the publish event")),
+        };
+        let frames =
+            frames.ok_or_else(|| test_error("a publisher of packets gets a frame sender"))?;
+        let packets =
+            packets.ok_or_else(|| test_error("a publisher of packets gets a packet sender"))?;
+        Ok((frames, packets))
+    }
+
+    #[tokio::test]
+    async fn pull_rtp_stream_starts_from_the_key_frame_the_owner_holds() -> TestResult {
+        let registry = crate::relay::local_stream_registry();
+        let generation_id = register_test_publisher(&registry).await?;
+        let (event_sender, hub_task) = live_hub();
+        let (publisher, packets) = publish_packets(&event_sender, generation_id).await?;
+        let service = StreamRelayServiceImpl::new(
+            registry,
+            "test-node".to_string(),
+            event_sender,
+            CancellationToken::new(),
+        )
+        .with_cluster_secret("cluster-secret");
+        let packet = |timestamp: u32, keyframe: bool, name: &'static [u8]| PacketData::Video {
+            timestamp,
+            data: Bytes::from_static(name),
+            keyframe,
+        };
+
+        // A key frame and a frame after it went out before the other node asked.
+        for data in [packet(0, true, b"key"), packet(3_000, false, b"after")] {
+            packets.send(data).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let mut request = Request::new(PullRtmpStreamRequest {
+            room_id: "room1".to_string(),
+            media_id: "media1".to_string(),
+            generation_id: generation_id.to_string(),
+            is_reconnect: false,
+            expected_lease_epoch: 1,
+        });
+        attach_test_auth(&mut request)?;
+        let response = timeout(Duration::from_secs(1), service.pull_rtp_stream(request)).await??;
+        let mut stream = response.into_inner();
+        // The stream goes on while the other node receives its start.
+        packets.send(packet(6_000, false, b"live")).await?;
+
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let forwarded = timeout(Duration::from_secs(1), stream.next())
+                .await?
+                .ok_or_else(|| test_error("RTP response stream closed"))??;
+            assert_eq!(forwarded.packet_type, RtpPacketType::Video as i32);
+            received.push(String::from_utf8_lossy(&forwarded.data).into_owned());
+        }
+        assert_eq!(
+            received,
+            ["key", "after", "live"],
+            "the packets since the key frame go first, then the live ones"
+        );
+
+        drop(stream);
+        drop(publisher);
+        hub_task.abort();
         Ok(())
     }
 }

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     error::{StreamError, StreamResult},
-    livestream::transcode::{RUNG_READY_TIMEOUT, RungStart, RungStarter},
+    livestream::transcode::{RUNG_READY_TIMEOUT, RungLadder, RungStart, RungStarter},
     relay::StreamGeneration,
     util::{validate_publisher_cluster_address, validate_stream_ids},
 };
@@ -174,7 +174,7 @@ impl RungStarter for TranscodeRungClient {
         room_id: &str,
         media_id: &str,
         wait: Duration,
-    ) -> StreamResult<Vec<String>> {
+    ) -> StreamResult<RungLadder> {
         let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
         let (mut client, cluster_secret) = self.owner_client(owner, room_id, media_id).await?;
         let mut request = Request::new(GetTranscodeLadderRequest {
@@ -190,7 +190,20 @@ impl RungStarter for TranscodeRungClient {
         let timeout = Self::REQUEST_TIMEOUT + wait;
         let result = tokio::time::timeout(timeout, client.get_transcode_ladder(request)).await;
         match result {
-            Ok(Ok(response)) => Ok(response.into_inner().rungs),
+            Ok(Ok(response)) => {
+                let response = response.into_inner();
+                // An owner of a version without the offered rungs names the
+                // live ones only.
+                let offered = if response.offered.is_empty() {
+                    response.rungs.clone()
+                } else {
+                    response.offered
+                };
+                Ok(RungLadder {
+                    offered,
+                    live: response.rungs,
+                })
+            }
             Ok(Err(status)) => Err(StreamError::ConnectionFailed(format!(
                 "the owner of {room_id}/{media_id} did not answer the request for its ladder: {}",
                 status.message()
@@ -238,6 +251,23 @@ mod tests {
         requests: tokio::sync::mpsc::UnboundedSender<EnsureTranscodeRungRequest>,
         ladders: tokio::sync::mpsc::UnboundedSender<GetTranscodeLadderRequest>,
         ready: bool,
+        /// The rungs the owner offers; empty for an owner of a version
+        /// without them.
+        offered: Vec<String>,
+    }
+
+    /// An owner with one live rung that offers two.
+    fn owner_service(
+        requests: tokio::sync::mpsc::UnboundedSender<EnsureTranscodeRungRequest>,
+        ladders: tokio::sync::mpsc::UnboundedSender<GetTranscodeLadderRequest>,
+        ready: bool,
+    ) -> Owner {
+        Owner {
+            requests,
+            ladders,
+            ready,
+            offered: vec!["720p".to_string(), "480p".to_string()],
+        }
     }
 
     #[tonic::async_trait]
@@ -303,7 +333,8 @@ mod tests {
             }
             let _ = self.ladders.send(request.into_inner());
             Ok(Response::new(GetTranscodeLadderResponse {
-                rungs: vec!["720p".to_string(), "480p".to_string()],
+                rungs: vec!["720p".to_string()],
+                offered: self.offered.clone(),
             }))
         }
 
@@ -381,12 +412,7 @@ mod tests {
     async fn a_rung_the_owner_brings_live_is_live() -> anyhow::Result<()> {
         let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
         let (ladders, _ladders_received) = tokio::sync::mpsc::unbounded_channel();
-        let (address, _cancel) = serve(Owner {
-            requests,
-            ladders,
-            ready: true,
-        })
-        .await;
+        let (address, _cancel) = serve(owner_service(requests, ladders, true)).await;
         let client = TranscodeRungClient::with_defaults(Some(SECRET.to_string()));
 
         let start = client
@@ -409,12 +435,7 @@ mod tests {
     async fn a_rung_the_owner_refuses_carries_its_reason() -> anyhow::Result<()> {
         let (requests, _received) = tokio::sync::mpsc::unbounded_channel();
         let (ladders, _ladders_received) = tokio::sync::mpsc::unbounded_channel();
-        let (address, _cancel) = serve(Owner {
-            requests,
-            ladders,
-            ready: false,
-        })
-        .await;
+        let (address, _cancel) = serve(owner_service(requests, ladders, false)).await;
         let client = TranscodeRungClient::with_defaults(Some(SECRET.to_string()));
 
         let start = client
@@ -431,12 +452,7 @@ mod tests {
     async fn an_owner_that_is_not_asked_with_the_secret_starts_no_rung() -> anyhow::Result<()> {
         let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
         let (ladders, _ladders_received) = tokio::sync::mpsc::unbounded_channel();
-        let (address, _cancel) = serve(Owner {
-            requests,
-            ladders,
-            ready: true,
-        })
-        .await;
+        let (address, _cancel) = serve(owner_service(requests, ladders, true)).await;
 
         let start = TranscodeRungClient::with_defaults(None)
             .start_rung(&owner(&address), "12", "2001", "720p")
@@ -474,18 +490,19 @@ mod tests {
     -> anyhow::Result<()> {
         let (requests, _received) = tokio::sync::mpsc::unbounded_channel();
         let (ladders, mut ladders_received) = tokio::sync::mpsc::unbounded_channel();
-        let (address, _cancel) = serve(Owner {
-            requests,
-            ladders,
-            ready: true,
-        })
-        .await;
+        let (address, _cancel) = serve(owner_service(requests, ladders, true)).await;
         let client = TranscodeRungClient::with_defaults(Some(SECRET.to_string()));
 
-        let rungs = client
+        let ladder = client
             .ladder(&owner(&address), "12", "2001", Duration::from_secs(10))
             .await?;
-        assert_eq!(rungs, ["720p", "480p"]);
+        assert_eq!(
+            ladder,
+            RungLadder {
+                offered: vec!["720p".to_string(), "480p".to_string()],
+                live: vec!["720p".to_string()],
+            }
+        );
         let request = ladders_received
             .try_recv()
             .expect("the owner is asked for its ladder once");
@@ -494,6 +511,43 @@ mod tests {
             ("12", "2001")
         );
         assert_eq!(request.wait_ms, 10_000);
+
+        let offered = client
+            .ladder(&owner(&address), "12", "2001", Duration::ZERO)
+            .await?
+            .offered;
+        assert_eq!(offered, ["720p", "480p"]);
+        let request = ladders_received
+            .try_recv()
+            .expect("the owner is asked for its ladder again");
+        assert_eq!(
+            request.wait_ms, 0,
+            "a request that waits brings no rung live"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_owner_of_a_version_without_the_offered_rungs_offers_the_live_ones()
+    -> anyhow::Result<()> {
+        let (requests, _received) = tokio::sync::mpsc::unbounded_channel();
+        let (ladders, _ladders_received) = tokio::sync::mpsc::unbounded_channel();
+        let (address, _cancel) = serve(Owner {
+            offered: Vec::new(),
+            ..owner_service(requests, ladders, true)
+        })
+        .await;
+
+        let ladder = TranscodeRungClient::with_defaults(Some(SECRET.to_string()))
+            .ladder(&owner(&address), "12", "2001", Duration::ZERO)
+            .await?;
+        assert_eq!(
+            ladder,
+            RungLadder {
+                offered: vec!["720p".to_string()],
+                live: vec!["720p".to_string()],
+            }
+        );
         Ok(())
     }
 

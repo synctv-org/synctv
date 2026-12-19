@@ -15,16 +15,20 @@
 //! worker-internal settings such as local capacity.
 //!
 //! Every node of a cluster runs the manager, and only the owner of a source
-//! schedules its rungs. The other nodes serve the rungs that are live and
-//! hand the demand of their viewers to the owner.
+//! schedules its rungs. The other nodes offer the same rungs as the owner,
+//! serve the ones that are live, and hand the demand of their viewers to the
+//! owner.
 //!
-//! A viewer is offered the rungs that are live only
-//! ([`TranscodeManager::ladder`]). Asking for that ladder, and every request
-//! that names a rung, is demand: the owner brings the rung live, and stops it
-//! again once nobody watches it. Demand lives exactly as long as the request
+//! A playback list names every rung a viewer may pick
+//! ([`TranscodeManager::offered`]), transcoding or not, and starts nothing.
+//! Picking one is the demand that starts it
+//! ([`TranscodeManager::ensure_rung_stream`]): the owner brings the rung live
+//! and stops it again once nobody watches it. An HLS player reads its master
+//! playlist once per session, so building one is the demand for one more rung
+//! ([`TranscodeManager::ladder`]). Demand lives exactly as long as the request
 //! that made it waits, so nothing is encoded for a request nobody waits for.
-//! A viewer naming a rung outranks a ladder request: a rung nobody has
-//! watched yet gives up its slot for one a viewer is waiting for.
+//! A viewer naming a rung outranks such a warm-up: a rung nobody has watched
+//! yet gives up its slot for one a viewer is waiting for.
 
 mod config;
 mod ffmpeg;
@@ -41,7 +45,6 @@ pub use worker::{
 };
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -63,7 +66,7 @@ use crate::relay::registry_trait::StreamRegistryTrait;
 /// request fails and the viewer picks another quality.
 pub(crate) const RUNG_READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a rung stays up after its last viewer leaves.
-const RUNG_IDLE_GRACE: Duration = Duration::from_secs(30);
+pub(crate) const RUNG_IDLE_GRACE: Duration = Duration::from_secs(30);
 /// Backoff after the worker reports [`TranscodeError::CapacityExhausted`] and
 /// no rung can yield its slot.
 const CAPACITY_BACKOFF: Duration = Duration::from_secs(2);
@@ -74,9 +77,13 @@ const RUNG_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const STREAMHUB_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval while waiting for a rung to become ready.
 const RUNG_READY_POLL: Duration = Duration::from_millis(200);
-/// How long the first rung chosen for a stream waits for the source's
-/// `onMetaData`, which decides which rungs are worth running.
+/// How long a request waits for the source's `onMetaData`, which decides which
+/// rungs are worth running.
 const SOURCE_METADATA_WAIT: Duration = Duration::from_secs(1);
+/// How long the read a publish triggers waits for the first video frame of the
+/// source before audio frames and no video frame mean it has no video. Long
+/// enough for an encoder that holds its first frames back in lookahead.
+const SOURCE_VIDEO_WAIT: Duration = Duration::from_secs(3);
 /// Cadence of the scheduler's periodic housekeeping tick.
 const SCHEDULER_TICK: Duration = Duration::from_secs(1);
 
@@ -116,6 +123,16 @@ pub(crate) enum RungStart {
     Refused(String),
 }
 
+/// The rungs of a stream as its owner answers for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RungLadder {
+    /// The names of the rungs a viewer may pick, best first: the live ones
+    /// and the ones the owner starts when a viewer picks one.
+    pub offered: Vec<String>,
+    /// The names of the rungs that are live, best first.
+    pub live: Vec<String>,
+}
+
 /// Reaches the owner of a stream this node does not own, for its rungs.
 #[async_trait::async_trait]
 pub(crate) trait RungStarter: Send + Sync {
@@ -128,16 +145,16 @@ pub(crate) trait RungStarter: Send + Sync {
         rung: &str,
     ) -> StreamResult<RungStart>;
 
-    /// The names of the rungs of the owner's stream that are live, best first,
-    /// once the owner brought the best rung that is not live yet live and
-    /// waited for it for at most `wait`.
+    /// The ladder of the owner's stream, once the owner brought the best rung
+    /// that is not live yet live and waited for it for at most `wait`. A wait
+    /// of zero brings no rung live.
     async fn ladder(
         &self,
         owner: &StreamGeneration,
         room_id: &str,
         media_id: &str,
         wait: Duration,
-    ) -> StreamResult<Vec<String>>;
+    ) -> StreamResult<RungLadder>;
 }
 
 #[derive(Default)]
@@ -165,6 +182,27 @@ struct RunningRung {
     watched: bool,
 }
 
+impl RungState {
+    /// Whether the rung failed lately and its cooldown outlasts `deadline`, so
+    /// that a viewer waiting for it until then would not see it come live.
+    fn cooling_down_past(&self, deadline: std::time::Instant) -> bool {
+        self.last_failure
+            .map(|failed_at| RUNG_FAILURE_COOLDOWN.saturating_sub(failed_at.elapsed()))
+            .is_some_and(|left| std::time::Instant::now() + left > deadline)
+    }
+
+    /// Whether the rung is running and nobody ever watched it, so that it
+    /// gives up its slot for a viewer waiting for another rung.
+    fn is_unwatched(&self) -> bool {
+        self.running.as_ref().is_some_and(|running| {
+            !running.watched
+                && !running.cancel.is_cancelled()
+                && self.subscribers == 0
+                && self.waiting_viewers == 0
+        })
+    }
+}
+
 #[derive(Default)]
 struct SourceState {
     rungs: HashMap<String, RungState>,
@@ -177,6 +215,10 @@ struct SourceState {
     /// The source's `onMetaData` was read for this session: the fields left
     /// `None` above are ones it does not publish.
     metadata_checked: bool,
+    /// The source carries no video, so there is nothing a rung could
+    /// transcode: its `onMetaData` says so, or it sent audio and no video
+    /// frame while its shape was read.
+    source_has_no_video: bool,
 }
 
 struct ManagerInner {
@@ -192,10 +234,10 @@ struct ManagerInner {
     rung_starter: OnceLock<Arc<dyn RungStarter>>,
     state: Mutex<HashMap<SourceKey, SourceState>>,
     schedule_wake: Notify,
-    /// Every worker was at capacity at the last placement, and no job has
-    /// started or ended since. A ladder request reads it to answer at once
-    /// instead of waiting for a rung that cannot start now.
-    capacity_saturated: AtomicBool,
+    /// When a placement last found every worker at capacity with no rung able
+    /// to yield its slot, and no job has started or ended since. Requests read
+    /// it to answer at once instead of waiting for a rung that cannot start.
+    capacity_saturated: Mutex<Option<std::time::Instant>>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
 }
@@ -269,7 +311,7 @@ impl Drop for RungViewerGuard {
 }
 
 /// Drop rung entries that no longer carry information: no viewers, no
-/// running job, no permanent verdict.
+/// running job, no verdict that still counts.
 fn prune_source(state: &mut HashMap<SourceKey, SourceState>, key: &SourceKey) {
     let Some(source) = state.get_mut(key) else {
         return;
@@ -279,6 +321,9 @@ fn prune_source(state: &mut HashMap<SourceKey, SourceState>, key: &SourceKey) {
             || rung_state.waiting_viewers > 0
             || rung_state.subscribers > 0
             || rung_state.unsupported.is_some()
+            || rung_state
+                .last_failure
+                .is_some_and(|failed_at| failed_at.elapsed() < RUNG_FAILURE_COOLDOWN)
     });
     if source.rungs.is_empty()
         && !source.metadata_checked
@@ -288,6 +333,12 @@ fn prune_source(state: &mut HashMap<SourceKey, SourceState>, key: &SourceKey) {
     {
         state.remove(key);
     }
+}
+
+/// The error of a request for a rung of a stream that is not live. It is the
+/// error of the stream itself, so a viewer is told the stream is unavailable.
+fn rung_of_ended_stream(room_id: &str, media_id: &str, rung: &str) -> StreamError {
+    StreamError::NoPublisher(format!("{room_id}/{media_id} (rung '{rung}')"))
 }
 
 pub struct TranscodeManager {
@@ -357,7 +408,7 @@ impl TranscodeManager {
             rung_starter: OnceLock::new(),
             state: Mutex::new(HashMap::new()),
             schedule_wake: Notify::new(),
-            capacity_saturated: AtomicBool::new(false),
+            capacity_saturated: Mutex::new(None),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
         });
@@ -413,19 +464,52 @@ impl TranscodeManager {
     }
 
     /// The names of the transcode rungs of a stream that are live right now,
-    /// best first: the qualities a viewer can choose from next to the source.
-    /// A rung that is not live is never among them.
+    /// best first.
     ///
-    /// Asking for the ladder is the demand for the best rung that is not live
-    /// yet. The owner of the stream brings it live, and the answer waits up to
-    /// `wait`, so that a rung that starts in time is among the ones offered.
-    /// A stream that is not live has no rungs.
+    /// An HLS player reads its master playlist once per session, so the
+    /// playlist is the only place it learns of a rung. Asking for the ladder
+    /// is therefore the demand for the best rung that is not live yet: the
+    /// owner of the stream brings it live, and the answer waits up to `wait`,
+    /// so that a rung that starts in time is among the ones listed. A stream
+    /// that is not live has no rungs.
     pub async fn ladder(
         self: &Arc<Self>,
         room_id: &str,
         media_id: &str,
         wait: Duration,
     ) -> StreamResult<Vec<String>> {
+        Ok(self.ladder_for(room_id, media_id, wait).await?.live)
+    }
+
+    /// The names of the transcode rungs of a stream a viewer may pick, best
+    /// first: the ones transcoding and the ones the owner starts when a viewer
+    /// picks one. Left out are rungs that would only re-encode at the source's
+    /// own quality, rungs the owner found it cannot provide, and rungs cooling
+    /// down after a failure. A stream that is not live has none.
+    ///
+    /// The answer comes at once and starts nothing: a viewer starts a rung by
+    /// picking it ([`Self::ensure_rung_stream`]).
+    pub async fn offered(
+        self: &Arc<Self>,
+        room_id: &str,
+        media_id: &str,
+    ) -> StreamResult<Vec<String>> {
+        Ok(self
+            .ladder_for(room_id, media_id, Duration::ZERO)
+            .await?
+            .offered)
+    }
+
+    /// The ladder of a stream: the rungs a viewer may pick and the ones that
+    /// are live. The owner brings the best rung that is not live yet live and
+    /// waits for it for at most `warm_wait` first; a wait of zero starts
+    /// nothing.
+    pub(crate) async fn ladder_for(
+        self: &Arc<Self>,
+        room_id: &str,
+        media_id: &str,
+        warm_wait: Duration,
+    ) -> StreamResult<RungLadder> {
         let publisher = self
             .inner
             .registry
@@ -437,22 +521,65 @@ impl TranscodeManager {
                 ))
             })?;
         let Some(publisher) = publisher else {
-            return Ok(Vec::new());
+            return Ok(RungLadder::default());
         };
         if publisher.node_id != self.inner.local_node_id {
-            // Only the owner brings a rung live. When it cannot be asked, the
-            // ladder is what the registry states.
-            return match self.inner.rung_starter.get() {
-                Some(starter) => match starter.ladder(&publisher, room_id, media_id, wait).await {
-                    Ok(rungs) => Ok(rungs),
-                    Err(_) => self.live_rungs(room_id, media_id).await,
-                },
-                None => self.live_rungs(room_id, media_id).await,
-            };
+            // Only the owner knows which rungs it can start. When it cannot be
+            // asked, the rungs that are live are the ones a viewer can pick.
+            if let Some(starter) = self.inner.rung_starter.get() {
+                match starter
+                    .ladder(&publisher, room_id, media_id, warm_wait)
+                    .await
+                {
+                    Ok(ladder) => return Ok(ladder),
+                    Err(error) => debug!(
+                        room_id,
+                        media_id,
+                        %error,
+                        "The owner did not answer for the ladder; listing the rungs that are live"
+                    ),
+                }
+            }
+            let live = self.live_rungs(room_id, media_id).await?;
+            return Ok(RungLadder {
+                offered: live.clone(),
+                live,
+            });
         }
 
-        self.warm_best_rung(room_id, media_id, wait).await;
-        self.live_rungs(room_id, media_id).await
+        if !warm_wait.is_zero() {
+            self.warm_best_rung(room_id, media_id, warm_wait).await;
+        }
+        self.learn_source_metadata(room_id, media_id, false).await;
+        let live = self.live_rungs(room_id, media_id).await?;
+        let offered = self.offered_rungs(room_id, media_id, &live);
+        Ok(RungLadder { offered, live })
+    }
+
+    /// The rungs of a stream of this node a viewer may pick, in ladder order:
+    /// the live ones whatever their state, and otherwise the eligible ones a
+    /// pick would not be refused on account of a failure cooldown.
+    fn offered_rungs(&self, room_id: &str, media_id: &str, live: &[String]) -> Vec<String> {
+        let deadline = std::time::Instant::now() + RUNG_READY_TIMEOUT;
+        let state = self.inner.state.lock().expect("transcode state poisoned");
+        let source = state.get(&(room_id.to_string(), media_id.to_string()));
+        let eligible: Vec<&str> = eligible_presets_for(&self.inner.config.presets, source)
+            .iter()
+            .map(|preset| preset.name.as_str())
+            .collect();
+        self.inner
+            .config
+            .presets
+            .iter()
+            .filter(|preset| {
+                live.contains(&preset.name)
+                    || (eligible.contains(&preset.name.as_str())
+                        && !source
+                            .and_then(|source| source.rungs.get(&preset.name))
+                            .is_some_and(|rung| rung.cooling_down_past(deadline)))
+            })
+            .map(|preset| preset.name.clone())
+            .collect()
     }
 
     /// Brings the best rung of a stream of this node that is not live yet
@@ -463,7 +590,7 @@ impl TranscodeManager {
         if self.inner.capacity_saturated() {
             return;
         }
-        self.learn_source_metadata(room_id, media_id).await;
+        self.learn_source_metadata(room_id, media_id, false).await;
 
         let key = (room_id.to_string(), media_id.to_string());
         let deadline = tokio::time::Instant::now() + wait;
@@ -529,23 +656,32 @@ impl TranscodeManager {
         drop(guard);
     }
 
-    /// Reads the source's `onMetaData` from this node's hub while the shape
-    /// of the stream is unknown, so that the first rung chosen for a stream is
-    /// one worth running: the presets that would only re-encode at the
-    /// source's own quality are left out from the first ladder request on.
+    /// Reads the shape of a source from this node's hub while it is unknown,
+    /// so that the rungs worth offering for a stream are known before anyone
+    /// asks: the presets that would only re-encode at the source's own quality
+    /// are left out.
     ///
     /// Nothing is learned from a stream that is not in this node's hub, and a
-    /// stream that publishes no metadata is read once per session.
-    async fn learn_source_metadata(self: &Arc<Self>, room_id: &str, media_id: &str) {
+    /// stream that publishes no metadata is read once per session. A request
+    /// stops at the metadata. The read a publish triggers also waits for the
+    /// first video frame: encoders state that a stream carries no video by
+    /// publishing no video fields and sending no video frame, so audio frames
+    /// and [`SOURCE_VIDEO_WAIT`] without a video frame settle it. A stream that
+    /// ends during that wait says nothing about the session that follows.
+    async fn learn_source_metadata(
+        self: &Arc<Self>,
+        room_id: &str,
+        media_id: &str,
+        watch_for_video: bool,
+    ) {
         let key = (room_id.to_string(), media_id.to_string());
-        {
+        if !watch_for_video && {
             let state = self.inner.state.lock().expect("transcode state poisoned");
-            if state
+            state
                 .get(&key)
                 .is_some_and(|source| source.metadata_checked)
-            {
-                return;
-            }
+        } {
+            return;
         }
         let Some(input) = subscribe_source_frames(&self.inner, room_id, media_id).await else {
             return;
@@ -556,21 +692,41 @@ impl TranscodeManager {
             source_frame_rate: _,
             source_video_bitrate_kbps: _,
         } = input;
-        let deadline = tokio::time::Instant::now() + SOURCE_METADATA_WAIT;
+        let deadline = tokio::time::Instant::now()
+            + if watch_for_video {
+                SOURCE_VIDEO_WAIT
+            } else {
+                SOURCE_METADATA_WAIT
+            };
         let mut metadata = None;
-        loop {
+        let mut states_no_video = false;
+        let mut saw_video = false;
+        let mut saw_audio = false;
+        let stream_ended = loop {
             tokio::select! {
-                () = tokio::time::sleep_until(deadline) => break,
+                () = tokio::time::sleep_until(deadline) => break false,
                 frame = frames.recv() => match frame {
                     Some(FrameData::MetaData { data, .. }) => {
-                        metadata = Some(parse_source_metadata(&data));
-                        break;
+                        if metadata.is_none() {
+                            metadata = Some(parse_source_metadata(&data));
+                            states_no_video = source_metadata_states_no_video(&data);
+                        }
+                        if !watch_for_video || states_no_video || saw_video {
+                            break false;
+                        }
                     }
+                    Some(FrameData::Video { .. }) => {
+                        saw_video = true;
+                        if watch_for_video && metadata.is_some() {
+                            break false;
+                        }
+                    }
+                    Some(FrameData::Audio { .. }) => saw_audio = true,
                     Some(_) => {}
-                    None => break,
+                    None => break true,
                 },
             }
-        }
+        };
         drop(frames);
 
         let mut state = self.inner.state.lock().expect("transcode state poisoned");
@@ -581,8 +737,12 @@ impl TranscodeManager {
             source.source_video_bitrate_kbps = source
                 .source_video_bitrate_kbps
                 .or(metadata.video_bitrate_kbps);
+            source.source_has_no_video = source.source_has_no_video || states_no_video;
         }
         source.metadata_checked = true;
+        if watch_for_video && !stream_ended && saw_audio && !saw_video {
+            source.source_has_no_video = true;
+        }
     }
 
     /// The names of the configured rungs of a stream that are registered, in
@@ -665,11 +825,7 @@ impl TranscodeManager {
                     .await;
             }
             // No rung of a stream that is not live.
-            Ok(None) => {
-                return Err(StreamError::ResourceExhausted(format!(
-                    "transcode rung '{rung}' for {room_id}/{media_id} is not available: the stream is not live"
-                )));
-            }
+            Ok(None) => return Err(rung_of_ended_stream(room_id, media_id, rung)),
             Ok(Some(_)) => {}
             Err(error) => {
                 return Err(StreamError::RegistryError(format!(
@@ -678,7 +834,10 @@ impl TranscodeManager {
             }
         }
 
-        self.learn_source_metadata(room_id, media_id).await;
+        self.learn_source_metadata(room_id, media_id, false).await;
+        // A capacity verdict from before this viewer arrived says nothing
+        // about its demand: the scheduler has to weigh the demand first.
+        let arrived = std::time::Instant::now();
         self.inner
             .add_viewer(room_id, media_id, rung, ViewerRole::WaitingSession);
         let mut guard = RungViewerGuard {
@@ -722,10 +881,31 @@ impl TranscodeManager {
                 deadline.into_std(),
             ) {
                 guard.release();
+                info!(room_id, media_id, rung, %error, "A viewer's pick of a quality is refused");
                 return Err(error);
             }
 
+            // No worker has a free slot and no rung would give one up: only a
+            // viewer leaving a rung changes that, and waiting does not bring
+            // it about.
+            if self.inner.no_capacity_for_viewer(arrived) {
+                guard.release();
+                info!(
+                    room_id,
+                    media_id,
+                    rung,
+                    "A viewer's pick of a quality is refused: every transcode worker is busy with a quality other viewers watch"
+                );
+                return Err(StreamError::ResourceExhausted(format!(
+                    "transcode rung '{rung}' for {room_id}/{media_id} is not available: every transcode worker is busy with a quality other viewers watch"
+                )));
+            }
+
             if tokio::time::Instant::now() >= deadline {
+                warn!(
+                    room_id,
+                    media_id, rung, "A viewer's pick of a quality did not come live in time"
+                );
                 return Err(StreamError::ResourceExhausted(format!(
                     "transcode rung '{rung}' for {room_id}/{media_id} did not become ready in time"
                 )));
@@ -844,17 +1024,143 @@ impl TranscodeManager {
             source.source_resolution = None;
             source.source_frame_rate = None;
             source.source_video_bitrate_kbps = None;
+            source.source_has_no_video = false;
             source.metadata_checked = false;
         }
         drop(state);
         self.inner.schedule_wake.notify_one();
     }
 
+    /// Read the shape of a source of this node as soon as it publishes, so
+    /// that the first request for its qualities is answered with the right
+    /// rungs and no request waits for the probe.
+    fn learn_source_metadata_soon(self: &Arc<Self>, room_id: &str, media_id: &str) {
+        let manager = Arc::clone(self);
+        let (room_id, media_id) = (room_id.to_string(), media_id.to_string());
+        self.inner.tasks.spawn(
+            self.inner
+                .shutdown
+                .clone()
+                .run_until_cancelled_owned(async move {
+                    manager
+                        .learn_source_metadata(&room_id, &media_id, true)
+                        .await;
+                }),
+        );
+    }
+
+    /// Take the qualities of a source back for this node as it publishes the
+    /// source, in the background.
+    fn reclaim_rungs(self: &Arc<Self>, room_id: &str, media_id: &str) {
+        let manager = Arc::clone(self);
+        let (room_id, media_id) = (room_id.to_string(), media_id.to_string());
+        self.inner.tasks.spawn(
+            self.inner
+                .shutdown
+                .clone()
+                .run_until_cancelled_owned(async move {
+                    manager.reclaim_leftover_rungs(&room_id, &media_id).await;
+                }),
+        );
+    }
+
+    /// Take the qualities of a source back for the node the registry names
+    /// its owner. Only the owner of a source runs its qualities, so a
+    /// registration of one of them that this node does not run was left by an
+    /// owner that went away without unregistering it, under its own node name
+    /// or under this node's from an earlier process of it. Listed as live,
+    /// such a quality refused every pick until the registration's lease
+    /// expired, which can be a heartbeat later than the source's own.
+    async fn reclaim_leftover_rungs(&self, room_id: &str, media_id: &str) {
+        // A relay pull publishes a source of another node into this node's
+        // hub as well: the node the registry names is the one to act.
+        let owner = match self
+            .inner
+            .registry
+            .get_active_generation(room_id, media_id)
+            .await
+        {
+            Ok(Some(owner)) => owner,
+            Ok(None) => return,
+            Err(error) => {
+                debug!(
+                    room_id,
+                    media_id,
+                    %error,
+                    "The owner of a source is unknown; its leftover qualities are left alone"
+                );
+                return;
+            }
+        };
+        if owner.node_id != self.inner.local_node_id {
+            return;
+        }
+        for preset in &self.inner.config.presets {
+            let rung_key = rung_stream_name(media_id, &preset.name);
+            let rung = match self
+                .inner
+                .registry
+                .get_active_generation(room_id, &rung_key)
+                .await
+            {
+                Ok(Some(rung)) => rung,
+                Ok(None) => continue,
+                Err(error) => {
+                    debug!(
+                        room_id,
+                        media_id,
+                        rung = %preset.name,
+                        %error,
+                        "A quality of a source was not found in the registry"
+                    );
+                    continue;
+                }
+            };
+            let run_here = {
+                let state = self.inner.state.lock().expect("transcode state poisoned");
+                state
+                    .get(&(room_id.to_string(), media_id.to_string()))
+                    .and_then(|source| source.rungs.get(&preset.name))
+                    .is_some_and(|rung_state| rung_state.running.is_some())
+            };
+            if rung.node_id == self.inner.local_node_id && run_here {
+                continue;
+            }
+            info!(
+                room_id,
+                media_id,
+                rung = %preset.name,
+                "Taking back a quality an earlier owner of the stream left registered"
+            );
+            if let Err(error) = self
+                .inner
+                .registry
+                .deactivate_generation_if_lease_matches(
+                    room_id,
+                    &rung_key,
+                    &rung.generation_id,
+                    rung.lease_epoch,
+                )
+                .await
+            {
+                warn!(
+                    room_id,
+                    media_id,
+                    rung = %preset.name,
+                    %error,
+                    "Failed to take back a quality an earlier owner of the stream left registered"
+                );
+            }
+        }
+    }
+
     /// Consume hub publish lifecycle events to keep per-source session state
     /// honest. A source end cancels its rungs and drops its bookkeeping; a
-    /// source start clears stale metadata from a previous session. Rung
-    /// publications carry the rung stream name, which never matches a
-    /// source's `(room, media)` key, so they land as harmless no-ops.
+    /// source start clears stale metadata from a previous session, reads the
+    /// new session's, and takes back the qualities an earlier owner left
+    /// registered. Rung publications carry the rung stream name, which
+    /// never matches a source's `(room, media)` key, so they land as harmless
+    /// no-ops.
     pub fn spawn_lifecycle_watcher(
         self: &Arc<Self>,
         mut events: synctv_xiu::streamhub::define::BroadcastEventReceiver,
@@ -878,6 +1184,10 @@ impl TranscodeManager {
                             stream_name,
                         } = identifier;
                         manager.note_source_started(&app_name, &stream_name);
+                        if split_rung_stream_name(&stream_name).is_none() {
+                            manager.learn_source_metadata_soon(&app_name, &stream_name);
+                            manager.reclaim_rungs(&app_name, &stream_name);
+                        }
                     }
                     Ok(BroadcastEvent::UnPublish { identifier, .. }) => {
                         let StreamIdentifier::Rtmp {
@@ -903,13 +1213,53 @@ impl ManagerInner {
     /// Whether the last placement found every worker at capacity and no job
     /// has started or ended since.
     fn capacity_saturated(&self) -> bool {
-        self.capacity_saturated.load(Ordering::Relaxed)
+        self.capacity_saturated
+            .lock()
+            .expect("transcode capacity poisoned")
+            .is_some()
+    }
+
+    /// Whether no rung can start for a viewer who arrived at `arrived`: a
+    /// placement since then found every worker at capacity, no job has started
+    /// or ended since, and no rung would give up its slot for a viewer.
+    fn no_capacity_for_viewer(&self, arrived: std::time::Instant) -> bool {
+        let saturated = self
+            .capacity_saturated
+            .lock()
+            .expect("transcode capacity poisoned")
+            .is_some_and(|since| since >= arrived);
+        if !saturated {
+            return false;
+        }
+        let state = self.state.lock().expect("transcode state poisoned");
+        !state
+            .values()
+            .flat_map(|source| source.rungs.values())
+            .any(RungState::is_unwatched)
+    }
+
+    /// Record that a placement found every worker at capacity and no rung
+    /// gave up its slot.
+    fn note_capacity_saturated(&self) {
+        *self
+            .capacity_saturated
+            .lock()
+            .expect("transcode capacity poisoned") = Some(std::time::Instant::now());
+    }
+
+    /// Record that a job started or ended, so a worker may have a free slot.
+    fn note_capacity_free(&self) {
+        *self
+            .capacity_saturated
+            .lock()
+            .expect("transcode capacity poisoned") = None;
     }
 
     /// Why a viewer waiting for `rung` of a stream of this node will not see
     /// it come live before `deadline`, when that is already known: the source
-    /// ended, the rung is unsupported for it or would only re-encode at the
-    /// source's own quality, or its failure cooldown outlasts the deadline.
+    /// ended or carries no video, the rung is unsupported for it or would only
+    /// re-encode at the source's own quality, or its failure cooldown outlasts
+    /// the deadline.
     fn waiting_refusal(
         &self,
         key: &SourceKey,
@@ -919,11 +1269,19 @@ impl ManagerInner {
     ) -> Option<StreamError> {
         let (room_id, media_id) = (&key.0, &key.1);
         let state = self.state.lock().expect("transcode state poisoned");
-        let source = state.get(key)?;
+        let Some(source) = state.get(key) else {
+            // The source ended while something waited for one of its rungs.
+            return Some(rung_of_ended_stream(room_id, media_id, rung));
+        };
         let rung_state = source.rungs.get(rung)?;
         if let Some(reason) = &rung_state.unsupported {
             return Some(StreamError::InvalidState(format!(
                 "transcode rung '{rung}' for {room_id}/{media_id}: {reason}"
+            )));
+        }
+        if source.source_has_no_video {
+            return Some(StreamError::InvalidState(format!(
+                "transcode rung '{rung}' for {room_id}/{media_id}: the source has no video"
             )));
         }
         if presets
@@ -937,10 +1295,7 @@ impl ManagerInner {
         }
         // A rung that failed lately is not scheduled until its cooldown is
         // over.
-        let cooldown_left = rung_state
-            .last_failure
-            .map(|failed_at| RUNG_FAILURE_COOLDOWN.saturating_sub(failed_at.elapsed()));
-        if cooldown_left.is_some_and(|left| std::time::Instant::now() + left > deadline) {
+        if rung_state.cooling_down_past(deadline) {
             return Some(StreamError::ResourceExhausted(format!(
                 "transcode rung '{rung}' for {room_id}/{media_id} is not available: it failed lately and cools down"
             )));
@@ -964,11 +1319,9 @@ impl ManagerInner {
         let stopped = state.iter().find_map(|(key, source)| {
             source.rungs.iter().find_map(|(rung, rung_state)| {
                 let running = rung_state.running.as_ref()?;
-                let unwatched = !running.watched
-                    && !running.cancel.is_cancelled()
-                    && rung_state.subscribers == 0
-                    && rung_state.waiting_viewers == 0;
-                unwatched.then(|| (key.clone(), rung.clone(), running.cancel.clone()))
+                rung_state
+                    .is_unwatched()
+                    .then(|| (key.clone(), rung.clone(), running.cancel.clone()))
             })
         });
         if let Some((key, rung, cancel)) = &stopped {
@@ -1052,10 +1405,6 @@ impl ManagerInner {
             {
                 rung_state.running = None;
                 wake = true;
-                // A slot this job held is free again.
-                if job.is_some() {
-                    self.capacity_saturated.store(false, Ordering::Relaxed);
-                }
                 match outcome {
                     Ok(()) => {
                         debug!(room_id, media_id, rung, "Transcode rung ended");
@@ -1074,6 +1423,11 @@ impl ManagerInner {
                 }
             }
             prune_source(&mut state, &key);
+        }
+        // A slot this job held is free again, whatever became of the
+        // bookkeeping of its stream: the source may have ended meanwhile.
+        if job.is_some() {
+            self.note_capacity_free();
         }
         if wake {
             self.schedule_wake.notify_one();
@@ -1265,7 +1619,7 @@ async fn scheduler_tick(inner: &Arc<ManagerInner>) {
                 inner.schedule_wake.notify_one();
                 return;
             }
-            inner.capacity_saturated.store(true, Ordering::Relaxed);
+            inner.note_capacity_saturated();
             debug!(
                 room_id,
                 media_id, rung, "A transcode worker is at capacity; backing off"
@@ -1314,7 +1668,7 @@ async fn scheduler_tick(inner: &Arc<ManagerInner>) {
             return;
         }
     }
-    inner.capacity_saturated.store(false, Ordering::Relaxed);
+    inner.note_capacity_free();
     info!(
         room_id, media_id, rung,
         worker = %worker_label,
@@ -1431,13 +1785,17 @@ pub(crate) fn effective_video_kbps(preset: &TranscodePreset, metadata: &SourceMe
     }
 }
 
-/// True when the rung would only re-encode at the source's own quality: its
-/// effective bitrate is not below the source's published bitrate, or (when
-/// no bitrate is published) its height does not step below the source height
-/// and its frame-rate ceiling does not cap a higher source frame rate. Any
-/// one genuine improvement alone makes the rung worth running: a same-height
-/// rung can still halve the frame rate of a 1080p60 source.
+/// True when the rung has nothing to give a viewer over the source: the
+/// source carries no video, or its effective bitrate is not below the source's
+/// published bitrate, or (when no bitrate is published) its height does not
+/// step below the source height and its frame-rate ceiling does not cap a
+/// higher source frame rate. Any one genuine improvement alone makes the rung
+/// worth running: a same-height rung can still halve the frame rate of a
+/// 1080p60 source.
 fn rung_reencodes_same_quality(preset: &TranscodePreset, source: &SourceState) -> bool {
+    if source.source_has_no_video {
+        return true;
+    }
     // Bitrate gate (when the source publishes one): a rung exists to reduce
     // the data rate. A rung whose effective bitrate is not strictly below
     // the source's cannot improve on the original - re-encoding only adds
@@ -1579,27 +1937,7 @@ pub(crate) struct SourceMetadata {
 /// under either the `framerate` or `frame_rate` key.
 #[must_use]
 pub(crate) fn parse_source_metadata(data: &[u8]) -> SourceMetadata {
-    use synctv_xiu::bytesio::bytes_reader::BytesReader;
-    use synctv_xiu::flv::amf0::{Amf0ValueType, amf0_reader::Amf0Reader};
-
-    let map = Amf0Reader::new(BytesReader::new(bytes::BytesMut::from(data)))
-        .read_all()
-        .ok()
-        .and_then(|values| {
-            values.iter().find_map(|value| match value {
-                Amf0ValueType::EcmaArray(map) | Amf0ValueType::Object(map) => Some(map.clone()),
-                _ => None,
-            })
-        });
-    let Some(map) = map else {
-        return SourceMetadata::default();
-    };
-    let number = |key: &str| -> Option<f64> {
-        match map.get(key)? {
-            Amf0ValueType::Number(value) => Some(*value),
-            _ => None,
-        }
-    };
+    let number = |key: &str| metadata_number(data, key);
     let resolution = match (number("width"), number("height")) {
         (Some(width), Some(height))
             if (1.0..=f64::from(u32::MAX)).contains(&width)
@@ -1626,6 +1964,31 @@ pub(crate) fn parse_source_metadata(data: &[u8]) -> SourceMetadata {
         resolution,
         frame_rate,
         video_bitrate_kbps,
+    }
+}
+
+/// Whether the source's `onMetaData` states that the stream carries no video:
+/// encoders publish `videocodecid` 0 for a stream without a video track.
+#[must_use]
+pub(crate) fn source_metadata_states_no_video(data: &[u8]) -> bool {
+    metadata_number(data, "videocodecid") == Some(0.0)
+}
+
+/// A field of the source's `onMetaData` published as a number.
+fn metadata_number(data: &[u8], key: &str) -> Option<f64> {
+    use synctv_xiu::bytesio::bytes_reader::BytesReader;
+    use synctv_xiu::flv::amf0::{Amf0ValueType, amf0_reader::Amf0Reader};
+
+    let values = Amf0Reader::new(BytesReader::new(bytes::BytesMut::from(data)))
+        .read_all()
+        .ok()?;
+    let map = values.iter().find_map(|value| match value {
+        Amf0ValueType::EcmaArray(map) | Amf0ValueType::Object(map) => Some(map),
+        _ => None,
+    })?;
+    match map.get(key)? {
+        Amf0ValueType::Number(value) => Some(*value),
+        _ => None,
     }
 }
 

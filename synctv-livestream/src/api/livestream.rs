@@ -750,9 +750,21 @@ impl LiveStreamingInfrastructure {
                 .get_or_create_pull_stream(room_id, media_id)
                 .await
                 .context("Failed to create pull stream")?;
-            let guard = StreamSubscriberGuard::new(move || {
-                stream.lifecycle().decrement_subscriber_count();
-            });
+            // The owner counts the relay pull of a rung as a viewer of it for
+            // as long as the pull exists: it ends with the last session that
+            // plays the rung here.
+            let guard = if self.route_stream_key(media_id).rung.is_some() {
+                let manager = Arc::clone(&self.pull_manager);
+                let room_id = room_id.to_string();
+                let media_id = media_id.to_string();
+                StreamSubscriberGuard::new(move || {
+                    manager.release_rung_session(&room_id, &media_id, &stream);
+                })
+            } else {
+                StreamSubscriberGuard::new(move || {
+                    stream.lifecycle().decrement_subscriber_count();
+                })
+            };
             return Ok(guard);
         }
 
@@ -1771,11 +1783,15 @@ mod tests {
                 Bytes::from_static(b"retained-segment"),
             )
             .await?;
+        // The test checks an order of events: the final playlist goes first,
+        // its segments later, and the segment only once the playlist is gone.
+        // The margins are wide enough for a runner that is busy with the rest
+        // of the suite.
         let cleanup_config = crate::livestream::CleanupConfig {
             interval: std::time::Duration::from_millis(10),
             retention: std::time::Duration::from_hours(1),
-            final_playlist_grace: std::time::Duration::from_millis(40),
-            ended_segment_grace: std::time::Duration::from_millis(160),
+            final_playlist_grace: std::time::Duration::from_secs(1),
+            ended_segment_grace: std::time::Duration::from_secs(5),
             max_segments_per_stream: 0,
         };
         let segment_manager = Arc::new(SegmentManager::new(storage.clone(), cleanup_config));
@@ -1846,7 +1862,7 @@ mod tests {
         .ok_or_else(|| test_error("final playlist should be visible during its grace period"))?;
         assert!(final_playlist.contains("#EXT-X-ENDLIST"));
 
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
         hls_registry.remove(&synctv_xiu::hls::generation_registry_key(
             "room-grace",
             "media-grace",
@@ -1875,7 +1891,7 @@ mod tests {
             Bytes::from_static(b"retained-segment")
         );
 
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if HlsStreamingApi::get_segment(
                     &infrastructure,

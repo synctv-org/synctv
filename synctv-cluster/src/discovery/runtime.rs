@@ -44,4 +44,7 @@ pub trait ClusterHealthRuntime: Send + Sync {
     /// Whether the node statuses were read from the registry-backed node list
     /// just now: refreshed at least once, and not stale.
     fn has_current_snapshot(&self) -> bool;
+    /// The status of a node after making sure it was probed just now, or
+    /// `None` when it is not one of the cluster's nodes.
+    async fn status_probed_now(&self, node_id: &str) -> Option<NodeHealth>;
 }

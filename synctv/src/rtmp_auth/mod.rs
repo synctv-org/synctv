@@ -206,6 +206,17 @@ impl NodeVerdicts for ClusterNodeVerdicts {
             })
     }
 
+    async fn verdict_on_now(&self, node_id: &str) -> Option<NodeVerdict> {
+        self.0
+            .status_probed_now(node_id)
+            .await
+            .map(|health| match health {
+                NodeHealth::Healthy => NodeVerdict::Healthy,
+                NodeHealth::Degraded => NodeVerdict::Degraded,
+                NodeHealth::Unhealthy => NodeVerdict::Unhealthy,
+            })
+    }
+
     fn are_current(&self) -> bool {
         self.0.has_current_snapshot()
     }

@@ -42,6 +42,46 @@ impl RelayIdleDeadlines {
     }
 }
 
+/// When the publisher last sent something on a relay stream. The relay behind
+/// the stream asks the cluster about the publisher's node once nothing came
+/// for a while.
+#[derive(Clone)]
+pub(crate) struct RelayActivity(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl RelayActivity {
+    /// A clock started now.
+    pub(crate) fn start() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            relay_clock_millis(),
+        )))
+    }
+
+    /// The publisher sent something now.
+    pub(crate) fn touch(&self) {
+        self.0
+            .store(relay_clock_millis(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// How long ago the publisher last sent something.
+    pub(crate) fn quiet_for(&self) -> std::time::Duration {
+        let last = self.0.load(std::sync::atomic::Ordering::Acquire);
+        std::time::Duration::from_millis(relay_clock_millis().saturating_sub(last))
+    }
+}
+
+/// Milliseconds since the process started counting, on the system clock: the
+/// paused clock of a test does not move it.
+fn relay_clock_millis() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    u64::try_from(
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 fn map_stream_message<T>(result: Result<Option<T>, tonic::Status>) -> anyhow::Result<Option<T>> {
     result.map_err(|error| anyhow::anyhow!("Stream error: {error}"))
 }
@@ -155,6 +195,8 @@ pub(crate) struct GrpcStreamPuller {
     grpc_max_message_size_bytes: usize,
     /// Whether relay stream clients should negotiate gzip compression.
     grpc_compression_enabled: bool,
+    /// Marked whenever the publisher sends something, for the relay watching over this session.
+    activity: Option<RelayActivity>,
 }
 
 impl GrpcStreamPuller {
@@ -183,6 +225,20 @@ impl GrpcStreamPuller {
             connection_pool,
             grpc_max_message_size_bytes: 16 * 1024 * 1024,
             grpc_compression_enabled: true,
+            activity: None,
+        }
+    }
+
+    /// Mark `activity` whenever the publisher sends something.
+    #[must_use]
+    pub(crate) fn with_activity(mut self, activity: RelayActivity) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    fn note_from_publisher(&self) {
+        if let Some(activity) = &self.activity {
+            activity.touch();
         }
     }
 
@@ -383,6 +439,7 @@ impl GrpcStreamPuller {
             None
         };
 
+        self.note_from_publisher();
         info!("Connected to remote publisher, receiving stream data");
 
         let mut dropped_frames: u64 = 0;
@@ -420,6 +477,7 @@ impl GrpcStreamPuller {
             match message {
                 RelayMessage::Frame(Ok(Some(packet))) => {
                     idle_deadlines.observe_frame(Instant::now());
+                    self.note_from_publisher();
                     let Some(frame_data) = decode_frame_packet(packet) else {
                         warn!("Received unknown relay frame type");
                         continue;
@@ -439,6 +497,7 @@ impl GrpcStreamPuller {
                 }
                 RelayMessage::Rtp(Ok(Some(packet))) => {
                     idle_deadlines.observe_rtp(Instant::now());
+                    self.note_from_publisher();
                     let Some((packet_data, video_codec)) = decode_rtp_packet(packet) else {
                         warn!("Received unknown relay RTP packet type");
                         continue;

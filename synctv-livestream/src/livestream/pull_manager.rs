@@ -29,6 +29,9 @@ pub(crate) struct PullStreamManager {
     grpc_compression_enabled: bool,
     /// Cluster authentication secret passed to `GrpcStreamPuller` for inter-node gRPC requests.
     cluster_secret: Option<String>,
+    /// What the cluster says about its nodes, for a relay of a stream whose
+    /// node went away.
+    node_verdicts: std::sync::RwLock<Option<Arc<dyn crate::relay::NodeVerdicts>>>,
 }
 
 impl PullStreamManager {
@@ -91,6 +94,46 @@ impl PullStreamManager {
             grpc_max_message_size_bytes: 16 * 1024 * 1024,
             grpc_compression_enabled: true,
             cluster_secret: None,
+            node_verdicts: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// Give the manager what the cluster says about its nodes: a relay ends at
+    /// once when the cluster reports the node of its publisher gone, instead of
+    /// trying to reach it again.
+    pub(crate) fn set_node_verdicts(&self, verdicts: Arc<dyn crate::relay::NodeVerdicts>) {
+        *self
+            .node_verdicts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verdicts);
+    }
+
+    fn node_verdicts(&self) -> Option<Arc<dyn crate::relay::NodeVerdicts>> {
+        self.node_verdicts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Stops this node's relay pull of a stream when it has one. The sessions
+    /// on it end with it, and the stream is left to whoever publishes it here
+    /// next.
+    pub(crate) async fn stop_pull_stream(&self, room_id: &str, media_id: &str) {
+        let stream_key = format!("{room_id}:{media_id}");
+        let Some((_, stream)) = self.pool.streams.remove(&stream_key) else {
+            return;
+        };
+        info!(
+            room_id,
+            media_id, "Stopping the relay pull of a stream that is published here instead"
+        );
+        if let Err(error) = stream.stop().await {
+            warn!(
+                room_id,
+                media_id,
+                %error,
+                "Failed to stop the relay pull of a stream that is published here instead"
+            );
         }
     }
 
@@ -212,14 +255,16 @@ impl PullStreamManager {
                     publisher_address,
                     publisher_info.generation_id.clone(),
                     lease_epoch,
-                ),
+                )
+                .with_publisher_node(publisher_info.node_id.clone()),
                 Arc::clone(&self.registry),
                 self.stream_hub_event_sender.clone(),
                 self.connection_pool.clone(),
             )
             .with_grpc_max_message_size(self.grpc_max_message_size_bytes)
             .with_grpc_compression(self.grpc_compression_enabled)
-            .with_cluster_secret(self.cluster_secret.clone()),
+            .with_cluster_secret(self.cluster_secret.clone())
+            .with_node_verdicts(self.node_verdicts()),
         );
 
         // Start pull stream (connects via gRPC to publisher)
@@ -483,6 +528,52 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(stopped, "the pull leaves the pool once nobody uses it");
+    }
+
+    /// A stream about to be published on this node has its relay ended first,
+    /// whoever still uses the relay: the hub has one publisher of a stream.
+    #[tokio::test]
+    async fn stopping_the_relay_of_a_stream_ends_it_whatever_uses_it() {
+        use std::sync::atomic::Ordering;
+
+        const KEY: &str = "room-123:media-456";
+        let registry = Arc::new(TestStreamRegistry::new()) as Arc<dyn StreamRegistryTrait>;
+        let (stream_hub_event_sender, _hub_events) = tokio::sync::mpsc::channel(64);
+        let manager = PullStreamManager::with_timeouts(
+            Arc::clone(&registry),
+            stream_hub_event_sender,
+            60,
+            300,
+        );
+        let stream = Arc::new(make_pull_stream(
+            registry,
+            manager.stream_hub_event_sender.clone(),
+        ));
+        stream.lifecycle().set_running();
+        manager
+            .pool
+            .streams
+            .insert(KEY.to_string(), Arc::clone(&stream));
+        stream.lifecycle().increment_subscriber_count();
+
+        manager.stop_pull_stream("room-123", "media-456").await;
+
+        assert!(
+            manager.pool.streams.get(KEY).is_none(),
+            "the relay leaves the pool"
+        );
+        assert!(
+            !stream
+                .lifecycle()
+                .is_running_clone()
+                .load(Ordering::Acquire),
+            "the relay is stopped, a session still counted on it"
+        );
+
+        // A stream without a relay is left as it is.
+        manager.stop_pull_stream("room-123", "media-456").await;
+        manager.stop_pull_stream("room-9", "media-9").await;
+        assert!(manager.pool.streams.is_empty());
     }
 
     #[tokio::test]

@@ -9,10 +9,12 @@
 //! registry recovers, the monitor resumes normal-interval checks.
 
 use async_trait::async_trait;
-use futures::{StreamExt as _, stream};
+use futures::{FutureExt as _, StreamExt as _, stream};
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::{MissedTickBehavior, interval, sleep};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +24,24 @@ use super::runtime::{ClusterHealthRuntime, ClusterNodeDirectory};
 use crate::error::Result;
 
 const NODE_PROBE_CONCURRENCY: usize = 16;
+
+/// The least time between two probes a node's users asked for. A request that
+/// comes meanwhile gets the status the last of them settled.
+const ON_DEMAND_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Probes one node: its cluster address, the timeout in seconds and the
+/// cluster secret, to whether it answered.
+type NodeProber = Arc<
+    dyn Fn(String, u64, String) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+fn default_prober() -> NodeProber {
+    Arc::new(|address, timeout_secs, secret| {
+        async move { super::probe_cluster_node(&address, timeout_secs, &secret).await }.boxed()
+    })
+}
 
 /// Health status of a node
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +73,7 @@ impl Default for HealthProbeConfig {
             probe_timeout_secs: 3,
             failure_threshold: 2,
             success_threshold: 1,
-            probe_interval_secs: 15,
+            probe_interval_secs: 5,
             cluster_secret: String::new(),
         }
     }
@@ -116,8 +136,69 @@ pub struct HealthMonitor {
     probe_config: HealthProbeConfig,
     /// Probe state per node
     probe_states: Arc<RwLock<std::collections::HashMap<String, ProbeState>>>,
+    /// Probes the nodes; replaced in tests.
+    prober: std::sync::RwLock<NodeProber>,
+    /// Per node, when the last probe its users asked for ended. The guard of
+    /// a node is held while that node is probed for them.
+    on_demand_probes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
     /// JoinHandle for the monitoring task, stored so it can be awaited during shutdown
     join_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+/// Count one probe of `node_id` and return the status it settled, when it
+/// settled one.
+fn record_probe_result(
+    states: &mut HashMap<String, ProbeState>,
+    health: &mut HashMap<String, NodeHealth>,
+    node_id: &str,
+    answered: bool,
+    probe_config: &HealthProbeConfig,
+) -> Option<NodeHealth> {
+    let state = states.entry(node_id.to_string()).or_default();
+
+    let status = if answered {
+        state.failure_count.store(0, Ordering::Relaxed);
+        let successes = state.success_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+        (successes >= probe_config.success_threshold).then_some(NodeHealth::Healthy)
+    } else {
+        state.success_count.store(0, Ordering::Relaxed);
+        let failures = state.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
+
+        if failures >= probe_config.failure_threshold {
+            if failures == probe_config.failure_threshold {
+                tracing::warn!(
+                    node_id,
+                    consecutive_failures = failures,
+                    "Node marked as unhealthy after consecutive probe failures"
+                );
+            }
+            Some(NodeHealth::Unhealthy)
+        } else {
+            Some(NodeHealth::Degraded)
+        }
+    };
+
+    if let Some(status) = status {
+        let old_status = health.get(node_id);
+
+        if old_status != Some(&status) {
+            match status {
+                NodeHealth::Healthy => {
+                    tracing::info!(node_id, "Node is healthy (probe)");
+                }
+                NodeHealth::Degraded => {
+                    tracing::warn!(node_id, "Node is degraded (probe)");
+                }
+                NodeHealth::Unhealthy => {
+                    tracing::warn!(node_id, "Node is unhealthy (probe)");
+                }
+            }
+        }
+
+        health.insert(node_id.to_string(), status);
+    }
+    status
 }
 
 impl HealthMonitor {
@@ -139,16 +220,12 @@ impl HealthMonitor {
         node_registry: Arc<dyn ClusterNodeDirectory>,
         check_interval_secs: u64,
     ) -> Self {
-        Self {
+        Self::with_parts(
             node_registry,
             check_interval_secs,
-            health_status: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            cancel_token: CancellationToken::new(),
-            last_successful_refresh_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            probe_config: HealthProbeConfig::default(),
-            probe_states: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            join_handle: Mutex::new(None),
-        }
+            CancellationToken::new(),
+            HealthProbeConfig::default(),
+        )
     }
 
     /// Create a new health monitor that participates in an external shutdown hierarchy.
@@ -166,16 +243,12 @@ impl HealthMonitor {
     where
         N: ClusterNodeDirectory + 'static,
     {
-        Self {
+        Self::with_parts(
             node_registry,
             check_interval_secs,
-            health_status: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            cancel_token: parent_token.child_token(),
-            last_successful_refresh_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            probe_config: HealthProbeConfig::default(),
-            probe_states: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            join_handle: Mutex::new(None),
-        }
+            parent_token.child_token(),
+            HealthProbeConfig::default(),
+        )
     }
 
     /// Create a new health monitor that participates in an external shutdown hierarchy
@@ -205,14 +278,30 @@ impl HealthMonitor {
         parent_token: &CancellationToken,
         probe_config: HealthProbeConfig,
     ) -> Self {
+        Self::with_parts(
+            node_registry,
+            check_interval_secs,
+            parent_token.child_token(),
+            probe_config,
+        )
+    }
+
+    fn with_parts(
+        node_registry: Arc<dyn ClusterNodeDirectory>,
+        check_interval_secs: u64,
+        cancel_token: CancellationToken,
+        probe_config: HealthProbeConfig,
+    ) -> Self {
         Self {
             node_registry,
             check_interval_secs,
             health_status: Arc::new(RwLock::new(std::collections::HashMap::new())),
-            cancel_token: parent_token.child_token(),
+            cancel_token,
             last_successful_refresh_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             probe_config,
             probe_states: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            prober: std::sync::RwLock::new(default_prober()),
+            on_demand_probes: std::sync::Mutex::new(HashMap::new()),
             join_handle: Mutex::new(None),
         }
     }
@@ -238,6 +327,7 @@ impl HealthMonitor {
         let last_successful_refresh_at = self.last_successful_refresh_at.clone();
         let probe_config = self.probe_config.clone();
         let probe_states = self.probe_states.clone();
+        let prober = self.prober();
         let check_interval_secs = self.check_interval_secs;
 
         if check_interval_secs == 0 || probe_config.probe_interval_secs == 0 {
@@ -250,30 +340,39 @@ impl HealthMonitor {
         let heartbeat_timer = sleep(Duration::from_secs(check_interval_secs));
 
         let handle = tokio::spawn(async move {
-            cancel_token.run_until_cancelled(async {
-                tokio::pin!(heartbeat_timer);
-                let mut consecutive_registry_failures: u32 = 0;
-                loop {
-                    tokio::select! {
-                        biased;
-                        () = &mut heartbeat_timer => {
-                            Self::refresh_heartbeats(
-                                registry.as_ref(),
-                                &health_status,
-                                &last_successful_refresh_at,
-                                &mut consecutive_registry_failures,
-                            ).await;
-                            let multiplier = 1 << consecutive_registry_failures.min(3);
-                            heartbeat_timer.as_mut().set(sleep(Duration::from_secs(
-                                check_interval_secs.saturating_mul(multiplier),
-                            )));
-                        }
-                        _ = probe_timer.tick(), if consecutive_registry_failures == 0 => {
-                            Self::probe_nodes(&registry, &health_status, &probe_config, &probe_states).await;
+            cancel_token
+                .run_until_cancelled(async {
+                    tokio::pin!(heartbeat_timer);
+                    let mut consecutive_registry_failures: u32 = 0;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = &mut heartbeat_timer => {
+                                Self::refresh_heartbeats(
+                                    registry.as_ref(),
+                                    &health_status,
+                                    &last_successful_refresh_at,
+                                    &mut consecutive_registry_failures,
+                                ).await;
+                                let multiplier = 1 << consecutive_registry_failures.min(3);
+                                heartbeat_timer.as_mut().set(sleep(Duration::from_secs(
+                                    check_interval_secs.saturating_mul(multiplier),
+                                )));
+                            }
+                            _ = probe_timer.tick(), if consecutive_registry_failures == 0 => {
+                                Self::probe_nodes(
+                                    &registry,
+                                    &health_status,
+                                    &probe_config,
+                                    &probe_states,
+                                    &prober,
+                                )
+                                .await;
+                            }
                         }
                     }
-                }
-            }).await;
+                })
+                .await;
             tracing::info!("Health monitor shutting down");
         });
 
@@ -390,6 +489,7 @@ impl HealthMonitor {
         health_status: &Arc<RwLock<std::collections::HashMap<String, NodeHealth>>>,
         probe_config: &HealthProbeConfig,
         probe_states: &Arc<RwLock<std::collections::HashMap<String, ProbeState>>>,
+        prober: &NodeProber,
     ) {
         let nodes = match registry.get_all_nodes().await {
             Ok(n) => n,
@@ -425,7 +525,8 @@ impl HealthMonitor {
                 let node = &nodes_to_probe[index];
                 let addr = node.cluster_address.clone();
                 let secret = secret.clone();
-                async move { Self::probe_cluster_node(&addr, probe_timeout, &secret).await }
+                let prober = Arc::clone(prober);
+                async move { prober(addr, probe_timeout, secret).await }
             })
             .buffered(NODE_PROBE_CONCURRENCY)
             .collect()
@@ -440,71 +541,70 @@ impl HealthMonitor {
             .collect();
 
         for (node, probe_success) in nodes_to_probe.iter().zip(probe_results) {
-            let state = states.entry(node.node_id.clone()).or_default();
-
-            let new_status = if probe_success {
-                state.failure_count.store(0, Ordering::Relaxed);
-                let successes = state.success_count.fetch_add(1, Ordering::Relaxed) + 1;
-
-                if successes >= probe_config.success_threshold {
-                    Some(NodeHealth::Healthy)
-                } else {
-                    None
-                }
-            } else {
-                state.success_count.store(0, Ordering::Relaxed);
-                let failures = state.failure_count.fetch_add(1, Ordering::Relaxed) + 1;
-
-                if failures >= probe_config.failure_threshold {
-                    if failures == probe_config.failure_threshold {
-                        tracing::warn!(
-                            node_id = %node.node_id,
-                            consecutive_failures = failures,
-                            "Node marked as unhealthy after consecutive probe failures"
-                        );
-                    }
-                    Some(NodeHealth::Unhealthy)
-                } else {
-                    Some(NodeHealth::Degraded)
-                }
-            };
-
-            if let Some(status) = new_status {
-                let old_status = hs.get(&node.node_id);
-
-                if old_status != Some(&status) {
-                    match status {
-                        NodeHealth::Healthy => {
-                            tracing::info!(node_id = %node.node_id, "Node is healthy (probe)");
-                        }
-                        NodeHealth::Degraded => {
-                            tracing::warn!(node_id = %node.node_id, "Node is degraded (probe)");
-                        }
-                        NodeHealth::Unhealthy => {
-                            tracing::warn!(node_id = %node.node_id, "Node is unhealthy (probe)");
-                        }
-                    }
-                }
-
-                hs.insert(node.node_id.clone(), status);
-            }
+            record_probe_result(
+                &mut states,
+                &mut hs,
+                &node.node_id,
+                probe_success,
+                probe_config,
+            );
         }
 
         // Prune probe_states for nodes no longer in the registry
         states.retain(|node_id, _| active_node_ids.contains(node_id.as_str()));
     }
 
-    /// Probe a node's internal gRPC listener by calling `GetNodes`.
+    /// The status of `node_id` after making sure the node was probed just now,
+    /// or `None` when it is not one of the cluster's nodes.
     ///
-    /// Unlike a TCP-only probe, this validates that the application-layer
-    /// gRPC service is responsive, not just that the port is open.
-    /// Delegates to the shared [`super::probe_cluster_node`] function.
-    async fn probe_cluster_node(
-        cluster_address: &str,
-        timeout_secs: u64,
-        cluster_secret: &str,
-    ) -> bool {
-        super::probe_cluster_node(cluster_address, timeout_secs, cluster_secret).await
+    /// A node is asked about when a stream it registered is wanted and it does
+    /// not answer, or when its answer stopped: waiting for the next round of
+    /// probes would keep viewers on an error for as long as a round lasts. The
+    /// probe counts like one of the round. One that fails is followed by a
+    /// second when the node is not unhealthy yet, so one lost probe does not
+    /// make a node gone. A node probed for less than
+    /// [`ON_DEMAND_PROBE_MIN_INTERVAL`] ago is not probed again: the status
+    /// the last probe settled is returned, and requests that come while one is
+    /// under way wait for it.
+    pub async fn status_probed_now(&self, node_id: &str) -> Option<NodeHealth> {
+        let probe_gate = {
+            let mut gates = self
+                .on_demand_probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(
+                gates
+                    .entry(node_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+            )
+        };
+        let mut last_probe = probe_gate.lock().await;
+        if last_probe.is_some_and(|probed| probed.elapsed() < ON_DEMAND_PROBE_MIN_INTERVAL) {
+            return self.get_node_status(node_id).await;
+        }
+        *last_probe = Some(Instant::now());
+        let nodes = self.node_registry.get_all_nodes().await.ok()?;
+        let node = nodes.into_iter().find(|node| node.node_id == node_id)?;
+        let prober = self.prober();
+        let probe_config = self.probe_config.clone();
+        let mut status = None;
+        for _ in 0..2 {
+            let answered = prober(
+                node.cluster_address.clone(),
+                probe_config.probe_timeout_secs,
+                probe_config.cluster_secret.clone(),
+            )
+            .await;
+            let mut states = self.probe_states.write().await;
+            let mut health = self.health_status.write().await;
+            status =
+                record_probe_result(&mut states, &mut health, node_id, answered, &probe_config);
+            if answered || status == Some(NodeHealth::Unhealthy) {
+                break;
+            }
+        }
+        *last_probe = Some(Instant::now());
+        status
     }
 
     /// Gracefully shut down the health monitoring loop.
@@ -575,6 +675,24 @@ impl HealthMonitor {
         self.last_successful_refresh_at.load(Ordering::Relaxed) != 0 && !self.is_snapshot_stale()
     }
 
+    /// The prober the monitor probes with.
+    fn prober(&self) -> NodeProber {
+        let prober = self
+            .prober
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&*prober)
+    }
+
+    #[doc(hidden)]
+    #[cfg(test)]
+    pub fn test_set_prober(&self, prober: NodeProber) {
+        *self
+            .prober
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prober;
+    }
+
     #[doc(hidden)]
     #[cfg(test)]
     pub fn test_set_last_successful_refresh_at(&self, unix_secs: u64) {
@@ -607,6 +725,10 @@ impl ClusterHealthRuntime for HealthMonitor {
 
     fn has_current_snapshot(&self) -> bool {
         Self::has_current_snapshot(self)
+    }
+
+    async fn status_probed_now(&self, node_id: &str) -> Option<NodeHealth> {
+        Self::status_probed_now(self, node_id).await
     }
 }
 
@@ -713,23 +835,23 @@ mod tests {
     #[tokio::test]
     async fn test_probe_cluster_node_invalid_address() {
         // Invalid address should return false
-        assert!(!HealthMonitor::probe_cluster_node("not-an-address", 1, "").await);
+        assert!(!super::super::probe_cluster_node("not-an-address", 1, "").await);
     }
 
     #[tokio::test]
     async fn test_probe_cluster_node_unreachable() {
         // Unreachable address should return false (timeout)
-        assert!(!HealthMonitor::probe_cluster_node("192.0.2.1:12345", 1, "").await);
+        assert!(!super::super::probe_cluster_node("192.0.2.1:12345", 1, "").await);
     }
 
     #[tokio::test]
     async fn test_probe_cluster_node_no_port() {
-        assert!(!HealthMonitor::probe_cluster_node("localhost", 1, "").await);
+        assert!(!super::super::probe_cluster_node("localhost", 1, "").await);
     }
 
     #[tokio::test]
     async fn test_probe_cluster_node_invalid_port() {
-        assert!(!HealthMonitor::probe_cluster_node("localhost:abc", 1, "").await);
+        assert!(!super::super::probe_cluster_node("localhost:abc", 1, "").await);
     }
 
     #[tokio::test]
@@ -962,6 +1084,192 @@ mod tests {
         assert!(
             !monitor.has_current_snapshot(),
             "statuses older than one monitor interval are not current"
+        );
+        Ok(())
+    }
+
+    /// A cluster that consists of this node only.
+    fn local_cluster() -> Result<Arc<NodeRegistry>> {
+        Ok(Arc::new(NodeRegistry::new_local_only(
+            "self".into(),
+            30,
+            "test:",
+        )?))
+    }
+
+    /// Adds the peer the tests ask about; its address is one nothing listens on.
+    async fn one_peer(registry: &NodeRegistry) {
+        registry
+            .test_insert_local(NodeInfo::new(
+                "peer".to_string(),
+                "192.0.2.1:50052".to_string(),
+            ))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_node_asked_about_is_probed_at_once_and_confirmed_gone() -> Result<()> {
+        let registry = local_cluster()?;
+        one_peer(registry.as_ref()).await;
+        let monitor = HealthMonitor::new(Arc::clone(&registry), 15);
+        let probes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&probes);
+        monitor.test_set_prober(Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { false })
+        }));
+
+        assert_eq!(
+            monitor.status_probed_now("peer").await,
+            Some(NodeHealth::Unhealthy),
+            "a node that does not answer is probed again at once, and two lost probes make it gone"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            monitor.get_node_status("peer").await,
+            Some(NodeHealth::Unhealthy)
+        );
+
+        // A request that comes right after gets that verdict without another probe.
+        assert_eq!(
+            monitor.status_probed_now("peer").await,
+            Some(NodeHealth::Unhealthy)
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_that_answers_the_second_probe_stays() -> Result<()> {
+        let registry = local_cluster()?;
+        one_peer(registry.as_ref()).await;
+        let monitor = HealthMonitor::new(Arc::clone(&registry), 15);
+
+        // A lost probe is confirmed by a second: one that answers it keeps the
+        // node in the cluster.
+        let probes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&probes);
+        monitor.test_set_prober(Arc::new(move |_, _, _| {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move { !first })
+        }));
+        assert_eq!(
+            monitor.status_probed_now("peer").await,
+            Some(NodeHealth::Healthy),
+            "a node is not reported gone on one lost probe"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_outside_the_cluster_has_no_verdict() -> Result<()> {
+        let registry = local_cluster()?;
+        let monitor = HealthMonitor::new(registry, 15);
+        let probes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&probes);
+        monitor.test_set_prober(Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { false })
+        }));
+
+        assert_eq!(monitor.status_probed_now("stranger").await, None);
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn requests_during_a_probe_wait_for_its_verdict() -> Result<()> {
+        let registry = local_cluster()?;
+        one_peer(registry.as_ref()).await;
+        let monitor = Arc::new(HealthMonitor::new(Arc::clone(&registry), 15));
+        let probes = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&probes);
+        monitor.test_set_prober(Arc::new(move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                false
+            })
+        }));
+
+        let asked: Vec<_> = futures::future::join_all((0..8).map(|_| {
+            let monitor = Arc::clone(&monitor);
+            async move { monitor.status_probed_now("peer").await }
+        }))
+        .await;
+        assert!(
+            asked
+                .iter()
+                .all(|status| *status == Some(NodeHealth::Unhealthy)),
+            "every request learns the node is gone: {asked:?}"
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "the requests share one probe and its confirmation"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_is_probed_over_the_network_and_reported_gone_once_it_stops_answering()
+    -> Result<()> {
+        use crate::grpc::{ClusterServer, ClusterServiceServer};
+
+        let registry = local_cluster()?;
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = probe_listener.local_addr()?;
+        drop(probe_listener);
+        registry
+            .test_insert_local(NodeInfo::new("peer".to_string(), address.to_string()))
+            .await;
+        let monitor = HealthMonitor::with_runtime_cancellation_token_and_probe_config(
+            Arc::clone(&registry) as Arc<dyn ClusterNodeDirectory>,
+            15,
+            &CancellationToken::new(),
+            HealthProbeConfig {
+                cluster_secret: "cluster-secret".to_string(),
+                ..HealthProbeConfig::default()
+            },
+        );
+        let serving = CancellationToken::new();
+        let service_registry = Arc::clone(&registry) as Arc<dyn ClusterNodeDirectory>;
+        let stop_serving = serving.clone();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(ClusterServiceServer::new(
+                    ClusterServer::from_runtime(service_registry)
+                        .with_cluster_secret("cluster-secret".to_string()),
+                ))
+                .serve_with_shutdown(address, stop_serving.cancelled_owned())
+                .await
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            if Instant::now() >= deadline {
+                return Err(crate::Error::Internal(anyhow::anyhow!(
+                    "the probed node did not start listening"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            monitor.status_probed_now("peer").await,
+            Some(NodeHealth::Healthy),
+            "a node that answers the probe is healthy"
+        );
+
+        // The node goes away without a word: the next request that asks about
+        // it finds it gone.
+        serving.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            monitor.status_probed_now("peer").await,
+            Some(NodeHealth::Unhealthy),
+            "a node that does not answer is probed again at once and reported gone"
         );
         Ok(())
     }

@@ -237,13 +237,15 @@ See [Live Transcoding (Quality Rungs)](../livestream/#live-transcoding-quality-r
 
 ## A Replica That Goes Away
 
-Each replica registers the live streams it serves in the publisher registry under a lease that outlasts short outages of Redis: a stream stays registered for five minutes without a heartbeat. A replica that stops without unregistering, because it crashed, therefore leaves its streams registered for up to that long. Its publishers do not wait for it.
+Each replica registers the live streams it serves in the publisher registry under a lease that outlasts short outages of Redis: a stream stays registered for five minutes without a heartbeat. A replica that stops without unregistering, because it crashed, therefore leaves its streams registered for up to that long. Neither its publishers nor its viewers wait for it.
 
 - Within about half a minute of a failure the cluster judges the replica gone: two probes of the health monitor in a row fail (they run every 15 seconds), or its entry in the node list expires (30 seconds without a heartbeat).
-- From then on a publisher that reaches another replica, or the same one after it restarted, takes the stream over. The registration of the replica that went away is released and the publisher registers in its place, and the qualities that replica left registered go with the stream. An encoder reconnects on its own, so a stream is back on another replica within about half a minute of the crash.
+- From then on a publisher that reaches another replica, or the same one after it restarted, takes the stream over. The registration of the replica that went away is released and the publisher registers in its place. An encoder reconnects on its own, so a stream is back on another replica within about half a minute of the crash.
+- A source that a replica pulls from its origin for the cluster is pulled again by the replica a viewer asks, once the cluster reports the replica that pulled it gone: the registration it left is released and the source is pulled on the replica the viewer is on, whichever of HTTP-FLV, HLS or WebRTC the viewer uses. A request that arrives before the replica is reported gone is answered at once with an error that the stream is unavailable; a player that retries gets the stream.
+- The qualities the replica went away left registered go with the stream: the replica that takes the stream over takes them back before it lists or serves a quality, so a viewer who picks one gets it from the new owner, including a viewer whose player still holds the quality list it fetched before the failure.
 - A replica the cluster reports alive keeps its streams. A second publisher of a stream is refused while the replica that serves it answers, as before.
 - A replica that restarts under the same node name, as a Kubernetes StatefulSet pod does, removes the registrations its earlier process left as it starts.
-- A stream whose publisher does not come back stays listed until its lease expires. A viewer who asks for it in that time gets an error that the stream is unavailable.
+- A pushed stream whose publisher does not come back stays listed until its lease expires. A viewer who asks for it in that time gets an error that the stream is unavailable.
 
 ## Helm Checklist
 

@@ -2339,6 +2339,9 @@ mod tests {
         let registry = crate::relay::local_stream_registry();
         register_test_publisher(&registry).await?;
         register_live_rung(&registry).await?;
+        let manager = rung_manager(&registry);
+        // The quality is one the owner runs, which is what makes it live.
+        manager.note_rung_running("room1", "media1", "480p");
         let (event_tx, _event_rx) = mpsc::channel(4);
         let service = StreamRelayServiceImpl::new(
             Arc::clone(&registry),
@@ -2347,7 +2350,7 @@ mod tests {
             CancellationToken::new(),
         )
         .with_cluster_secret("cluster-secret")
-        .with_transcode_manager(Some(rung_manager(&registry)));
+        .with_transcode_manager(Some(manager));
         let mut request = rung_request("480p");
         attach_test_auth(&mut request)?;
 

@@ -9,7 +9,10 @@ use crate::{
         SegmentManager, external_publish_manager::ExternalPublishManager,
         managed_stream::ManagedStream, pull_manager::PullStreamManager,
     },
-    relay::{ActiveStreamGeneration, StreamGeneration, StreamRegistryTrait, WebRtcSessionKind},
+    relay::{
+        ActiveStreamGeneration, NodeVerdicts, StreamGeneration, StreamRegistryTrait,
+        WebRtcSessionKind, release_stream_of_gone_node,
+    },
 };
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -95,6 +98,10 @@ pub struct LiveStreamingInfrastructure {
     pub(crate) webrtc_session_router: Option<WebRtcSessionRouter>,
     /// Live transcode orchestrator, present only when transcode is enabled.
     pub(crate) transcode: Option<Arc<crate::livestream::transcode::TranscodeManager>>,
+    /// The verdicts of the cluster on its nodes, in a cluster. They let this
+    /// node pull a source again when the node that pulled it for the cluster
+    /// went away.
+    pub(crate) node_verdicts: Option<Arc<dyn NodeVerdicts>>,
 }
 
 impl LiveStreamingInfrastructure {
@@ -160,6 +167,7 @@ impl LiveStreamingInfrastructure {
             webrtc_session_manager,
             webrtc_session_router: None,
             transcode: None,
+            node_verdicts: None,
         }
     }
 
@@ -212,6 +220,55 @@ impl LiveStreamingInfrastructure {
     ) -> Self {
         self.transcode = manager;
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_node_verdicts(mut self, verdicts: Arc<dyn NodeVerdicts>) -> Self {
+        self.node_verdicts = Some(verdicts);
+        self
+    }
+
+    /// Whether a source another node pulls from its origin for the cluster
+    /// can be pulled here instead: the cluster reports that node gone, and the
+    /// registration it left is released. A source this node pulls, or one a
+    /// node the cluster reports alive pulls, is left alone. Without the
+    /// verdicts of the cluster nothing is released.
+    pub(crate) async fn source_can_be_pulled_here(
+        &self,
+        room_id: &str,
+        media_id: &str,
+    ) -> crate::error::StreamResult<bool> {
+        match &self.node_verdicts {
+            Some(verdicts) => {
+                release_stream_of_gone_node(
+                    self.registry.as_ref(),
+                    verdicts.as_ref(),
+                    &self.local_node_id,
+                    room_id,
+                    media_id,
+                )
+                .await
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Starts, or joins, this node's pull of a source for a viewer. The
+    /// returned guard ends the viewer's share of the pull when dropped.
+    async fn pull_source_here(
+        &self,
+        room_id: &str,
+        media_id: &str,
+        source: &synctv_core::models::ExternalLiveSourceConfig,
+    ) -> Result<StreamSubscriberGuard> {
+        let stream = self
+            .external_publish_manager
+            .get_or_create(room_id, media_id, source)
+            .await
+            .context("Failed to create external publish stream")?;
+        Ok(StreamSubscriberGuard::new(move || {
+            stream.decrement_subscriber_count();
+        }))
     }
 
     /// The live transcode manager when transcode is enabled.
@@ -745,6 +802,15 @@ impl LiveStreamingInfrastructure {
                 }
             }
 
+            // The node that pulled this source for the cluster may have gone
+            // away without unregistering it: once the cluster reports it gone,
+            // the source is pulled here instead of relayed from it.
+            if let Some(source) = external_source
+                && self.source_can_be_pulled_here(room_id, media_id).await?
+            {
+                return self.pull_source_here(room_id, media_id, source).await;
+            }
+
             let stream = self
                 .pull_manager
                 .get_or_create_pull_stream(room_id, media_id)
@@ -769,13 +835,7 @@ impl LiveStreamingInfrastructure {
         }
 
         if let Some(source) = external_source {
-            let stream = self
-                .external_publish_manager
-                .get_or_create(room_id, media_id, source)
-                .await
-                .context("Failed to create external publish stream")?;
-            let guard = StreamSubscriberGuard::new(move || stream.decrement_subscriber_count());
-            return Ok(guard);
+            return self.pull_source_here(room_id, media_id, source).await;
         }
 
         Err(anyhow::anyhow!(
@@ -1116,7 +1176,15 @@ impl HlsStreamingApi {
                     ))
                 })?;
             match active {
-                Some(publisher) if !infrastructure.is_local_publisher_node(&publisher.node_id) => {
+                // The node that pulled this source for the cluster may have
+                // gone away without unregistering it: once the cluster reports
+                // it gone, the source is pulled here instead of relayed from it.
+                Some(publisher)
+                    if !infrastructure.is_local_publisher_node(&publisher.node_id)
+                        && !infrastructure
+                            .source_can_be_pulled_here(room_id, &route.base_media_id)
+                            .await? =>
+                {
                     None
                 }
                 _ => Some(
@@ -1149,6 +1217,10 @@ impl HlsStreamingApi {
     /// player fetched it. The rung's current generation is served under that
     /// URL. A rung that is not live is brought live when its stream is: a
     /// player asking for the playlist of a rung watches it.
+    ///
+    /// A registration the node that went away left is not served: the owner
+    /// the registry names takes it back first, so a player that fetched its
+    /// ladder before a replica went away gets the quality from its new owner.
     pub async fn rung_generation(
         infrastructure: &LiveStreamingInfrastructure,
         room_id: &str,
@@ -1175,6 +1247,11 @@ impl HlsStreamingApi {
                         "Failed to resolve rung '{rung}' of {room_id}/{media_id}: {error}"
                     ))
                 })
+        }
+
+        // A registration the node that went away left is not served.
+        if let Some(manager) = infrastructure.transcode.as_ref() {
+            manager.take_back_leftover_rungs(room_id, media_id).await;
         }
 
         if let Some(current) = current_generation(infrastructure, room_id, media_id, rung).await? {
@@ -2060,6 +2137,217 @@ mod tests {
             0,
             "live_proxy must relay an existing remote publisher before creating a local external puller"
         );
+        Ok(())
+    }
+
+    /// What the cluster says about its nodes, as a test states it.
+    struct StatedNodeVerdicts {
+        verdicts: std::collections::HashMap<&'static str, Option<crate::relay::NodeVerdict>>,
+        current: bool,
+    }
+
+    #[tonic::async_trait]
+    impl crate::relay::NodeVerdicts for StatedNodeVerdicts {
+        async fn verdict_on(&self, node_id: &str) -> Option<crate::relay::NodeVerdict> {
+            self.verdicts.get(node_id).copied().flatten()
+        }
+
+        fn are_current(&self) -> bool {
+            self.current
+        }
+    }
+
+    const GONE_NODE: &str = "node-remote";
+
+    /// A registry in which another node registered a source it pulled, the
+    /// way a node that went away leaves it.
+    fn source_left_by_gone_node() -> Arc<TestStreamRegistry> {
+        Arc::new(TestStreamRegistry::with_publishers(
+            std::collections::HashMap::from([(
+                ("room1".to_string(), "media1".to_string()),
+                StreamGeneration {
+                    node_id: GONE_NODE.to_string(),
+                    cluster_address: String::new(),
+                    app_name: "live".to_string(),
+                    user_id: String::new(),
+                    started_at: synctv_core::SystemClock.now(),
+                    ready_at: None,
+                    ended_at: None,
+                    lease_epoch: 1,
+                    generation_id: TEST_GENERATION_ID.to_string(),
+                    supports_rtp: false,
+                },
+            )]),
+        ))
+    }
+
+    /// An infrastructure of `node-local` with the stated verdicts of the
+    /// cluster, and a source nothing serves.
+    fn node_with_verdicts(
+        registry: Arc<TestStreamRegistry>,
+        verdicts: StatedNodeVerdicts,
+    ) -> std::result::Result<
+        (
+            LiveStreamingInfrastructure,
+            synctv_core::models::ExternalLiveSourceConfig,
+        ),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let (event_sender, _event_receiver) = mpsc::channel(64);
+        let infrastructure = LiveStreamingInfrastructure::new(
+            registry,
+            event_sender,
+            Arc::new(StreamTracker::new()),
+            "node-local".to_string(),
+            synctv_common::ssrf::SsrfGuard::disabled(),
+        )?
+        .with_node_verdicts(Arc::new(verdicts));
+        let source = synctv_core::models::ExternalLiveSourceConfig::HttpFlv {
+            url: "http://127.0.0.1:1/live.flv".to_string(),
+        };
+        Ok((infrastructure, source))
+    }
+
+    #[tokio::test]
+    async fn a_pulled_source_of_a_node_the_cluster_reports_gone_is_pulled_here() -> TestResult {
+        use crate::relay::NodeVerdict;
+        use crate::relay::StreamRegistryTrait as _;
+
+        let registry = source_left_by_gone_node();
+        let (infrastructure, source) = node_with_verdicts(
+            Arc::clone(&registry),
+            StatedNodeVerdicts {
+                verdicts: std::collections::HashMap::from([(
+                    GONE_NODE,
+                    Some(NodeVerdict::Unhealthy),
+                )]),
+                current: true,
+            },
+        )?;
+
+        // Nothing serves the origin in a test: the pull is what matters.
+        let error = infrastructure
+            .ensure_pull_stream("room1", "media1", Some(&source))
+            .await
+            .expect_err("nothing serves the origin");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create external publish stream"),
+            "the source is pulled here instead of relayed from the node that went away: {error}"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            1,
+            "the registration the gone node left is released"
+        );
+        assert!(
+            registry
+                .get_active_generation("room1", "media1")
+                .await?
+                .is_none(),
+            "a pull that fails leaves no registration behind"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pulled_source_stays_with_a_node_the_cluster_reports_alive() -> TestResult {
+        use crate::relay::NodeVerdict;
+
+        for (verdict, current) in [
+            (Some(NodeVerdict::Healthy), true),
+            (Some(NodeVerdict::Degraded), true),
+            (Some(NodeVerdict::Unhealthy), false),
+        ] {
+            let registry = source_left_by_gone_node();
+            let (infrastructure, source) = node_with_verdicts(
+                Arc::clone(&registry),
+                StatedNodeVerdicts {
+                    verdicts: std::collections::HashMap::from([(GONE_NODE, verdict)]),
+                    current,
+                },
+            )?;
+
+            let error = infrastructure
+                .ensure_pull_stream("room1", "media1", Some(&source))
+                .await
+                .expect_err("the relay from the registered node fails in a test");
+
+            assert!(
+                error.to_string().contains("Failed to create pull stream"),
+                "the source is relayed from the node that pulls it: {error}"
+            );
+            assert_eq!(
+                registry.unregister_if_lease_matches_call_count(),
+                0,
+                "nothing is released on a verdict of {verdict:?} read {}",
+                if current { "just now" } else { "earlier" }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_hls_master_playlist_pulls_here_a_source_of_a_gone_node() -> TestResult {
+        use crate::relay::NodeVerdict;
+
+        let registry = source_left_by_gone_node();
+        let (infrastructure, source) = node_with_verdicts(
+            Arc::clone(&registry),
+            StatedNodeVerdicts {
+                verdicts: std::collections::HashMap::from([(
+                    GONE_NODE,
+                    Some(NodeVerdict::Unhealthy),
+                )]),
+                current: true,
+            },
+        )?;
+        let config = synctv_core::models::LiveProxyMediaSourceConfig { source };
+
+        // Nothing serves the origin in a test: the pull is what matters.
+        let error = HlsStreamingApi::resolve_active_generation_with_pull(
+            &infrastructure,
+            "room1",
+            "media1",
+            Some(&config),
+        )
+        .await
+        .expect_err("nothing serves the origin");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create external publish stream"),
+            "the source is pulled here instead of relayed from the node that went away: {error}"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            1,
+            "the registration the gone node left is released"
+        );
+
+        // A node the cluster reports alive keeps the source it pulls.
+        let registry = source_left_by_gone_node();
+        let (infrastructure, source) = node_with_verdicts(
+            Arc::clone(&registry),
+            StatedNodeVerdicts {
+                verdicts: std::collections::HashMap::from([(
+                    GONE_NODE,
+                    Some(NodeVerdict::Healthy),
+                )]),
+                current: true,
+            },
+        )?;
+        let generation = HlsStreamingApi::resolve_active_generation_with_pull(
+            &infrastructure,
+            "room1",
+            "media1",
+            Some(&synctv_core::models::LiveProxyMediaSourceConfig { source }),
+        )
+        .await?
+        .expect("the generation of the node that pulls the source is the one served");
+        assert_eq!(generation.node_id, GONE_NODE);
+        assert_eq!(registry.unregister_if_lease_matches_call_count(), 0);
         Ok(())
     }
 

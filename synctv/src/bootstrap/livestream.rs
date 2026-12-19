@@ -248,6 +248,12 @@ pub async fn init_livestream(
         user_stream_tracker.clone(),
     )
     .with_lifecycle_sender(stream_lifecycle_tx);
+    // A source that a replica the cluster reports gone pulled for the cluster
+    // is pulled here when a viewer of this replica asks for it.
+    let livestream_server = match &node_verdicts {
+        Some(verdicts) => livestream_server.with_node_verdicts(Arc::clone(verdicts)),
+        None => livestream_server,
+    };
     let publisher_control = livestream_server.publisher_control_handle();
 
     let rtmp_auth_impl = rtmp_auth::SyncTvRtmpAuth::new(rtmp_auth::SyncTvRtmpAuthConfig {

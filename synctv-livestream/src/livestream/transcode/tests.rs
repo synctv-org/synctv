@@ -51,6 +51,7 @@ fn sources(entries: SourceEntries) -> HashMap<(String, String), SourceState> {
                     source_frame_rate: None,
                     source_video_bitrate_kbps: None,
                     metadata_checked: false,
+                    source_has_no_video: false,
                 },
             )
         })
@@ -344,6 +345,7 @@ fn eligible_presets_filter_by_resolution_and_verdicts() {
         source_frame_rate: None,
         source_video_bitrate_kbps: None,
         metadata_checked: false,
+        source_has_no_video: false,
     };
     state.rungs.insert(
         "480p".to_string(),
@@ -492,6 +494,7 @@ fn bitrate_gate_skips_rungs_at_or_above_source_bitrate() {
         source_frame_rate: None,
         source_video_bitrate_kbps: Some(1000),
         metadata_checked: false,
+        source_has_no_video: false,
     };
     assert_eq!(eligible_presets_for(&presets, Some(&state)).len(), 0);
 
@@ -517,6 +520,7 @@ fn bitrate_gate_keeps_the_ladder_for_a_healthy_source() {
         source_frame_rate: Some(60.0),
         source_video_bitrate_kbps: Some(8000),
         metadata_checked: false,
+        source_has_no_video: false,
     };
     assert_eq!(
         eligible_presets_for(&presets, Some(&state)).len(),
@@ -753,6 +757,7 @@ fn seed_lifecycle_source(manager: &super::TranscodeManager) {
             source_frame_rate: Some(30.0),
             source_video_bitrate_kbps: Some(2500),
             metadata_checked: false,
+            source_has_no_video: false,
         },
     );
 }
@@ -1336,13 +1341,54 @@ impl OwnerNode {
         media: &str,
         resolution: (u32, u32),
     ) -> anyhow::Result<()> {
+        use synctv_xiu::streamhub::define::FrameData;
+
+        let (width, height) = resolution;
+        let mut properties = IndexMap::new();
+        properties.insert("width".to_string(), Amf0ValueType::Number(f64::from(width)));
+        properties.insert(
+            "height".to_string(),
+            Amf0ValueType::Number(f64::from(height)),
+        );
+        properties.insert("framerate".to_string(), Amf0ValueType::Number(30.0));
+        self.publish_source(room, media, properties, |timestamp| FrameData::Video {
+            timestamp,
+            data: bytes::Bytes::from_static(b"key frame"),
+        })
+        .await
+    }
+
+    /// Publishes a source without video the way encoders do: its metadata
+    /// names no video field, and only audio frames follow it.
+    async fn publish_audio_only(&mut self, room: &str, media: &str) -> anyhow::Result<()> {
+        use synctv_xiu::streamhub::define::FrameData;
+
+        let mut properties = IndexMap::new();
+        properties.insert("audiocodecid".to_string(), Amf0ValueType::Number(10.0));
+        properties.insert(
+            "audiosamplerate".to_string(),
+            Amf0ValueType::Number(44_100.0),
+        );
+        self.publish_source(room, media, properties, |timestamp| FrameData::Audio {
+            timestamp,
+            data: bytes::Bytes::from_static(b"audio frame"),
+        })
+        .await
+    }
+
+    async fn publish_source(
+        &mut self,
+        room: &str,
+        media: &str,
+        properties: IndexMap<String, Amf0ValueType>,
+        first_frame: fn(u32) -> synctv_xiu::streamhub::define::FrameData,
+    ) -> anyhow::Result<()> {
         use crate::relay::registry_trait::StreamRegistryTrait as _;
         use synctv_xiu::rtmp::session::common::RtmpStreamHandler;
         use synctv_xiu::streamhub::define::{
             FrameData, NotifyInfo, PubDataType, PublishType, PublisherInfo, StreamHubEvent,
         };
 
-        let (width, height) = resolution;
         let registered = self
             .registry
             .try_activate_generation(
@@ -1356,13 +1402,6 @@ impl OwnerNode {
             .await?;
         assert!(registered, "the source takes its stream key");
 
-        let mut properties = IndexMap::new();
-        properties.insert("width".to_string(), Amf0ValueType::Number(f64::from(width)));
-        properties.insert(
-            "height".to_string(),
-            Amf0ValueType::Number(f64::from(height)),
-        );
-        properties.insert("framerate".to_string(), Amf0ValueType::Number(30.0));
         let mut writer = Amf0Writer::new();
         writer
             .write_string(&"onMetaData".to_string())
@@ -1407,6 +1446,10 @@ impl OwnerNode {
             })
             .await
             .map_err(|_| anyhow::anyhow!("the source's metadata goes out"))?;
+        frames
+            .send(first_frame(0))
+            .await
+            .map_err(|_| anyhow::anyhow!("the source's first frame goes out"))?;
         self.sources.push(frames);
         Ok(())
     }
@@ -1568,6 +1611,151 @@ async fn the_shape_of_a_source_is_read_as_it_publishes() -> anyhow::Result<()> {
         node.manager.offered("room", "media").await?,
         ["480p"],
         "the first request for the qualities gets the rungs the source needs"
+    );
+    watcher.abort();
+    Ok(())
+}
+
+/// The hub's word that a source of the room is published on this node.
+fn source_published(
+    events: &tokio::sync::broadcast::Sender<synctv_xiu::streamhub::define::BroadcastEvent>,
+    room: &str,
+    media: &str,
+) {
+    use synctv_xiu::streamhub::define::{BroadcastEvent, PublishType};
+
+    events
+        .send(BroadcastEvent::Publish {
+            identifier: synctv_xiu::streamhub::stream::StreamIdentifier::Rtmp {
+                app_name: room.to_string(),
+                stream_name: media.to_string(),
+            },
+            pub_type: PublishType::RtmpPush,
+            generation_id: Uuid::new(),
+        })
+        .expect("send publish");
+}
+
+/// Waits until no rung of the presets is registered for a source.
+async fn wait_until_no_rung_is_live(
+    node: &OwnerNode,
+    room: &str,
+    media: &str,
+) -> anyhow::Result<()> {
+    let presets: Vec<String> = node
+        .manager
+        .inner
+        .config
+        .presets
+        .iter()
+        .map(|preset| preset.name.clone())
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut any_live = false;
+        for rung in &presets {
+            any_live |= node.rung_is_live(room, media, rung).await;
+        }
+        if !any_live {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("the leftover qualities of {room}/{media} stay registered");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Only the owner of a source runs its qualities. An owner that goes away
+/// without unregistering leaves its qualities registered until their lease
+/// expires, which can be a heartbeat later than the source's: the next owner
+/// takes them back as the source is published to it, and a pick starts the
+/// quality there instead of failing on the leftover.
+#[tokio::test]
+async fn an_owner_takes_back_the_qualities_an_earlier_owner_left() -> anyhow::Result<()> {
+    use crate::relay::registry_trait::StreamRegistryTrait as _;
+    use synctv_xiu::streamhub::define::BroadcastEvent;
+
+    let mut node = OwnerNode::new(1, &[("480p", 480), ("360p", 360)]);
+    let (events, events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
+
+    // The earlier owner's leftovers: one under its own node name, one under
+    // this node's name from an earlier process of this node.
+    for (rung, registered_by) in [("480p", "node-that-went-away"), ("360p", "node")] {
+        assert!(
+            node.registry
+                .try_activate_generation(
+                    "room",
+                    &rung_stream_name("media", rung),
+                    registered_by,
+                    "7",
+                    "127.0.0.1:1936",
+                    &Uuid::new().to_string(),
+                )
+                .await?,
+            "the leftover quality takes its stream key"
+        );
+    }
+    node.publish("room", "media", (1280, 720)).await?;
+    source_published(&events, "room", "media");
+    wait_until_no_rung_is_live(&node, "room", "media").await?;
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["480p", "360p"],
+        "every quality is offered and none is live"
+    );
+
+    // The next viewer's pick starts the quality on its new owner, and a
+    // further word of the source being published leaves it alone.
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+    wait_until_live(&node, "room", "media", "480p").await?;
+    source_published(&events, "room", "media");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        node.rung_is_live("room", "media", "480p").await,
+        "a quality this node runs is no leftover"
+    );
+    watcher.abort();
+    Ok(())
+}
+
+/// A node that relays a source of another node publishes it into its own hub
+/// as well: the qualities of the owner are left alone there.
+#[tokio::test]
+async fn a_node_that_relays_a_source_leaves_its_qualities_alone() -> anyhow::Result<()> {
+    use crate::relay::registry_trait::StreamRegistryTrait as _;
+    use synctv_xiu::streamhub::define::BroadcastEvent;
+
+    let node = OwnerNode::new(1, &[("480p", 480)]);
+    let (events, events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
+
+    // The source is the other node's, and so is its live quality.
+    for media in ["media", &rung_stream_name("media", "480p")] {
+        assert!(
+            node.registry
+                .try_activate_generation(
+                    "room",
+                    media,
+                    "other-node",
+                    "7",
+                    "127.0.0.1:1936",
+                    &Uuid::new().to_string(),
+                )
+                .await?,
+            "the source and its live quality are the other node's"
+        );
+    }
+
+    source_published(&events, "room", "media");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        node.rung_is_live("room", "media", "480p").await,
+        "the relay takes no quality back from the owner of the stream"
     );
     watcher.abort();
     Ok(())
@@ -1829,5 +2017,365 @@ async fn a_rung_the_source_does_not_need_fails_at_once() -> anyhow::Result<()> {
     );
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(!node.rung_is_live("room", "media", "720p").await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_capacity_verdict_from_before_the_pick_does_not_refuse_it() -> anyhow::Result<()> {
+    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+    node.publish("room", "media", (1920, 1080)).await?;
+    // What a busy moment earlier in the process left behind: every worker was
+    // at capacity then, and nothing has started or ended since.
+    *node
+        .manager
+        .inner
+        .capacity_saturated
+        .lock()
+        .expect("transcode capacity poisoned") =
+        std::time::Instant::now().checked_sub(Duration::from_secs(5));
+
+    // The worker has a free slot, and only a placement that weighs this
+    // viewer's demand can say otherwise.
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+    wait_until_live(&node, "room", "media", "480p").await?;
+    assert!(
+        node.manager
+            .inner
+            .capacity_saturated
+            .lock()
+            .expect("transcode capacity poisoned")
+            .is_none(),
+        "the job that started clears the verdict"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_ending_with_its_stream_clears_the_capacity_verdict() -> anyhow::Result<()> {
+    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+    node.publish("room", "media", (1920, 1080)).await?;
+    node.publish("room", "other", (1920, 1080)).await?;
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+    wait_until_live(&node, "room", "media", "480p").await?;
+    // A viewer of the other stream found every worker busy while this one ran.
+    let Err(busy) = node
+        .manager
+        .ensure_rung_stream("room", "other", "480p")
+        .await
+    else {
+        anyhow::bail!("the single slot was taken");
+    };
+    assert!(
+        busy.to_string().contains("every transcode worker is busy"),
+        "{busy}"
+    );
+    assert!(node.manager.inner.capacity_saturated());
+
+    // The stream ends with the verdict standing: the bookkeeping of its rungs
+    // goes at once, the job follows, and the slot it held is free again.
+    node.manager.note_source_ended("room", "media");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while node
+        .manager
+        .inner
+        .capacity_saturated
+        .lock()
+        .expect("transcode capacity poisoned")
+        .is_some()
+    {
+        if Instant::now() >= deadline {
+            anyhow::bail!("the verdict outlived the job that caused it");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _next = node
+        .manager
+        .ensure_rung_stream("room", "other", "480p")
+        .await?;
+    wait_until_live(&node, "room", "other", "480p").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pick_of_a_rung_of_a_stream_that_is_not_live_says_so() -> anyhow::Result<()> {
+    let node = OwnerNode::new(1, &[("480p", 480)]);
+    let started = Instant::now();
+    let Err(error) = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await
+    else {
+        anyhow::bail!("no rung of a stream that is not live");
+    };
+    // The error of the stream itself, which clients know as "not available".
+    assert!(matches!(error, StreamError::NoPublisher(_)), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    Ok(())
+}
+
+#[test]
+fn a_waiter_is_refused_at_once_when_its_stream_ends() {
+    let manager = lifecycle_test_manager();
+    let key = ("room".to_owned(), "media".to_owned());
+    let _waiter = manager.attach_rung_viewer(&key.0, &key.1, "480p");
+    let presets = [preset("480p", 480)];
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    assert!(
+        manager
+            .inner
+            .waiting_refusal(&key, "480p", &presets, deadline)
+            .is_none(),
+        "nothing is known against the rung while its stream is live"
+    );
+
+    manager.inner.clear_source(&key.0, &key.1);
+    assert!(
+        matches!(
+            manager
+                .inner
+                .waiting_refusal(&key, "480p", &presets, deadline),
+            Some(StreamError::NoPublisher(_))
+        ),
+        "a waiter learns at once that its stream ended"
+    );
+}
+
+#[test]
+fn a_failed_rung_is_kept_through_its_cooldown_and_dropped_after_it() {
+    let key = ("room".to_owned(), "media".to_owned());
+    let mut state = HashMap::new();
+    state
+        .entry(key.clone())
+        .or_insert_with(SourceState::default)
+        .rungs
+        .insert(
+            "480p".to_string(),
+            RungState {
+                last_failure: Some(std::time::Instant::now()),
+                ..RungState::default()
+            },
+        );
+
+    // The last viewer left: a rung that failed lately stays out of the
+    // qualities for as long as it cools down.
+    super::prune_source(&mut state, &key);
+    assert!(
+        state
+            .get(&key)
+            .and_then(|source| source.rungs.get("480p"))
+            .is_some_and(|rung| rung.last_failure.is_some())
+    );
+
+    let source = state.get_mut(&key).expect("the source is kept");
+    source
+        .rungs
+        .get_mut("480p")
+        .expect("the failed rung is kept")
+        .last_failure = Some(
+        std::time::Instant::now()
+            .checked_sub(super::RUNG_FAILURE_COOLDOWN + Duration::from_secs(1))
+            .expect("the clock reads from before the cooldown"),
+    );
+    source.metadata_checked = true;
+    super::prune_source(&mut state, &key);
+    assert!(
+        state
+            .get(&key)
+            .is_none_or(|source| !source.rungs.contains_key("480p")),
+        "nothing is left to remember once the cooldown is over"
+    );
+}
+
+#[test]
+fn a_source_without_video_offers_no_quality() {
+    let presets = [preset("720p", 720), preset("480p", 480)];
+    let key = ("room".to_owned(), "media".to_owned());
+    let audio_only = || {
+        let mut source = SourceState {
+            source_has_no_video: true,
+            ..SourceState::default()
+        };
+        source
+            .rungs
+            .insert("480p".to_string(), waiting(RungState::default(), 2));
+        source
+    };
+    assert!(
+        super::eligible_presets_for(&presets, Some(&audio_only())).is_empty(),
+        "a rung has nothing to transcode"
+    );
+    assert!(
+        pick_most_demanded(
+            &HashMap::from([(key.clone(), audio_only())]),
+            &presets,
+            Instant::now()
+        )
+        .is_none(),
+        "however many viewers wait for it"
+    );
+
+    // The pick of one is refused with the reason.
+    let manager = lifecycle_test_manager();
+    manager
+        .inner
+        .state
+        .lock()
+        .expect("transcode state poisoned")
+        .insert(key.clone(), audio_only());
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let refusal = manager
+        .inner
+        .waiting_refusal(&key, "480p", &presets, deadline)
+        .expect("the pick is refused");
+    assert!(
+        refusal.to_string().contains("the source has no video"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn metadata_states_no_video_only_when_the_codec_id_is_zero() {
+    let body = |video_codec: Option<f64>| {
+        let mut properties = IndexMap::new();
+        properties.insert("audiocodecid".to_string(), Amf0ValueType::Number(10.0));
+        if let Some(video_codec) = video_codec {
+            properties.insert(
+                "videocodecid".to_string(),
+                Amf0ValueType::Number(video_codec),
+            );
+        }
+        let mut writer = Amf0Writer::new();
+        writer
+            .write_string(&"onMetaData".to_string())
+            .expect("AMF0 string writes into an in-memory buffer");
+        writer
+            .write_eacm_array(&properties)
+            .expect("AMF0 array writes into an in-memory buffer");
+        writer.extract_current_bytes()
+    };
+    assert!(super::source_metadata_states_no_video(&body(Some(0.0))));
+    assert!(!super::source_metadata_states_no_video(&body(Some(7.0))));
+    assert!(!super::source_metadata_states_no_video(&body(None)));
+    assert!(!super::source_metadata_states_no_video(b"not amf at all"));
+}
+
+/// Waits until the state of a source of the node records something.
+async fn wait_for_source(
+    node: &OwnerNode,
+    room: &str,
+    media: &str,
+    what: impl Fn(&SourceState) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        {
+            let state = node
+                .manager
+                .inner
+                .state
+                .lock()
+                .expect("transcode state poisoned");
+            if state
+                .get(&(room.to_string(), media.to_string()))
+                .is_some_and(&what)
+            {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_source_without_video_offers_no_quality_once_it_publishes() -> anyhow::Result<()> {
+    use synctv_xiu::streamhub::define::{BroadcastEvent, PublishType};
+
+    let mut node = OwnerNode::new(1, &[("720p", 720), ("480p", 480)]);
+    let (events, events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
+
+    // Encoders state a stream without video by sending audio frames only.
+    node.publish_audio_only("room", "media").await?;
+    events
+        .send(BroadcastEvent::Publish {
+            identifier: synctv_xiu::streamhub::stream::StreamIdentifier::Rtmp {
+                app_name: "room".to_string(),
+                stream_name: "media".to_string(),
+            },
+            pub_type: PublishType::RtmpPush,
+            generation_id: Uuid::new(),
+        })
+        .expect("send publish");
+    let learned =
+        wait_for_source(&node, "room", "media", |source| source.source_has_no_video).await;
+    assert!(
+        learned,
+        "the source is known to carry no video once it publishes"
+    );
+    assert!(
+        node.manager.offered("room", "media").await?.is_empty(),
+        "there is no quality to offer"
+    );
+
+    let started = Instant::now();
+    let Err(error) = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await
+    else {
+        anyhow::bail!("no rung of a source without video");
+    };
+    assert!(
+        error.to_string().contains("the source has no video"),
+        "{error}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!node.rung_is_live("room", "media", "480p").await);
+    watcher.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_source_that_ends_while_its_shape_is_read_decides_nothing() -> anyhow::Result<()> {
+    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+    // Audio frames only: had it stayed, it would have been read as a source
+    // without video.
+    node.publish_audio_only("room", "media").await?;
+    let manager = std::sync::Arc::clone(&node.manager);
+    let started = Instant::now();
+    let read = tokio::spawn(async move {
+        manager.learn_source_metadata("room", "media", true).await;
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The publisher goes before the read is over.
+    node.sources.clear();
+    tokio::time::timeout(super::SOURCE_VIDEO_WAIT, read)
+        .await
+        .map_err(|_| anyhow::anyhow!("the read ends with the stream"))??;
+    assert!(
+        started.elapsed() < super::SOURCE_VIDEO_WAIT,
+        "the read does not wait out its window for a stream that ended"
+    );
+    let state = node
+        .manager
+        .inner
+        .state
+        .lock()
+        .expect("transcode state poisoned");
+    assert!(
+        state
+            .get(&("room".to_string(), "media".to_string()))
+            .is_none_or(|source| !source.source_has_no_video),
+        "a stream that ended says nothing about the source"
+    );
     Ok(())
 }

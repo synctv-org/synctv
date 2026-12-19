@@ -602,7 +602,8 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
 #[ignore = "Requires Docker (testcontainers) and a host ffmpeg binary"]
 async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()> {
     use crate::livestream::transcode::{
-        FfmpegWorkerConfig, TranscodeConfig, TranscodePreset, WorkerConfig, WorkerEngine,
+        FfmpegWorkerConfig, RUNG_IDLE_GRACE, TranscodeConfig, TranscodePreset, WorkerConfig,
+        WorkerEngine,
     };
 
     /// Best-first ladder: `720p` only re-encodes the 720p source at its own
@@ -611,6 +612,47 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     const DEMANDED_RUNG: &str = "360p";
     const POINTLESS_RUNG: &str = "720p";
     const LADDER_WAIT: Duration = Duration::from_secs(25);
+
+    /// A real, decodable 720p source published over RTMP to `address`.
+    fn source_publisher(address: &str) -> tokio::process::Command {
+        let publish_url = format!("rtmp://{address}/{ROOM}/{RUNG_SOURCE_MEDIA}");
+        let mut command = tokio::process::Command::new("ffmpeg");
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-re",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1280x720:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-g",
+                "48",
+                "-profile:v",
+                "baseline",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-f",
+                "flv",
+                &publish_url,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        command
+    }
 
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
 
@@ -726,41 +768,7 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     });
 
     // A real, decodable 720p source published to the owning node.
-    let mut publisher = tokio::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-re",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=1280x720:rate=24",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=44100",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-g",
-            "48",
-            "-profile:v",
-            "baseline",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            "-f",
-            "flv",
-            &format!("rtmp://{rtmp_address_a}/{ROOM}/{RUNG_SOURCE_MEDIA}"),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut publisher = source_publisher(&rtmp_address_a.to_string()).spawn()?;
     let source_info = wait_for_publisher(&node_b.infrastructure, RUNG_SOURCE_MEDIA).await?;
     assert_eq!(source_info.node_id, "node-a");
     let ladder_of_b = node_b
@@ -964,9 +972,40 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     .await?;
     assert_mpeg_ts(&segment);
 
-    // Ending the source tears the rung down everywhere it is visible.
+    // The viewer on node-b leaves. Its node ends its relay pull of the rung
+    // with it, so the owner counts the rung as watched by nobody from that
+    // moment: the rung stops once its idle grace is over, instead of staying
+    // with the slot while the relay pull lingers, and the single slot then
+    // goes to the quality the next viewer picks.
     drop(remote_guards);
     drop(remote_flv);
+    let unwatched_at = Instant::now();
+    wait_for_registry_absent(
+        &node_b.infrastructure,
+        &demanded_media_id,
+        RUNG_IDLE_GRACE + Duration::from_secs(15),
+    )
+    .await?;
+    assert!(
+        unwatched_at.elapsed() >= RUNG_IDLE_GRACE,
+        "a rung somebody watched keeps its slot for its idle grace"
+    );
+    let (mut next_flv, next_guards) = tokio::time::timeout(
+        LADDER_WAIT,
+        FlvStreamingApi::create_session_with_pull(
+            &node_b.infrastructure,
+            ROOM,
+            &warmed_media_id,
+            None,
+        ),
+    )
+    .await
+    .context("the slot of the quality nobody watches goes to the next viewer")??;
+    expect_flv_av(&mut next_flv).await?;
+
+    // Ending the source tears the rung down everywhere it is visible.
+    drop(next_guards);
+    drop(next_flv);
     let _ = publisher.start_kill();
     let _ = publisher.wait().await;
     wait_for_registry_absent(
@@ -982,12 +1021,66 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     )
     .await?;
 
-    assert!(node_b.shutdown_graceful(3).await);
+    assert!(node_a.shutdown_graceful(3).await);
     relay_cancel.cancel();
     tokio::time::timeout(Duration::from_secs(3), relay_task)
         .await
         .context("relay server did not shut down")???;
-    assert!(node_a.shutdown_graceful(3).await);
+
+    // The owner went away leaving a quality registered. The node the stream
+    // is published to next takes the quality over: it is no longer the
+    // vanished owner's, and a pick starts it on the new owner.
+    let leftover = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+    assert!(
+        node_b
+            .infrastructure
+            .registry
+            .try_activate_generation(
+                ROOM,
+                &warmed_media_id,
+                "node-a",
+                "7",
+                &relay_address.to_string(),
+                &leftover,
+            )
+            .await?,
+        "the leftover quality takes its stream key"
+    );
+    let mut moved_publisher = source_publisher(&rtmp_address_b.to_string()).spawn()?;
+    let moved_info = wait_for_publisher(&node_b.infrastructure, RUNG_SOURCE_MEDIA).await?;
+    assert_eq!(moved_info.node_id, "node-b");
+    wait_for_registry_absent(
+        &node_b.infrastructure,
+        &warmed_media_id,
+        Duration::from_secs(10),
+    )
+    .await?;
+    let (mut moved_flv, moved_guards) = tokio::time::timeout(
+        LADDER_WAIT,
+        FlvStreamingApi::create_session_with_pull(
+            &node_b.infrastructure,
+            ROOM,
+            &warmed_media_id,
+            None,
+        ),
+    )
+    .await
+    .context("a pick starts the quality its earlier owner left")??;
+    expect_flv_av(&mut moved_flv).await?;
+    let moved_rung = node_b
+        .infrastructure
+        .registry
+        .get_active_generation(ROOM, &warmed_media_id)
+        .await?
+        .context("the quality is live on its new owner")?;
+    assert_eq!(moved_rung.node_id, "node-b");
+    assert_ne!(moved_rung.generation_id, leftover);
+
+    drop(moved_guards);
+    drop(moved_flv);
+    let _ = moved_publisher.start_kill();
+    let _ = moved_publisher.wait().await;
+    assert!(node_b.shutdown_graceful(3).await);
     Ok(())
 }
 

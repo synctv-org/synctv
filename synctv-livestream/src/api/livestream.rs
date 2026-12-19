@@ -750,9 +750,21 @@ impl LiveStreamingInfrastructure {
                 .get_or_create_pull_stream(room_id, media_id)
                 .await
                 .context("Failed to create pull stream")?;
-            let guard = StreamSubscriberGuard::new(move || {
-                stream.lifecycle().decrement_subscriber_count();
-            });
+            // The owner counts the relay pull of a rung as a viewer of it for
+            // as long as the pull exists: it ends with the last session that
+            // plays the rung here.
+            let guard = if self.route_stream_key(media_id).rung.is_some() {
+                let manager = Arc::clone(&self.pull_manager);
+                let room_id = room_id.to_string();
+                let media_id = media_id.to_string();
+                StreamSubscriberGuard::new(move || {
+                    manager.release_rung_session(&room_id, &media_id, &stream);
+                })
+            } else {
+                StreamSubscriberGuard::new(move || {
+                    stream.lifecycle().decrement_subscriber_count();
+                })
+            };
             return Ok(guard);
         }
 

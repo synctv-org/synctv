@@ -304,6 +304,51 @@ impl PullStreamManager {
 
         Ok(pull_stream)
     }
+
+    /// Ends one session's share of the relay pull of a transcode rung.
+    ///
+    /// The node that owns a rung counts a relay pull of it as one viewer for
+    /// as long as the pull exists. A pull of a rung therefore ends with its
+    /// last local session instead of staying warm for a next viewer, and the
+    /// rung stops on its owner once nobody watches it, as it does for local
+    /// viewers. A viewer who comes later pulls the rung again.
+    pub(crate) fn release_rung_session(
+        &self,
+        room_id: &str,
+        media_id: &str,
+        stream: &Arc<PullStream>,
+    ) {
+        let lifecycle = stream.lifecycle();
+        lifecycle.decrement_subscriber_count();
+        if lifecycle.subscriber_count() != 0 || !lifecycle.try_claim_for_cleanup() {
+            return;
+        }
+        // The claim made the pull unhealthy: a session that arrives now
+        // creates a new pull instead of joining this one.
+        let streams = Arc::clone(&self.pool.streams);
+        let stream_key = format!("{room_id}:{media_id}");
+        let room_id = room_id.to_string();
+        let media_id = media_id.to_string();
+        let stream = Arc::clone(stream);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // The idle cleanup of the pool stops a claimed pull.
+            return;
+        };
+        runtime.spawn(async move {
+            if streams
+                .remove_if(&stream_key, |_, current| Arc::ptr_eq(current, &stream))
+                .is_some()
+                && let Err(error) = stream.stop().await
+            {
+                warn!(
+                    room_id,
+                    media_id,
+                    %error,
+                    "Failed to stop the relay pull of a quality nobody watches"
+                );
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -376,6 +421,68 @@ mod tests {
         assert!(result.is_none());
         // Subscriber count should still be 1 (not 2)
         assert_eq!(pull_stream.lifecycle().subscriber_count(), 1);
+    }
+
+    /// The owner of a rung counts a relay pull of it as a viewer for as long
+    /// as the pull exists, so the pull ends with the last session that used it.
+    #[tokio::test]
+    async fn a_relay_pull_of_a_rung_ends_with_its_last_session() {
+        use std::sync::atomic::Ordering;
+
+        const KEY: &str = "room-123:media-456";
+        let registry = Arc::new(TestStreamRegistry::new()) as Arc<dyn StreamRegistryTrait>;
+        let (stream_hub_event_sender, _hub_events) = tokio::sync::mpsc::channel(64);
+        let manager = PullStreamManager::with_timeouts(
+            Arc::clone(&registry),
+            stream_hub_event_sender,
+            60,
+            300,
+        );
+        let stream = Arc::new(make_pull_stream(
+            registry,
+            manager.stream_hub_event_sender.clone(),
+        ));
+        stream.lifecycle().set_running();
+        manager
+            .pool
+            .streams
+            .insert(KEY.to_string(), Arc::clone(&stream));
+        stream.lifecycle().increment_subscriber_count();
+        stream.lifecycle().increment_subscriber_count();
+
+        // Two sessions share the pull; the first to leave keeps it for the other.
+        manager.release_rung_session("room-123", "media-456", &stream);
+        assert_eq!(stream.lifecycle().subscriber_count(), 1);
+        assert!(
+            stream
+                .lifecycle()
+                .is_running_clone()
+                .load(Ordering::Acquire)
+        );
+        assert!(manager.pool.get_existing(KEY).await.is_some());
+        assert_eq!(stream.lifecycle().subscriber_count(), 2);
+
+        // The last session to leave ends the pull, and a session that arrives
+        // afterwards creates a new one instead of joining it.
+        manager.release_rung_session("room-123", "media-456", &stream);
+        manager.release_rung_session("room-123", "media-456", &stream);
+        assert!(
+            !stream
+                .lifecycle()
+                .is_running_clone()
+                .load(Ordering::Acquire)
+        );
+        assert!(manager.pool.get_existing(KEY).await.is_none());
+        assert_eq!(stream.lifecycle().subscriber_count(), 0);
+        let mut stopped = false;
+        for _ in 0..100 {
+            if manager.pool.streams.get(KEY).is_none() {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(stopped, "the pull leaves the pool once nobody uses it");
     }
 
     #[tokio::test]

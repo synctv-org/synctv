@@ -59,6 +59,10 @@ struct RegistryAuth {
     registry: Arc<dyn StreamRegistryTrait>,
     node_id: String,
     cluster_address: String,
+    /// What the cluster says about its nodes, as a node of a cluster has it:
+    /// a publisher that finds its stream registered by a node the cluster
+    /// reports gone takes the stream over.
+    verdicts: Option<Arc<dyn crate::relay::NodeVerdicts>>,
 }
 
 #[async_trait]
@@ -77,7 +81,7 @@ impl AuthCallback for RegistryAuth {
         if stream_name != MEDIA && stream_name != RUNG_SOURCE_MEDIA {
             return Err(anyhow::anyhow!("unexpected RTMP stream").into());
         }
-        let registered = self
+        let mut registered = self
             .registry
             .try_activate_generation(
                 app_name,
@@ -88,6 +92,30 @@ impl AuthCallback for RegistryAuth {
                 &generation_id.to_string(),
             )
             .await?;
+        // A node that went away leaves its registration behind until its
+        // lease expires, minutes later. When the cluster reports that node
+        // gone, its registration gives way to this attempt.
+        if !registered && let Some(verdicts) = &self.verdicts {
+            registered = crate::relay::release_stream_of_gone_node(
+                self.registry.as_ref(),
+                verdicts.as_ref(),
+                &self.node_id,
+                app_name,
+                stream_name,
+            )
+            .await?
+                && self
+                    .registry
+                    .try_activate_generation(
+                        app_name,
+                        stream_name,
+                        &self.node_id,
+                        "cluster-user",
+                        &self.cluster_address,
+                        &generation_id.to_string(),
+                    )
+                    .await?;
+        }
         if !registered {
             return Err(anyhow::anyhow!("publisher key is already registered").into());
         }
@@ -376,6 +404,7 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
         registry: Arc::clone(&registry_a),
         node_id: "node-a".to_string(),
         cluster_address: relay_address.to_string(),
+        verdicts: None,
     });
     let mut node_a = LivestreamServer::new(
         config("node-a", rtmp_address_a, relay_address),
@@ -389,6 +418,7 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
         registry: Arc::clone(&registry_b),
         node_id: "node-b".to_string(),
         cluster_address: rtmp_address_b.to_string(),
+        verdicts: None,
     });
     let mut node_b = LivestreamServer::new(
         config("node-b", rtmp_address_b, rtmp_address_b),
@@ -559,6 +589,19 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
     assert!(replacement_playlist.contains(&replacement_info.generation_id));
     assert!(!replacement_playlist.contains(&publisher_info.generation_id));
 
+    // A player that holds the playlists of the first generation follows the
+    // stream: the playlist it is served names the replacement's generation.
+    assert_eq!(
+        HlsStreamingApi::source_generation_of(
+            &node_b.infrastructure,
+            ROOM,
+            MEDIA,
+            &publisher_info.generation_id
+        )
+        .await?,
+        replacement_info.generation_id
+    );
+
     let old_uncached_segment = HlsStreamingApi::get_segment(
         &node_b.infrastructure,
         ROOM,
@@ -728,6 +771,7 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
         registry: Arc::clone(&registry_a),
         node_id: "node-a".to_string(),
         cluster_address: relay_address.to_string(),
+        verdicts: None,
     });
     let mut config_a = config("node-a", rtmp_address_a, relay_address);
     config_a.transcode = transcode.clone();
@@ -740,6 +784,7 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
         registry: Arc::clone(&registry_b),
         node_id: "node-b".to_string(),
         cluster_address: rtmp_address_b.to_string(),
+        verdicts: None,
     });
     let mut config_b = config("node-b", rtmp_address_b, rtmp_address_b);
     config_b.transcode = transcode;
@@ -1152,6 +1197,7 @@ async fn exercise_shared_storage_cluster(
         registry: Arc::clone(&registry_a),
         node_id: "node-a".to_string(),
         cluster_address: relay_address_a.to_string(),
+        verdicts: None,
     });
     let mut config_a = config("node-a", rtmp_address_a, relay_address_a);
     storage_config.apply(&mut config_a);
@@ -1427,6 +1473,7 @@ impl Cluster {
             registry: Arc::clone(&registry_a),
             node_id: "node-a".to_string(),
             cluster_address: relay_address_a.to_string(),
+            verdicts: None,
         }))
         .with_rtmp_listener(rtmp_listener_a);
         let control_a = server_a.publisher_control_handle();
@@ -1440,6 +1487,7 @@ impl Cluster {
             registry: Arc::clone(&registry_b),
             node_id: "node-b".to_string(),
             cluster_address: relay_address_b.to_string(),
+            verdicts: None,
         }))
         .with_rtmp_listener(rtmp_listener_b);
         let control_b = server_b.publisher_control_handle();
@@ -1819,4 +1867,420 @@ async fn whep_start_on(
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// What a test's cluster says about its nodes, found as the health monitor
+/// finds it: by asking the node over the network. A node is gone once the
+/// process serving it stops answering, whether it closed its connections or
+/// went on holding them without a word.
+struct ProbingVerdicts {
+    address: std::net::SocketAddr,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl ProbingVerdicts {
+    fn probes(&self) -> usize {
+        self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl crate::relay::NodeVerdicts for ProbingVerdicts {
+    /// What the last round of probes found: the node answering.
+    async fn verdict_on(&self, _node_id: &str) -> Option<crate::relay::NodeVerdict> {
+        Some(crate::relay::NodeVerdict::Healthy)
+    }
+
+    async fn verdict_on_now(&self, _node_id: &str) -> Option<crate::relay::NodeVerdict> {
+        self.probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(if answers_rtmp_handshake(self.address).await {
+            crate::relay::NodeVerdict::Healthy
+        } else {
+            crate::relay::NodeVerdict::Unhealthy
+        })
+    }
+
+    fn are_current(&self) -> bool {
+        true
+    }
+}
+
+/// Whether the process serving `address` answers, which takes the first step
+/// of an RTMP handshake.
+async fn answers_rtmp_handshake(address: std::net::SocketAddr) -> bool {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const WAIT: Duration = Duration::from_millis(500);
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(WAIT, tokio::net::TcpStream::connect(address)).await
+    else {
+        return false;
+    };
+    // The version byte and the 1536 bytes of the first handshake message.
+    let mut hello = vec![0_u8; 1 + 1_536];
+    hello[0] = 3;
+    let answered = async {
+        stream.write_all(&hello).await?;
+        let mut version = [0_u8; 1];
+        stream.read_exact(&mut version).await
+    };
+    tokio::time::timeout(WAIT, answered)
+        .await
+        .is_ok_and(|answered| answered.is_ok())
+}
+
+/// A node on a runtime of its own thread, so that a test can have it go away
+/// the way a replica does: at once, or without a word.
+struct NodeOnItsOwnThread {
+    rtmp_address: std::net::SocketAddr,
+    _control: crate::PublisherControlHandle,
+    command: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    answer_again: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl NodeOnItsOwnThread {
+    /// Serves the node on the listeners given, from a registry it connects
+    /// to itself.
+    async fn start(
+        node_id: &'static str,
+        redis: redis::Client,
+        key_prefix: String,
+        rtmp_listener: TcpListener,
+        relay_listener: TcpListener,
+    ) -> Result<Self> {
+        let rtmp_address = rtmp_listener.local_addr()?;
+        let relay_address = relay_listener.local_addr()?;
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let (command, mut commands) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (answer_again, answered) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("cluster-test-node".to_string())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                let served = runtime.block_on(async {
+                    let registry =
+                        shared_registry(redis.get_connection_manager().await?, &key_prefix);
+                    let server = LivestreamServer::new(
+                        config(node_id, rtmp_address, relay_address),
+                        Arc::clone(&registry),
+                        Arc::new(StreamTracker::new()),
+                    )
+                    .with_auth(Arc::new(RegistryAuth {
+                        registry,
+                        node_id: node_id.to_string(),
+                        cluster_address: relay_address.to_string(),
+                        verdicts: None,
+                    }))
+                    .with_rtmp_listener(rtmp_listener);
+                    let control = server.publisher_control_handle();
+                    let node = server.start()?;
+                    let relay_cancel = CancellationToken::new();
+                    let _relay = serve_relay(&node, node_id, relay_listener, relay_cancel);
+                    let _ = ready.send(control);
+                    // Each word tells the node to hold its connections and
+                    // answer nothing, as a replica does whose machine stops;
+                    // the next word on the other line lets it answer again.
+                    while commands.recv().await.is_some() {
+                        let _ = answered.recv();
+                    }
+                    Ok(())
+                });
+                // Every task of the node ends here, as a process's do when it
+                // dies: what it held is left as it is, connections included.
+                drop(runtime);
+                served
+            })?;
+        let control = started.await.context("the node did not start")?;
+        wait_for_node_start(&control).await?;
+        Ok(Self {
+            rtmp_address,
+            _control: control,
+            command: Some(command),
+            answer_again: Some(answer_again),
+            thread: Some(thread),
+        })
+    }
+
+    /// The node goes on holding its connections and answers nothing.
+    fn fall_silent(&self) -> Result<()> {
+        self.command
+            .as_ref()
+            .context("the node is gone")?
+            .send(())
+            .context("the node is gone")?;
+        Ok(())
+    }
+
+    /// A node that fell silent answers again.
+    fn answer_again(&self) {
+        if let Some(answer_again) = &self.answer_again {
+            let _ = answer_again.send(());
+        }
+    }
+
+    /// The node ends without unregistering anything, as a crash or a kill
+    /// leaves it.
+    fn crash(&mut self) {
+        self.answer_again();
+        self.command.take();
+    }
+
+    /// Ends the node, and waits for it to be gone.
+    async fn finish(mut self) -> Result<()> {
+        self.crash();
+        let thread = self.thread.take().context("the node is gone")?;
+        tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .context("the thread of the node ended")?
+            .map_err(|_| anyhow::anyhow!("the node panicked"))?
+    }
+}
+
+/// Two nodes of one cluster. One is on its own thread, so that it can go
+/// away; the other is on the runtime of the test and holds what the cluster
+/// says about the nodes, so that it lets go of what it relays from the first
+/// once that node goes away.
+struct ClusterWithAnAwayNode {
+    _redis: synctv_core_testing::RedisContainer,
+    node_a: NodeOnItsOwnThread,
+    verdicts: Arc<ProbingVerdicts>,
+    node_b: crate::LivestreamHandle,
+    rtmp_address_b: std::net::SocketAddr,
+    relay_cancel: CancellationToken,
+    relay_task: tokio::task::JoinHandle<()>,
+}
+
+impl ClusterWithAnAwayNode {
+    async fn start(label: &str) -> Result<Self> {
+        let (redis, client, manager) =
+            synctv_core_testing::start_redis_client_manager_with_label(label).await;
+        let prefix = synctv_core_testing::test_redis_key_prefix(label);
+        let registry_b = shared_registry(manager, &prefix);
+        let node_a = NodeOnItsOwnThread::start(
+            "node-a",
+            client,
+            prefix,
+            TcpListener::bind("127.0.0.1:0").await?,
+            TcpListener::bind("127.0.0.1:0").await?,
+        )
+        .await?;
+        let verdicts = Arc::new(ProbingVerdicts {
+            address: node_a.rtmp_address,
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let rtmp_listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let relay_listener_b = TcpListener::bind("127.0.0.1:0").await?;
+        let rtmp_address_b = rtmp_listener_b.local_addr()?;
+        let relay_address_b = relay_listener_b.local_addr()?;
+        let server_b = LivestreamServer::new(
+            config("node-b", rtmp_address_b, relay_address_b),
+            Arc::clone(&registry_b),
+            Arc::new(StreamTracker::new()),
+        )
+        .with_auth(Arc::new(RegistryAuth {
+            registry: registry_b,
+            node_id: "node-b".to_string(),
+            cluster_address: relay_address_b.to_string(),
+            verdicts: Some(Arc::clone(&verdicts) as Arc<dyn crate::relay::NodeVerdicts>),
+        }))
+        .with_node_verdicts(Arc::clone(&verdicts) as Arc<dyn crate::relay::NodeVerdicts>)
+        .with_rtmp_listener(rtmp_listener_b);
+        let control_b = server_b.publisher_control_handle();
+        let node_b = server_b.start()?;
+        wait_for_node_start(&control_b).await?;
+        let relay_cancel = CancellationToken::new();
+        let relay_task = serve_relay(&node_b, "node-b", relay_listener_b, relay_cancel.clone());
+        Ok(Self {
+            _redis: redis,
+            node_a,
+            verdicts,
+            node_b,
+            rtmp_address_b,
+            relay_cancel,
+            relay_task,
+        })
+    }
+
+    async fn stop(self) -> Result<()> {
+        let Self {
+            _redis,
+            node_a,
+            mut node_b,
+            relay_cancel,
+            relay_task,
+            ..
+        } = self;
+        assert!(node_b.shutdown_graceful(3).await);
+        relay_cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(3), relay_task)
+            .await
+            .context("relay server did not shut down")??;
+        node_a.finish().await
+    }
+}
+
+/// How long the session of a viewer took to end, counted from the moment
+/// the test asks.
+async fn until_the_session_ends(
+    flv: &mut mpsc::Receiver<std::result::Result<Bytes, std::io::Error>>,
+    within: Duration,
+) -> Result<Duration> {
+    let asked = Instant::now();
+    let deadline = asked + within;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, flv.recv()).await {
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_)) | None) => return Ok(asked.elapsed()),
+            Err(_) => anyhow::bail!("the session of the viewer went on for {within:?}"),
+        }
+    }
+}
+
+/// A viewer on a node watching a stream through a relay of the node that
+/// serves it is let go as soon as that node goes away without unregistering
+/// its stream, as a crash or a kill leaves it: its session ends at once. An
+/// encoder that reconnects to the viewer's node is admitted at once, and a
+/// player that holds the playlists of the earlier generation is served the
+/// stream as it is registered then. Requires Docker (testcontainers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn a_node_that_goes_away_takes_no_viewer_with_it() -> Result<()> {
+    let mut cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-away").await?;
+    let mut publisher = RtmpPublisher::connect(cluster.node_a.rtmp_address, ROOM, MEDIA).await?;
+    let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(first.node_id, "node-a");
+    publisher.send_video(0, true).await?;
+    publisher.send_audio(0).await?;
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        None,
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+
+    cluster.node_a.crash();
+    let let_go_after = until_the_session_ends(&mut flv, Duration::from_secs(5)).await?;
+    eprintln!(
+        "a viewer relaying a stream was let go {let_go_after:?} after the node of the stream went away"
+    );
+    assert!(
+        let_go_after < Duration::from_secs(2),
+        "a viewer relaying a stream was let go {let_go_after:?} after the node of the stream went away"
+    );
+    assert!(
+        cluster.verdicts.probes() >= 1,
+        "the cluster was asked about the node of the stream"
+    );
+    let left = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(
+        left.node_id, "node-a",
+        "a node that went away unregisters nothing"
+    );
+
+    let reconnected = Instant::now();
+    let mut again = RtmpPublisher::connect(cluster.rtmp_address_b, ROOM, MEDIA).await?;
+    let admitted_after = reconnected.elapsed();
+    let second = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(second.node_id, "node-b");
+    eprintln!(
+        "an encoder reconnecting to another node was admitted {admitted_after:?} after it reached it"
+    );
+    assert!(
+        admitted_after < Duration::from_secs(2),
+        "an encoder reconnecting to another node was admitted {admitted_after:?} after it reached it"
+    );
+    again.send_video(0, true).await?;
+    again.send_audio(0).await?;
+    again.send_video(1, true).await?;
+    again.send_audio(1).await?;
+    again.send_video(5_001, false).await?;
+    again.send_audio(5_001).await?;
+    again.send_video(10_001, true).await?;
+    again.send_audio(10_001).await?;
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        None,
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+
+    // A player that holds the playlists of the earlier generation is served
+    // the stream as it is registered now.
+    let followed = HlsStreamingApi::source_generation_of(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        &first.generation_id,
+    )
+    .await?;
+    assert_eq!(
+        followed, second.generation_id,
+        "a player that holds the playlists of the earlier generation is served the stream as it is registered now"
+    );
+    let followed =
+        wait_for_remote_playlist(&cluster.node_b.infrastructure, MEDIA, &followed).await?;
+    assert!(
+        !followed.contains("#EXT-X-ENDLIST"),
+        "the playlist served under the earlier generation is the live one: {followed}"
+    );
+
+    again.close();
+    cluster.stop().await
+}
+
+/// A node that goes on holding its connections and answers nothing, as one
+/// whose machine stops or loses its network does, takes no viewer with it
+/// either: some seconds into the silence the sessions of a relay of its
+/// stream end. While it answers again, its stream stays its own. Requires
+/// Docker (testcontainers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn a_node_that_falls_silent_takes_no_viewer_with_it() -> Result<()> {
+    let cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-silent").await?;
+    let mut publisher = RtmpPublisher::connect(cluster.node_a.rtmp_address, ROOM, MEDIA).await?;
+    let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(first.node_id, "node-a");
+    publisher.send_video(0, true).await?;
+    publisher.send_audio(0).await?;
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        None,
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+
+    cluster.node_a.fall_silent()?;
+    let let_go_after = until_the_session_ends(&mut flv, Duration::from_secs(15)).await?;
+    eprintln!(
+        "a viewer relaying a stream was let go {let_go_after:?} after the node of the stream fell silent"
+    );
+    assert!(
+        let_go_after >= Duration::from_secs(3) && let_go_after < Duration::from_secs(8),
+        "a viewer relaying a stream was let go {let_go_after:?} after the node of the stream fell silent"
+    );
+    assert!(
+        cluster.verdicts.probes() >= 1,
+        "the cluster was asked about the node of the stream"
+    );
+
+    // A node that answers again keeps its stream.
+    cluster.node_a.answer_again();
+    let refused = RtmpPublisher::connect(cluster.rtmp_address_b, ROOM, MEDIA).await;
+    assert!(
+        refused.is_err(),
+        "a stream of a node that answers is not taken over"
+    );
+    publisher.close();
+    cluster.stop().await
 }

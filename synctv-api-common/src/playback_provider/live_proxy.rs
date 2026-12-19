@@ -10,11 +10,12 @@ use synctv_proto::playback_provider::live_proxy::{
 use super::common::{
     HasLivePlaybackFields, HasPlaybackProviderAccessFields, LiveFlvChunksRequest,
     LiveHlsMasterChunksRequest, LiveHlsPlaylistChunksRequest, LiveHlsSegmentChunksRequest,
-    LivePlaybackApiRuntime, PlaybackProviderAccessRequest, PlaybackProviderApiRuntime,
-    PlaybackTransportExecutorDeps, get_live_hls_master_chunks, get_live_hls_playlist_chunks,
-    get_live_hls_segment_chunks, hls_playlist_resource, hls_segment_resource,
-    live_flv_access_from_claims, optional_rung, playback_transport_action_to_chunk_stream,
-    rung_scoped_resource, stream_live_flv_chunks, verify_playback_provider_access_with_deps,
+    LivePlaybackApiRuntime, LiveSourceResolver, PlaybackProviderAccessRequest,
+    PlaybackProviderApiRuntime, PlaybackTransportExecutorDeps, get_live_hls_master_chunks,
+    get_live_hls_playlist_chunks, get_live_hls_segment_chunks, hls_playlist_resource,
+    hls_segment_resource, live_flv_access_from_claims, optional_rung,
+    playback_transport_action_to_chunk_stream, rung_scoped_resource, stream_live_flv_chunks,
+    verify_playback_provider_access_with_deps,
 };
 use crate::impls::ApiError;
 
@@ -156,6 +157,12 @@ pub async fn get_live_proxy_hls_playlist(
                     "LiveProxy HLS playlist action resolved with unexpected provider".to_string(),
                 ));
             }
+            // Asked only when the node that holds the stream is gone.
+            let source = Some(live_source_resolver(
+                deps.playback_provider_service,
+                room_id,
+                media_id,
+            ));
             get_live_hls_playlist_chunks(
                 deps.live_deps(),
                 LiveHlsPlaylistChunksRequest {
@@ -169,6 +176,7 @@ pub async fn get_live_proxy_hls_playlist(
                     signature_expires_at,
                     route_provider: "live-proxy".to_string(),
                     rung,
+                    source,
                 },
             )
             .await?
@@ -178,6 +186,23 @@ pub async fn get_live_proxy_hls_playlist(
     Ok(Box::pin(stream.map(|chunk| {
         chunk.map(|chunk| LiveProxyHlsPlaylistResponse { chunk: Some(chunk) })
     })))
+}
+
+/// Where the stream of a room's media is pulled from, for a media playlist
+/// request that has to pull it on this node. The media is looked up when
+/// asked, not on every playlist request.
+fn live_source_resolver(
+    service: &LiveProxyPlaybackProviderService,
+    room_id: synctv_core::models::RoomId,
+    media_id: synctv_core::models::MediaId,
+) -> LiveSourceResolver {
+    let service = service.clone();
+    Box::new(move || {
+        let service = service.clone();
+        let source: futures::future::BoxFuture<'static, _> =
+            Box::pin(async move { service.source_config_for_media(&room_id, &media_id).await });
+        source
+    })
 }
 
 pub async fn get_live_proxy_hls_segment(

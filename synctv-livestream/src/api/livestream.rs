@@ -1275,6 +1275,83 @@ impl HlsStreamingApi {
         Ok(listed_generation_id.to_string())
     }
 
+    /// The generation the media playlist of the source quality of a stream
+    /// comes from: the one the stream is registered under, or the one the
+    /// player holds while the stream is registered no more, for as long as
+    /// that one is kept.
+    ///
+    /// A stream is registered under a new generation whenever its publisher
+    /// reconnects or another node takes it over, so the generation a player's
+    /// URLs name is the one its master playlist listed when the player
+    /// fetched it. The player follows the stream under those URLs: what it
+    /// asks for is served from the generation named here, and what remains of
+    /// an ended stream from the generation it holds.
+    pub async fn source_generation_of(
+        infrastructure: &LiveStreamingInfrastructure,
+        room_id: &str,
+        media_id: &str,
+        listed_generation_id: &str,
+    ) -> Result<String> {
+        Ok(infrastructure
+            .registry
+            .get_active_generation(room_id, media_id)
+            .await
+            .map_err(hls_route_error)?
+            .map_or_else(
+                || listed_generation_id.to_string(),
+                |current| current.generation_id,
+            ))
+    }
+
+    /// Whether a source is to be pulled on this node for a media playlist
+    /// request, as a master playlist request pulls it: the stream is
+    /// registered nowhere, or the node that holds it is gone, in which case
+    /// the registration it left is released. The source is then pulled by
+    /// [`Self::source_generation`].
+    ///
+    /// A stream this node holds, or one a node the cluster reports alive
+    /// holds, is served where it is.
+    pub async fn source_is_to_be_pulled_here(
+        infrastructure: &LiveStreamingInfrastructure,
+        room_id: &str,
+        media_id: &str,
+    ) -> Result<bool> {
+        let holder = infrastructure
+            .registry
+            .get_active_generation(room_id, media_id)
+            .await
+            .map_err(hls_route_error)?;
+        Ok(match holder {
+            None => true,
+            Some(holder) if !infrastructure.is_local_publisher_node(&holder.node_id) => {
+                infrastructure
+                    .source_can_be_pulled_here(room_id, media_id)
+                    .await?
+            }
+            Some(_) => false,
+        })
+    }
+
+    /// Pulls a source on this node, or joins this node's pull of it, and
+    /// returns the generation its stream is served under, as
+    /// [`Self::source_generation_of`] names it.
+    ///
+    /// The pull counts for the time the generation is resolved; the playlist
+    /// and segment requests that follow keep the stream alive.
+    pub async fn source_generation(
+        infrastructure: &LiveStreamingInfrastructure,
+        room_id: &str,
+        media_id: &str,
+        listed_generation_id: &str,
+        source: &synctv_core::models::LiveProxyMediaSourceConfig,
+    ) -> Result<String> {
+        let _pull = infrastructure
+            .ensure_external_pull_stream(room_id, media_id, source)
+            .await?;
+        Self::wait_for_active_generation(infrastructure, room_id, media_id).await?;
+        Self::source_generation_of(infrastructure, room_id, media_id, listed_generation_id).await
+    }
+
     /// Returns `Ok(Some(playlist))` when a stream is found, `Ok(None)` when
     /// the stream is not yet available (caller should return HTTP 404 or retry),
     /// and `Err` on infrastructure failures.
@@ -1299,7 +1376,7 @@ impl HlsStreamingApi {
             .registry
             .get_generation(room_id, media_id, generation_id)
             .await
-            .map_err(|e| StreamError::RegistryError(format!("Failed to resolve HLS route: {e}")))?;
+            .map_err(hls_route_error)?;
 
         let Some(generation) = generation else {
             return Ok(None);
@@ -1403,15 +1480,18 @@ impl HlsStreamingApi {
         segment_name: &str,
     ) -> Result<Bytes> {
         let _rung_guard = infrastructure.attach_rung_viewer_for_stream_key(room_id, media_id);
+        let publisher_info =
+            segment_generation(infrastructure, room_id, media_id, generation_id).await?;
         let _activity_guard = infrastructure
             .external_publish_manager
-            .subscribe_active_generation(room_id, media_id, generation_id)
+            .subscribe_active_generation(
+                room_id,
+                media_id,
+                publisher_info
+                    .as_ref()
+                    .map_or(generation_id, |holder| holder.generation_id.as_str()),
+            )
             .await;
-        let publisher_info = infrastructure
-            .registry
-            .get_generation(room_id, media_id, generation_id)
-            .await
-            .map_err(|e| StreamError::RegistryError(format!("Failed to resolve HLS route: {e}")))?;
 
         let Some(publisher_info) = publisher_info else {
             return Err(StreamError::StreamNotFound(format!(
@@ -1438,7 +1518,7 @@ impl HlsStreamingApi {
                         cluster_address,
                         room_id,
                         media_id,
-                        generation_id,
+                        &publisher_info.generation_id,
                         publisher_info.lease_epoch,
                     ),
                     segment_name,
@@ -1481,6 +1561,40 @@ impl HlsStreamingApi {
             Err(StreamError::InvalidState("Segment manager not configured".to_string()).into())
         }
     }
+}
+
+/// The registry's answer to a route lookup, as an HLS error.
+fn hls_route_error(error: impl std::fmt::Display) -> StreamError {
+    StreamError::RegistryError(format!("Failed to resolve HLS route: {error}"))
+}
+
+/// The generation a segment of a stream is read through.
+///
+/// A segment is read through the generation it was asked for as long as the
+/// registry knows that generation: the stream may have ended there, and its
+/// last segments stay readable for a while. A generation the registry knows
+/// no more was released, by a node taking the stream over; the segment is
+/// read through the stream's current generation then, so that a player
+/// finishes what it buffered while the stream moved.
+async fn segment_generation(
+    infrastructure: &LiveStreamingInfrastructure,
+    room_id: &str,
+    media_id: &str,
+    listed_generation_id: &str,
+) -> Result<Option<StreamGeneration>> {
+    let listed = infrastructure
+        .registry
+        .get_generation(room_id, media_id, listed_generation_id)
+        .await
+        .map_err(hls_route_error)?;
+    if listed.is_some() {
+        return Ok(listed);
+    }
+    Ok(infrastructure
+        .registry
+        .get_active_generation(room_id, media_id)
+        .await
+        .map_err(hls_route_error)?)
 }
 
 #[cfg(test)]
@@ -2458,6 +2572,374 @@ mod tests {
         .expect("the generation of the node that pulls the source is the one served");
         assert_eq!(generation.node_id, GONE_NODE);
         assert_eq!(registry.unregister_if_lease_matches_call_count(), 0);
+        Ok(())
+    }
+
+    /// A node with nothing published to it, whose HLS states a test fills in.
+    fn node_with_hls_states(
+        registry: Arc<TestStreamRegistry>,
+    ) -> std::result::Result<
+        (LiveStreamingInfrastructure, HlsStreamRegistry),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let (event_sender, _event_receiver) = mpsc::channel(64);
+        let states = Arc::new(dashmap::DashMap::new());
+        let infrastructure = LiveStreamingInfrastructure::new(
+            registry,
+            event_sender,
+            Arc::new(StreamTracker::new()),
+            "node-local".to_string(),
+            synctv_common::ssrf::SsrfGuard::disabled(),
+        )?
+        .with_hls_stream_registry(states.clone());
+        Ok((infrastructure, states))
+    }
+
+    /// The HLS state of a stream generation that wrote one segment.
+    fn hls_state_with_segment(
+        room_id: &str,
+        media_id: &str,
+        generation_id: synctv_xiu::streamhub::utils::Uuid,
+        segment: &str,
+    ) -> Arc<parking_lot::RwLock<synctv_xiu::hls::StreamProcessorState>> {
+        let mut playlist = synctv_xiu::hls::HlsPlaylist::new();
+        playlist.push_segment(synctv_xiu::hls::SegmentInfo {
+            sequence: 0,
+            duration_ms: 1_000,
+            started_at_ms: 0,
+            ts_name: segment.to_string(),
+            discontinuity: false,
+            init_segment: None,
+        });
+        Arc::new(parking_lot::RwLock::new(
+            synctv_xiu::hls::StreamProcessorState {
+                app_name: room_id.to_string(),
+                stream_name: media_id.to_string(),
+                playlist,
+                generation_id,
+                marked_for_cleanup: false,
+                cleanup_segment_names: Vec::new(),
+            },
+        ))
+    }
+
+    /// A stream that is registered again, by its publisher reconnecting or by
+    /// another node taking it over, is served under the generation a player's
+    /// URLs name: the one its master playlist listed.
+    #[tokio::test]
+    async fn a_media_playlist_follows_the_stream_to_its_new_generation() -> TestResult {
+        use crate::relay::StreamRegistryTrait as _;
+
+        let registry = Arc::new(TestStreamRegistry::new());
+        let listed = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+        let current = synctv_xiu::streamhub::utils::Uuid::new();
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-local",
+                    "",
+                    "127.0.0.1:50051",
+                    &listed,
+                )
+                .await?
+        );
+        assert!(
+            registry
+                .deactivate_generation_if_lease_matches("room1", "media1", &listed, 1)
+                .await?
+        );
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-local",
+                    "",
+                    "127.0.0.1:50051",
+                    &current.to_string(),
+                )
+                .await?
+        );
+        assert!(
+            registry
+                .get_generation("room1", "media1", &listed)
+                .await?
+                .is_none(),
+            "the registration the player's URLs name is gone"
+        );
+
+        let (infrastructure, states) = node_with_hls_states(registry)?;
+        states.insert(
+            synctv_xiu::hls::generation_registry_key("room1", "media1", &current.to_string()),
+            hls_state_with_segment("room1", "media1", current, "segment-of-the-new-generation"),
+        );
+
+        let served =
+            HlsStreamingApi::source_generation_of(&infrastructure, "room1", "media1", &listed)
+                .await?;
+        assert_eq!(
+            served,
+            current.to_string(),
+            "the player is served from the stream's new generation"
+        );
+        let playlist = HlsStreamingApi::generate_playlist_simple(
+            &infrastructure,
+            "room1",
+            "media1",
+            &served,
+            "/segments/",
+        )
+        .await?
+        .ok_or_else(|| test_error("the stream is live, so its playlist is served"))?;
+        assert!(
+            playlist.contains("/segments/segment-of-the-new-generation.ts"),
+            "the playlist is the one of the stream's new generation: {playlist}"
+        );
+        Ok(())
+    }
+
+    /// A stream that is registered again, elsewhere, is served under the
+    /// generation a player's URLs name: what is asked for under a generation
+    /// the registry released goes to the node the stream is registered with
+    /// now.
+    #[tokio::test]
+    async fn what_a_player_holds_is_served_by_the_node_that_took_the_stream_over() -> TestResult {
+        use crate::relay::StreamRegistryTrait as _;
+
+        let registry = source_left_by_gone_node();
+        assert!(
+            registry
+                .deactivate_generation_if_lease_matches("room1", "media1", TEST_GENERATION_ID, 1)
+                .await?
+        );
+        let taken_over = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-that-took-it-over",
+                    "",
+                    "192.0.2.10:50052",
+                    &taken_over,
+                )
+                .await?
+        );
+        let (infrastructure, _source) = node_with_verdicts(
+            registry,
+            StatedNodeVerdicts {
+                verdicts: std::collections::HashMap::new(),
+                current: true,
+            },
+        )?;
+
+        let never_registered = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+        for listed in [TEST_GENERATION_ID, never_registered.as_str()] {
+            assert_eq!(
+                HlsStreamingApi::source_generation_of(&infrastructure, "room1", "media1", listed)
+                    .await?,
+                taken_over,
+                "the playlist comes from the generation the stream is registered under"
+            );
+            let segment_route = segment_generation(&infrastructure, "room1", "media1", listed)
+                .await?
+                .ok_or_else(|| test_error("the stream is live"))?;
+            assert_eq!(segment_route.node_id, "node-that-took-it-over");
+            assert_eq!(segment_route.generation_id, taken_over);
+        }
+        Ok(())
+    }
+
+    /// The last segments of a stream that ended stay readable through the
+    /// node it ended on, while its playlist is already the one of the stream
+    /// that is registered again.
+    #[tokio::test]
+    async fn the_last_segments_of_an_ended_stream_stay_with_the_node_it_ended_on() -> TestResult {
+        use crate::relay::StreamRegistryTrait as _;
+
+        let registry = Arc::new(TestStreamRegistry::new());
+        let ended = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-remote",
+                    "",
+                    "192.0.2.10:50052",
+                    &ended,
+                )
+                .await?
+        );
+        registry
+            .deactivate_generation_preserving_hls_if_lease_matches("room1", "media1", &ended, 1)
+            .await?;
+        let again = synctv_xiu::streamhub::utils::Uuid::new().to_string();
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-local",
+                    "",
+                    "127.0.0.1:50051",
+                    &again
+                )
+                .await?
+        );
+        let (infrastructure, _source) = node_with_verdicts(
+            registry,
+            StatedNodeVerdicts {
+                verdicts: std::collections::HashMap::new(),
+                current: true,
+            },
+        )?;
+
+        let segment_route = segment_generation(&infrastructure, "room1", "media1", &ended)
+            .await?
+            .ok_or_else(|| test_error("the registry keeps the generation that ended"))?;
+        assert_eq!(segment_route.node_id, "node-remote");
+        assert_eq!(
+            HlsStreamingApi::source_generation_of(&infrastructure, "room1", "media1", &ended)
+                .await?,
+            again,
+            "the playlist is the one of the stream that is registered again"
+        );
+        // What remains of a stream nobody registered again is served from
+        // the generation the player holds.
+        assert_eq!(
+            HlsStreamingApi::source_generation_of(
+                &infrastructure,
+                "room1",
+                "media2",
+                "ended-alone"
+            )
+            .await?,
+            "ended-alone"
+        );
+        Ok(())
+    }
+
+    /// A media playlist request finds the node that holds its stream gone and
+    /// releases the registration the node left, as a master playlist request
+    /// does, and has a source nobody holds pulled, so that the source is
+    /// pulled on the node asked.
+    #[tokio::test]
+    async fn a_playlist_request_finds_the_node_of_its_stream_gone() -> TestResult {
+        use crate::relay::NodeVerdict;
+        use std::collections::HashMap;
+
+        async fn to_be_pulled_here(
+            infrastructure: &LiveStreamingInfrastructure,
+        ) -> std::result::Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(
+                HlsStreamingApi::source_is_to_be_pulled_here(infrastructure, "room1", "media1")
+                    .await?,
+            )
+        }
+        let gone = || StatedNodeVerdicts {
+            verdicts: HashMap::from([(GONE_NODE, Some(NodeVerdict::Unhealthy))]),
+            current: true,
+        };
+        let registry = source_left_by_gone_node();
+        let (infrastructure, _source) = node_with_verdicts(Arc::clone(&registry), gone())?;
+        assert!(
+            to_be_pulled_here(&infrastructure).await?,
+            "the node that holds the stream is gone"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            1,
+            "the registration the gone node left is released"
+        );
+
+        // A node the cluster reports alive keeps the stream it holds.
+        let registry = source_left_by_gone_node();
+        let (infrastructure, _source) = node_with_verdicts(
+            Arc::clone(&registry),
+            StatedNodeVerdicts {
+                verdicts: HashMap::from([(GONE_NODE, Some(NodeVerdict::Healthy))]),
+                current: true,
+            },
+        )?;
+        assert!(!to_be_pulled_here(&infrastructure).await?);
+        assert_eq!(registry.unregister_if_lease_matches_call_count(), 0);
+
+        // A source nobody holds is pulled here; a stream this node holds is
+        // left alone.
+        let registry = Arc::new(TestStreamRegistry::new());
+        let (infrastructure, _source) = node_with_verdicts(Arc::clone(&registry), gone())?;
+        assert!(
+            to_be_pulled_here(&infrastructure).await?,
+            "a source nobody holds is pulled here"
+        );
+        assert!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "node-local",
+                    "",
+                    "127.0.0.1:50051",
+                    TEST_GENERATION_ID,
+                )
+                .await?
+        );
+        assert!(!to_be_pulled_here(&infrastructure).await?);
+        assert_eq!(registry.unregister_if_lease_matches_call_count(), 0);
+
+        // Without the verdicts of the cluster no node is reported gone.
+        let infrastructure =
+            make_infrastructure_with_publisher("node-local", "node-remote", "192.0.2.10:50052")?;
+        assert!(!to_be_pulled_here(&infrastructure).await?);
+        let (infrastructure, _states) = node_with_hls_states(Arc::new(TestStreamRegistry::new()))?;
+        assert!(
+            to_be_pulled_here(&infrastructure).await?,
+            "a source nobody holds is pulled here without the verdicts of the cluster"
+        );
+        Ok(())
+    }
+
+    /// A media playlist request pulls a source of a gone node here, as a
+    /// master playlist request does.
+    #[tokio::test]
+    async fn a_playlist_request_pulls_here_a_source_of_a_gone_node() -> TestResult {
+        use crate::relay::NodeVerdict;
+        use std::collections::HashMap;
+
+        let registry = source_left_by_gone_node();
+        let (infrastructure, source) = node_with_verdicts(
+            Arc::clone(&registry),
+            StatedNodeVerdicts {
+                verdicts: HashMap::from([(GONE_NODE, Some(NodeVerdict::Unhealthy))]),
+                current: true,
+            },
+        )?;
+        let config = synctv_core::models::LiveProxyMediaSourceConfig { source };
+
+        // Nothing serves the origin in a test: the pull is what matters.
+        let error = HlsStreamingApi::source_generation(
+            &infrastructure,
+            "room1",
+            "media1",
+            TEST_GENERATION_ID,
+            &config,
+        )
+        .await
+        .expect_err("nothing serves the origin");
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create external publish stream"),
+            "the source is pulled here instead of served from the node that went away: {error}"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            1,
+            "the registration the gone node left is released"
+        );
         Ok(())
     }
 

@@ -224,6 +224,7 @@ impl LiveStreamingInfrastructure {
 
     #[must_use]
     pub(crate) fn with_node_verdicts(mut self, verdicts: Arc<dyn NodeVerdicts>) -> Self {
+        self.pull_manager.set_node_verdicts(Arc::clone(&verdicts));
         self.node_verdicts = Some(verdicts);
         self
     }
@@ -255,12 +256,17 @@ impl LiveStreamingInfrastructure {
 
     /// Starts, or joins, this node's pull of a source for a viewer. The
     /// returned guard ends the viewer's share of the pull when dropped.
+    ///
+    /// A relay of the stream still on this node ends first: it would be a
+    /// second publisher of the stream in the hub, and its sessions are let go
+    /// of to land on the stream as it is published here.
     async fn pull_source_here(
         &self,
         room_id: &str,
         media_id: &str,
         source: &synctv_core::models::ExternalLiveSourceConfig,
     ) -> Result<StreamSubscriberGuard> {
+        self.pull_manager.stop_pull_stream(room_id, media_id).await;
         let stream = self
             .external_publish_manager
             .get_or_create(room_id, media_id, source)
@@ -2157,6 +2163,31 @@ mod tests {
         }
     }
 
+    /// The verdicts of the cluster on every node, as a test states them: what
+    /// the last round of probes found, and what one asked for now finds.
+    struct ProbedNodeVerdicts {
+        last: Option<crate::relay::NodeVerdict>,
+        now: Option<crate::relay::NodeVerdict>,
+        probes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::relay::NodeVerdicts for ProbedNodeVerdicts {
+        async fn verdict_on(&self, _node_id: &str) -> Option<crate::relay::NodeVerdict> {
+            self.last
+        }
+
+        async fn verdict_on_now(&self, _node_id: &str) -> Option<crate::relay::NodeVerdict> {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.now
+        }
+
+        fn are_current(&self) -> bool {
+            true
+        }
+    }
+
     const GONE_NODE: &str = "node-remote";
 
     /// A registry in which another node registered a source it pulled, the
@@ -2185,7 +2216,7 @@ mod tests {
     /// cluster, and a source nothing serves.
     fn node_with_verdicts(
         registry: Arc<TestStreamRegistry>,
-        verdicts: StatedNodeVerdicts,
+        verdicts: impl crate::relay::NodeVerdicts + 'static,
     ) -> std::result::Result<
         (
             LiveStreamingInfrastructure,
@@ -2247,6 +2278,85 @@ mod tests {
                 .await?
                 .is_none(),
             "a pull that fails leaves no registration behind"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pulled_source_of_a_node_that_went_away_since_the_last_probes_is_pulled_here()
+    -> TestResult {
+        use crate::relay::NodeVerdict;
+        use crate::relay::StreamRegistryTrait as _;
+
+        let registry = source_left_by_gone_node();
+        let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verdicts = ProbedNodeVerdicts {
+            last: Some(NodeVerdict::Healthy),
+            now: Some(NodeVerdict::Unhealthy),
+            probes: Arc::clone(&probes),
+        };
+
+        let (infrastructure, source) = node_with_verdicts(Arc::clone(&registry), verdicts)?;
+
+        // Nothing serves the origin in a test: the pull is what matters.
+        let error = infrastructure
+            .ensure_pull_stream("room1", "media1", Some(&source))
+            .await
+            .expect_err("nothing serves the origin");
+
+        assert!(
+            error
+                .to_string()
+                .contains("Failed to create external publish stream"),
+            "the source is pulled here as soon as a probe finds the node gone, not at the next round: {error}"
+        );
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the node is probed for the request"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            1,
+            "the registration the gone node left is released"
+        );
+        assert!(
+            registry
+                .get_active_generation("room1", "media1")
+                .await?
+                .is_none(),
+            "a pull that fails leaves no registration behind"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pulled_source_stays_with_a_node_that_answers_the_probe() -> TestResult {
+        use crate::relay::NodeVerdict;
+
+        let registry = source_left_by_gone_node();
+        let (infrastructure, source) = node_with_verdicts(
+            Arc::clone(&registry),
+            ProbedNodeVerdicts {
+                last: Some(NodeVerdict::Degraded),
+                now: Some(NodeVerdict::Healthy),
+                probes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+        )?;
+
+        let error = infrastructure
+            .ensure_pull_stream("room1", "media1", Some(&source))
+            .await
+            .expect_err("the relay from the registered node fails in a test");
+
+        assert!(
+            error.to_string().contains("Failed to create pull stream"),
+            "the source is relayed from the node that pulls it: {error}"
+        );
+        assert_eq!(
+            registry.unregister_if_lease_matches_call_count(),
+            0,
+            "a node that answers the probe keeps its registration"
         );
         Ok(())
     }

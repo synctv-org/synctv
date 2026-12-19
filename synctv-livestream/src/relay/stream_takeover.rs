@@ -28,6 +28,15 @@ pub trait NodeVerdicts: Send + Sync {
     /// cluster's nodes.
     async fn verdict_on(&self, node_id: &str) -> Option<NodeVerdict>;
 
+    /// The verdict on a node once the cluster made sure it is current, by
+    /// probing the node when it was not probed just now. The verdicts of the
+    /// cluster lag a node that went away by as much as one round of probes;
+    /// a node asked about a stream does not wait that round. Without the
+    /// cluster's probes it is the verdict as this node knows it.
+    async fn verdict_on_now(&self, node_id: &str) -> Option<NodeVerdict> {
+        self.verdict_on(node_id).await
+    }
+
     /// Whether the verdicts were read just now. Before the first reading they
     /// say nothing, and a stale reading repeats what was true when it was
     /// taken.
@@ -42,7 +51,9 @@ pub trait NodeVerdicts: Send + Sync {
 /// reports alive did. A node the cluster reports gone (unhealthy, or no longer
 /// one of its nodes) left its registration behind: it is removed, and the
 /// stream can be registered. Nothing is removed on verdicts that are not
-/// current.
+/// current. The node that registered the stream is probed first when it was
+/// not probed just now, so a node that went away moments ago is reported gone
+/// by the first request that comes after, not by the next round of probes.
 pub async fn release_stream_of_gone_node(
     registry: &dyn StreamRegistryTrait,
     verdicts: &dyn NodeVerdicts,
@@ -65,7 +76,7 @@ pub async fn release_stream_of_gone_node(
         return Ok(false);
     }
     let gone = !matches!(
-        verdicts.verdict_on(&current.node_id).await,
+        verdicts.verdict_on_now(&current.node_id).await,
         Some(NodeVerdict::Healthy | NodeVerdict::Degraded)
     );
     if !gone {
@@ -106,9 +117,14 @@ mod tests {
     use crate::relay::in_memory_registry::InMemoryStreamRegistry;
     use crate::relay::registry_trait::StreamRegistryTrait as _;
 
-    /// The verdicts of a node of the cluster, as a test states them.
+    /// The verdicts of a node of the cluster, as a test states them: as read
+    /// at the last round, and as a probe asked for now would find them.
     struct ClusterVerdicts {
         verdicts: HashMap<&'static str, Option<NodeVerdict>>,
+        /// What a probe asked for now finds, per node; the last reading
+        /// otherwise.
+        probed: HashMap<&'static str, Option<NodeVerdict>>,
+        probes: std::sync::atomic::AtomicUsize,
         current: bool,
     }
 
@@ -116,15 +132,21 @@ mod tests {
         fn current(verdicts: &[(&'static str, Option<NodeVerdict>)]) -> Self {
             Self {
                 verdicts: verdicts.iter().copied().collect(),
+                probed: HashMap::new(),
+                probes: std::sync::atomic::AtomicUsize::new(0),
                 current: true,
             }
         }
 
         fn stale(verdicts: &[(&'static str, Option<NodeVerdict>)]) -> Self {
             Self {
-                verdicts: verdicts.iter().copied().collect(),
                 current: false,
+                ..Self::current(verdicts)
             }
+        }
+
+        fn probes_asked(&self) -> usize {
+            self.probes.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -132,6 +154,15 @@ mod tests {
     impl NodeVerdicts for ClusterVerdicts {
         async fn verdict_on(&self, node_id: &str) -> Option<NodeVerdict> {
             self.verdicts.get(node_id).copied().flatten()
+        }
+
+        async fn verdict_on_now(&self, node_id: &str) -> Option<NodeVerdict> {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.probed.get(node_id).copied() {
+                Some(probed) => probed,
+                None => self.verdict_on(node_id).await,
+            }
         }
 
         fn are_current(&self) -> bool {
@@ -201,6 +232,52 @@ mod tests {
         assert!(
             release_stream_of_gone_node(&registry, &verdicts, LOCAL, "room", "media").await?,
             "a node the cluster no longer lists went away"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_node_of_a_stream_is_probed_before_the_stream_is_held() -> anyhow::Result<()> {
+        let registry = registered_by(GONE).await?;
+        let mut verdicts = ClusterVerdicts::current(&[(GONE, Some(NodeVerdict::Healthy))]);
+        // The node went away after the last round of probes: one asked for now
+        // finds it gone.
+        verdicts.probed.insert(GONE, Some(NodeVerdict::Unhealthy));
+
+        let free =
+            release_stream_of_gone_node(&registry, &verdicts, LOCAL, "room", "media").await?;
+
+        assert!(
+            free,
+            "the stream is released on what a probe finds now, not on what the last round found"
+        );
+        assert_eq!(verdicts.probes_asked(), 1);
+        assert!(
+            registry
+                .get_active_generation("room", "media")
+                .await?
+                .is_none(),
+            "the registration of the node that went away is gone"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_node_that_answers_the_probe_keeps_its_stream() -> anyhow::Result<()> {
+        let registry = registered_by(GONE).await?;
+        let mut verdicts = ClusterVerdicts::current(&[(GONE, Some(NodeVerdict::Degraded))]);
+        verdicts.probed.insert(GONE, Some(NodeVerdict::Healthy));
+
+        let free =
+            release_stream_of_gone_node(&registry, &verdicts, LOCAL, "room", "media").await?;
+
+        assert!(!free, "a node that answers the probe holds its stream");
+        assert!(
+            registry
+                .get_active_generation("room", "media")
+                .await?
+                .is_some(),
+            "the registration of the node stays"
         );
         Ok(())
     }

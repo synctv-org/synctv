@@ -5,8 +5,10 @@
 use crate::{
     error::StreamResult,
     grpc::GrpcConnectionPool,
+    grpc::RelayActivity,
     grpc::stream_puller::GrpcStreamPuller,
     livestream::managed_stream::{ManagedStream, StreamLifecycle},
+    relay::NodeVerdict,
     relay::registry_trait::StreamRegistryTrait,
 };
 use std::sync::Arc;
@@ -27,9 +29,57 @@ use tracing::{debug, error, info, warn};
 
 const STREAMHUB_EVENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a relay may stay without anything from its publisher before the
+/// cluster is asked whether the publisher's node is gone. A live stream sends
+/// something many times a second; a relay that stays silent this long is not
+/// bringing its viewers anything, whether or not its node is still there.
+const RELAY_SILENCE_BEFORE_ASKING: std::time::Duration = std::time::Duration::from_secs(3);
+const RELAY_SILENCE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct LocalRelayPublication {
     frame_sender: FrameDataSender,
     packet_sender: Option<PacketDataSender>,
+}
+
+/// Whether the cluster reports the publisher's node gone: unhealthy, or no
+/// longer one of the cluster's nodes, by verdicts that are current. The node
+/// is probed first when it was not probed just now, so a node that went away
+/// moments ago is reported gone at once.
+async fn publisher_node_gone(
+    verdicts: Option<&Arc<dyn crate::relay::NodeVerdicts>>,
+    node_id: &str,
+) -> bool {
+    let Some(verdicts) = verdicts else {
+        return false;
+    };
+    if node_id.is_empty() || !verdicts.are_current() {
+        return false;
+    }
+    !matches!(
+        verdicts.verdict_on_now(node_id).await,
+        Some(NodeVerdict::Healthy | NodeVerdict::Degraded)
+    )
+}
+
+/// Ends once nothing came from the publisher for
+/// [`RELAY_SILENCE_BEFORE_ASKING`] and the cluster reports its node gone. A
+/// node that went away without closing its connections leaves a relay that
+/// receives nothing; its viewers are let go of as soon as the cluster knows,
+/// instead of after the message timeout of the relay.
+async fn publisher_node_gone_once_silent(
+    verdicts: Option<&Arc<dyn crate::relay::NodeVerdicts>>,
+    node_id: &str,
+    activity: &RelayActivity,
+) {
+    loop {
+        tokio::time::sleep(RELAY_SILENCE_CHECK_INTERVAL).await;
+        if activity.quiet_for() < RELAY_SILENCE_BEFORE_ASKING {
+            continue;
+        }
+        if publisher_node_gone(verdicts, node_id).await {
+            return;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -57,6 +107,9 @@ pub(crate) struct PullStreamRoute {
     publisher_address: String,
     generation_id: String,
     lease_epoch: u64,
+    /// The node the registry named as the publisher's, when the cluster says
+    /// so: what its verdicts are about.
+    publisher_node_id: String,
 }
 
 impl PullStreamRoute {
@@ -73,7 +126,13 @@ impl PullStreamRoute {
             publisher_address,
             generation_id,
             lease_epoch,
+            publisher_node_id: String::new(),
         }
+    }
+
+    pub(crate) fn with_publisher_node(mut self, node_id: String) -> Self {
+        self.publisher_node_id = node_id;
+        self
     }
 }
 
@@ -108,6 +167,10 @@ pub(crate) struct PullStream {
     /// Cluster authentication secret passed to `GrpcStreamPuller` for inter-node gRPC requests.
     cluster_secret: Option<String>,
     retry_policy: RelayRetryPolicy,
+    publisher_node_id: String,
+    /// What the cluster says about its nodes: the relay ends once the cluster
+    /// reports the publisher's node gone.
+    node_verdicts: Option<Arc<dyn crate::relay::NodeVerdicts>>,
 }
 
 #[async_trait::async_trait]
@@ -153,7 +216,19 @@ impl PullStream {
             grpc_compression_enabled: true,
             cluster_secret: None,
             retry_policy: RelayRetryPolicy::default(),
+            publisher_node_id: route.publisher_node_id,
+            node_verdicts: None,
         }
+    }
+
+    /// Give the relay what the cluster says about its nodes.
+    #[must_use]
+    pub(crate) fn with_node_verdicts(
+        mut self,
+        verdicts: Option<Arc<dyn crate::relay::NodeVerdicts>>,
+    ) -> Self {
+        self.node_verdicts = verdicts;
+        self
     }
 
     /// Set the maximum gRPC message size for relay calls.
@@ -386,6 +461,9 @@ impl PullStream {
         let local_generation_id = self.local_generation_id;
         // Clone the is_running flag to mark failure in the spawned task
         let is_running_flag = self.lifecycle.is_running_clone();
+        let node_verdicts = self.node_verdicts.clone();
+        let publisher_node_id = self.publisher_node_id.clone();
+        let activity = RelayActivity::start();
 
         let child_token = self.cancel_token.child_token();
         let handle = tokio::spawn(async move {
@@ -404,7 +482,8 @@ impl PullStream {
                 )
                 .with_cluster_secret(cluster_secret.clone())
                 .with_grpc_max_message_size(grpc_max_message_size_bytes)
-                .with_grpc_compression(grpc_compression_enabled);
+                .with_grpc_compression(grpc_compression_enabled)
+                .with_activity(activity.clone());
 
                 // Race the puller against cancellation and periodic lease_epoch re-validation
                 let mut epoch_interval =
@@ -425,6 +504,20 @@ impl PullStream {
                         () = child_token.cancelled() => {
                             info!("gRPC puller task cancelled for {} / {}", room_id, media_id);
                             break Ok(());
+                        }
+                        () = publisher_node_gone_once_silent(
+                            node_verdicts.as_ref(),
+                            &publisher_node_id,
+                            &activity,
+                        ) => {
+                            warn!(
+                                room_id,
+                                media_id,
+                                "Nothing came from the publisher for a while and the cluster reports its node gone; ending the relay"
+                            );
+                            break Err(anyhow::anyhow!(
+                                "The node of the publisher is gone and nothing came from it for a while"
+                            ));
                         }
                         () = async {
                             loop {
@@ -492,6 +585,19 @@ impl PullStream {
                             synctv_core::metrics::stream::RelayProtocol::Rtmp,
                             &err_str,
                         );
+
+                        // There is nothing to reconnect to: the sessions on the
+                        // relay end with it, and what its viewers ask for next
+                        // is answered without its node.
+                        if publisher_node_gone(node_verdicts.as_ref(), &publisher_node_id).await {
+                            warn!(
+                                room_id,
+                                media_id,
+                                error = %e,
+                                "The cluster reports the publisher node gone; ending the relay instead of reconnecting to it"
+                            );
+                            break Err(e);
+                        }
 
                         rebuild_count += 1;
                         if rebuild_count > retry_policy.max_rebuilds {
@@ -659,7 +765,7 @@ mod tests {
         PullRtmpStreamRequest, RtmpPacket, RtpPacket,
         stream_relay_service_server::{StreamRelayService, StreamRelayServiceServer},
     };
-    use crate::relay::TestStreamRegistry;
+    use crate::relay::{NodeVerdicts, TestStreamRegistry};
     use crate::util::TEST_GENERATION_ID;
     use bytes::{Bytes, BytesMut};
     use futures::{Stream, StreamExt as _, stream};
@@ -1371,6 +1477,211 @@ mod tests {
         let _ = relay_server.await;
         hub_task.abort();
         let _ = hub_task.await;
+        Ok(())
+    }
+
+    /// The verdict of the cluster on the publisher's node, as a test states it.
+    struct StatedVerdicts(Option<NodeVerdict>);
+
+    #[tonic::async_trait]
+    impl crate::relay::NodeVerdicts for StatedVerdicts {
+        async fn verdict_on(&self, _node_id: &str) -> Option<NodeVerdict> {
+            self.0
+        }
+
+        fn are_current(&self) -> bool {
+            true
+        }
+    }
+
+    /// A relay of a stream on the node `publisher-node`, from a relay server
+    /// that interrupts the stream once `disconnect` is cancelled. The relay
+    /// waits a minute before it reconnects: one that ends earlier did so
+    /// because of what the cluster says about the node.
+    struct RelayUnderTest {
+        pull_stream: PullStream,
+        /// Kept open: the relay server answers a request only while it is observed.
+        _requests: mpsc::UnboundedReceiver<bool>,
+        broadcasts: tokio::sync::broadcast::Receiver<BroadcastEvent>,
+        event_tx: StreamHubEventSender,
+        hub_task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn relay_under_test(
+        packets: Vec<RtmpPacket>,
+        disconnect: CancellationToken,
+        verdict: Option<NodeVerdict>,
+    ) -> TestResult<RelayUnderTest> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (request_tx, requests) = mpsc::unbounded_channel();
+        let _server = spawn_relay_server(listener, request_tx, packets, disconnect);
+
+        let registry = Arc::new(TestStreamRegistry::new());
+        anyhow::ensure!(
+            registry
+                .try_activate_generation(
+                    "room1",
+                    "media1",
+                    "publisher-node",
+                    "user1",
+                    &address.to_string(),
+                    TEST_GENERATION_ID,
+                )
+                .await?,
+            "test publisher registration failed"
+        );
+
+        let (event_tx, event_rx) = mpsc::channel(STREAM_HUB_EVENT_CHANNEL_CAPACITY);
+        let mut hub = StreamsHub::new(event_tx.clone(), event_rx);
+        let broadcasts = hub.get_client_event_consumer();
+        let hub_task = tokio::spawn(async move {
+            let _ = hub.run().await;
+        });
+
+        let pull_stream = PullStream::with_pool(
+            PullStreamRoute::new(
+                "room1".to_string(),
+                "media1".to_string(),
+                address.to_string(),
+                TEST_GENERATION_ID.to_string(),
+                1,
+            )
+            .with_publisher_node("publisher-node".to_string()),
+            registry,
+            event_tx.clone(),
+            GrpcConnectionPool::with_defaults(),
+        )
+        .with_cluster_secret(Some("cluster-secret".to_string()))
+        .with_grpc_compression(false)
+        .with_retry_policy(RelayRetryPolicy {
+            max_rebuilds: 3,
+            rebuild_delay: Duration::from_secs(60),
+            epoch_revalidation_interval: Duration::from_secs(30),
+            max_consecutive_epoch_failures: 3,
+        })
+        .with_node_verdicts(
+            verdict.map(|verdict| Arc::new(StatedVerdicts(Some(verdict))) as Arc<dyn NodeVerdicts>),
+        );
+        pull_stream.start().await?;
+
+        Ok(RelayUnderTest {
+            pull_stream,
+            _requests: requests,
+            broadcasts,
+            event_tx,
+            hub_task,
+        })
+    }
+
+    async fn await_local_unpublish(
+        broadcasts: &mut tokio::sync::broadcast::Receiver<BroadcastEvent>,
+        within: Duration,
+    ) -> TestResult<bool> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match timeout(remaining, broadcasts.recv()).await {
+                Ok(Ok(BroadcastEvent::UnPublish { .. })) => return Ok(true),
+                Ok(Ok(_)) | Err(_) => {}
+                Ok(Err(error)) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    #[tokio::test]
+    async fn a_relay_ends_at_once_when_the_cluster_reports_its_publisher_gone() -> TestResult {
+        let disconnect = CancellationToken::new();
+        let mut relay = relay_under_test(
+            relay_packets(0),
+            disconnect.clone(),
+            Some(NodeVerdict::Unhealthy),
+        )
+        .await?;
+        assert!(matches!(
+            next_broadcast(&mut relay.broadcasts).await?,
+            BroadcastEvent::Publish { .. }
+        ));
+        let (mut flv, flv_task) = spawn_flv_session(relay.event_tx.clone());
+        expect_flv_header_and_av(&mut flv).await?;
+
+        // The publisher's connection breaks, as it does when its node goes away.
+        disconnect.cancel();
+        assert!(
+            await_local_unpublish(&mut relay.broadcasts, Duration::from_secs(3)).await?,
+            "the relay ends without waiting to reconnect to a node the cluster reports gone"
+        );
+        let session_ended = loop {
+            match timeout(Duration::from_secs(2), flv.recv()).await {
+                Ok(Some(Ok(_))) => {}
+                Ok(Some(Err(_)) | None) => break true,
+                Err(_) => break false,
+            }
+        };
+        assert!(session_ended, "the sessions on the relay end with it");
+        flv_task.abort();
+        relay.pull_stream.stop().await?;
+        relay.hub_task.abort();
+        let _ = relay.hub_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relay_of_a_publisher_the_cluster_reports_alive_waits_to_reconnect() -> TestResult {
+        let disconnect = CancellationToken::new();
+        let mut relay = relay_under_test(
+            relay_packets(0),
+            disconnect.clone(),
+            Some(NodeVerdict::Healthy),
+        )
+        .await?;
+        assert!(matches!(
+            next_broadcast(&mut relay.broadcasts).await?,
+            BroadcastEvent::Publish { .. }
+        ));
+
+        disconnect.cancel();
+        assert!(
+            !await_local_unpublish(&mut relay.broadcasts, Duration::from_millis(1500)).await?,
+            "a node the cluster reports alive is reconnected to as before"
+        );
+
+        relay.pull_stream.stop().await?;
+        relay.hub_task.abort();
+        let _ = relay.hub_task.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_receives_nothing_ends_once_the_cluster_reports_its_publisher_gone()
+    -> TestResult {
+        // A publisher that stops sending without closing the connection, the
+        // way a node that goes away without a word leaves it.
+        let mut relay = relay_under_test(
+            relay_packets(0),
+            CancellationToken::new(),
+            Some(NodeVerdict::Unhealthy),
+        )
+        .await?;
+        assert!(matches!(
+            next_broadcast(&mut relay.broadcasts).await?,
+            BroadcastEvent::Publish { .. }
+        ));
+        let started = Instant::now();
+
+        assert!(
+            await_local_unpublish(&mut relay.broadcasts, Duration::from_secs(10)).await?,
+            "the relay ends long before the message timeout of 30s"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the sessions on the relay are not kept waiting: {:?}",
+            started.elapsed()
+        );
+
+        relay.hub_task.abort();
+        let _ = relay.hub_task.await;
         Ok(())
     }
 

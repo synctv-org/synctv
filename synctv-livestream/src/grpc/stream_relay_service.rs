@@ -1080,8 +1080,9 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
         Ok(Response::new(response))
     }
 
-    /// Answer the ladder of a stream of this node: the rungs that are live,
-    /// after the best rung that is not live yet is brought live.
+    /// Answer the ladder of a stream of this node: the rungs a viewer may
+    /// pick, and the ones that are live once the best rung that is not live
+    /// yet is brought live.
     async fn get_transcode_ladder(
         &self,
         request: Request<GetTranscodeLadderRequest>,
@@ -1095,14 +1096,17 @@ impl stream_relay_service_server::StreamRelayService for StreamRelayServiceImpl 
             .ok_or_else(|| Status::unavailable("Live transcoding is not enabled on this node"))?;
         // No node makes another wait longer than a rung takes to come live.
         let wait = std::time::Duration::from_millis(u64::from(req.wait_ms)).min(RUNG_READY_TIMEOUT);
-        let rungs = manager
-            .ladder(&req.room_id, &req.media_id, wait)
+        let ladder = manager
+            .ladder_for(&req.room_id, &req.media_id, wait)
             .await
             .map_err(|error| match error {
                 StreamError::RegistryError(message) => Status::unavailable(message),
                 other => Status::internal(other.to_string()),
             })?;
-        Ok(Response::new(GetTranscodeLadderResponse { rungs }))
+        Ok(Response::new(GetTranscodeLadderResponse {
+            rungs: ladder.live,
+            offered: ladder.offered,
+        }))
     }
 }
 
@@ -2418,23 +2422,29 @@ mod tests {
         )?;
         assert_eq!(status.code(), tonic::Code::Unauthenticated);
 
-        // A rung that is not live is not offered, and nothing warms it here:
-        // the source is not in this node's hub.
+        // A rung that is not live is offered to viewers, and nothing warms it
+        // here: a request that does not wait brings no rung live.
         let mut request = ladder_request("media1");
         attach_test_auth(&mut request)?;
         let response = service.get_transcode_ladder(request).await?.into_inner();
         assert!(response.rungs.is_empty());
+        assert_eq!(response.offered, ["480p"], "the rungs a viewer may pick");
 
         register_live_rung(&registry).await?;
         let mut request = ladder_request("media1");
         attach_test_auth(&mut request)?;
         let response = service.get_transcode_ladder(request).await?.into_inner();
         assert_eq!(response.rungs, ["480p"], "the live rungs of the stream");
+        assert_eq!(response.offered, ["480p"]);
 
         let mut request = ladder_request("media2");
         attach_test_auth(&mut request)?;
         let response = service.get_transcode_ladder(request).await?.into_inner();
         assert!(response.rungs.is_empty(), "a stream that is not live");
+        assert!(
+            response.offered.is_empty(),
+            "a stream that is not live offers no rung"
+        );
         hub_task.abort();
         Ok(())
     }

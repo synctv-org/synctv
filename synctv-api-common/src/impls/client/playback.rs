@@ -184,18 +184,18 @@ fn retain_live_whep_if_enabled(
     Ok(true)
 }
 
-/// Append the transcode rungs that are live to a live playback result.
+/// Append the transcode rungs a viewer may pick to a live playback result.
 ///
 /// HTTP-FLV has no manifest of its own, so each flv source entry gains one
-/// sibling per live rung, labeled with the preset name; the rung rides in
-/// the media payload and becomes part of the signed URL resource. A viewer
-/// is offered a quality only while it is transcoding: asking for the rungs
-/// is also the demand that brings the best one that is not live yet live
-/// (see `TranscodeManager::ladder`), and every later request that names a
-/// rung brings it back when it has stopped in the meantime.
+/// sibling per rung, labeled with the preset name; the rung rides in the
+/// media payload and becomes part of the signed URL resource. The list names
+/// every quality the stream can offer, whether or not it is transcoding now,
+/// and comes at once: asking for it starts nothing. Picking one starts it on
+/// the node that owns the stream (see `TranscodeManager::offered` and
+/// `ensure_rung_stream`), and a pick that cannot start fails with the reason.
 /// HLS needs no siblings: its master playlist carries the quality ladder as
 /// variants and the player adapts between them.
-pub(crate) async fn append_live_transcode_rungs(
+pub(crate) async fn append_transcode_rungs(
     infrastructure: Option<&std::sync::Arc<synctv_livestream::LiveStreamingInfrastructure>>,
     result: &mut synctv_core::models::media::PlaybackResult,
 ) {
@@ -223,11 +223,7 @@ pub(crate) async fn append_live_transcode_rungs(
         return;
     };
     let rungs = manager
-        .ladder(
-            &result.room_id.to_string(),
-            &media_id.to_string(),
-            synctv_livestream::TranscodeManager::LADDER_WARM_WAIT,
-        )
+        .offered(&result.room_id.to_string(), &media_id.to_string())
         .await
         .unwrap_or_default();
     append_rung_siblings(result, &rungs);
@@ -625,7 +621,7 @@ impl ClientApiImpl {
             &mut full_result,
         )
         .await?;
-        append_live_transcode_rungs(
+        append_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
         )
@@ -769,7 +765,7 @@ impl ClientApiImpl {
             &mut full_result,
         )
         .await?;
-        append_live_transcode_rungs(
+        append_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
         )

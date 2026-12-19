@@ -32,9 +32,9 @@ service StreamRelayService {
     // or it has decided that the rung cannot run.
     rpc EnsureTranscodeRung(EnsureTranscodeRungRequest) returns (EnsureTranscodeRungResponse);
 
-    // Ask the node that owns a stream for the qualities it serves right now. The owner
-    // brings the best rung that is not live yet live, waits up to the given time for
-    // it, and answers with the rungs that are live.
+    // Ask the node that owns a stream for its ladder: the qualities a viewer may pick
+    // and the ones that are live. Asked with a wait, the owner brings the best rung that
+    // is not live yet live first and waits up to the given time for it.
     rpc GetTranscodeLadder(GetTranscodeLadderRequest) returns (GetTranscodeLadderResponse);
 }
 
@@ -95,12 +95,16 @@ message GetTranscodeLadderRequest {
     // The stream the rungs are qualities of.
     string media_id = 2;
     // How long the owner waits for a rung it brings live before it answers.
+    // Zero brings no rung live.
     uint32 wait_ms = 3;
 }
 
 message GetTranscodeLadderResponse {
     // The names of the rungs that are live, best first.
     repeated string rungs = 1;
+    // The names of the rungs a viewer may pick, best first: the live ones and
+    // the ones the owner starts when a viewer picks one.
+    repeated string offered = 2;
 }
 
 // Pull RTMP stream from publisher node

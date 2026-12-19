@@ -15,16 +15,20 @@
 //! worker-internal settings such as local capacity.
 //!
 //! Every node of a cluster runs the manager, and only the owner of a source
-//! schedules its rungs. The other nodes serve the rungs that are live and
-//! hand the demand of their viewers to the owner.
+//! schedules its rungs. The other nodes offer the same rungs as the owner,
+//! serve the ones that are live, and hand the demand of their viewers to the
+//! owner.
 //!
-//! A viewer is offered the rungs that are live only
-//! ([`TranscodeManager::ladder`]). Asking for that ladder, and every request
-//! that names a rung, is demand: the owner brings the rung live, and stops it
-//! again once nobody watches it. Demand lives exactly as long as the request
+//! A playback list names every rung a viewer may pick
+//! ([`TranscodeManager::offered`]), transcoding or not, and starts nothing.
+//! Picking one is the demand that starts it
+//! ([`TranscodeManager::ensure_rung_stream`]): the owner brings the rung live
+//! and stops it again once nobody watches it. An HLS player reads its master
+//! playlist once per session, so building one is the demand for one more rung
+//! ([`TranscodeManager::ladder`]). Demand lives exactly as long as the request
 //! that made it waits, so nothing is encoded for a request nobody waits for.
-//! A viewer naming a rung outranks a ladder request: a rung nobody has
-//! watched yet gives up its slot for one a viewer is waiting for.
+//! A viewer naming a rung outranks such a warm-up: a rung nobody has watched
+//! yet gives up its slot for one a viewer is waiting for.
 
 mod config;
 mod ffmpeg;
@@ -116,6 +120,16 @@ pub(crate) enum RungStart {
     Refused(String),
 }
 
+/// The rungs of a stream as its owner answers for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RungLadder {
+    /// The names of the rungs a viewer may pick, best first: the live ones
+    /// and the ones the owner starts when a viewer picks one.
+    pub offered: Vec<String>,
+    /// The names of the rungs that are live, best first.
+    pub live: Vec<String>,
+}
+
 /// Reaches the owner of a stream this node does not own, for its rungs.
 #[async_trait::async_trait]
 pub(crate) trait RungStarter: Send + Sync {
@@ -128,16 +142,16 @@ pub(crate) trait RungStarter: Send + Sync {
         rung: &str,
     ) -> StreamResult<RungStart>;
 
-    /// The names of the rungs of the owner's stream that are live, best first,
-    /// once the owner brought the best rung that is not live yet live and
-    /// waited for it for at most `wait`.
+    /// The ladder of the owner's stream, once the owner brought the best rung
+    /// that is not live yet live and waited for it for at most `wait`. A wait
+    /// of zero brings no rung live.
     async fn ladder(
         &self,
         owner: &StreamGeneration,
         room_id: &str,
         media_id: &str,
         wait: Duration,
-    ) -> StreamResult<Vec<String>>;
+    ) -> StreamResult<RungLadder>;
 }
 
 #[derive(Default)]
@@ -163,6 +177,27 @@ struct RunningRung {
     /// Set once a viewer watched this rung since it started. A rung nobody
     /// has watched yields its slot to a viewer waiting for another one.
     watched: bool,
+}
+
+impl RungState {
+    /// Whether the rung failed lately and its cooldown outlasts `deadline`, so
+    /// that a viewer waiting for it until then would not see it come live.
+    fn cooling_down_past(&self, deadline: std::time::Instant) -> bool {
+        self.last_failure
+            .map(|failed_at| RUNG_FAILURE_COOLDOWN.saturating_sub(failed_at.elapsed()))
+            .is_some_and(|left| std::time::Instant::now() + left > deadline)
+    }
+
+    /// Whether the rung is running and nobody ever watched it, so that it
+    /// gives up its slot for a viewer waiting for another rung.
+    fn is_unwatched(&self) -> bool {
+        self.running.as_ref().is_some_and(|running| {
+            !running.watched
+                && !running.cancel.is_cancelled()
+                && self.subscribers == 0
+                && self.waiting_viewers == 0
+        })
+    }
 }
 
 #[derive(Default)]
@@ -413,19 +448,52 @@ impl TranscodeManager {
     }
 
     /// The names of the transcode rungs of a stream that are live right now,
-    /// best first: the qualities a viewer can choose from next to the source.
-    /// A rung that is not live is never among them.
+    /// best first.
     ///
-    /// Asking for the ladder is the demand for the best rung that is not live
-    /// yet. The owner of the stream brings it live, and the answer waits up to
-    /// `wait`, so that a rung that starts in time is among the ones offered.
-    /// A stream that is not live has no rungs.
+    /// An HLS player reads its master playlist once per session, so the
+    /// playlist is the only place it learns of a rung. Asking for the ladder
+    /// is therefore the demand for the best rung that is not live yet: the
+    /// owner of the stream brings it live, and the answer waits up to `wait`,
+    /// so that a rung that starts in time is among the ones listed. A stream
+    /// that is not live has no rungs.
     pub async fn ladder(
         self: &Arc<Self>,
         room_id: &str,
         media_id: &str,
         wait: Duration,
     ) -> StreamResult<Vec<String>> {
+        Ok(self.ladder_for(room_id, media_id, wait).await?.live)
+    }
+
+    /// The names of the transcode rungs of a stream a viewer may pick, best
+    /// first: the ones transcoding and the ones the owner starts when a viewer
+    /// picks one. Left out are rungs that would only re-encode at the source's
+    /// own quality, rungs the owner found it cannot provide, and rungs cooling
+    /// down after a failure. A stream that is not live has none.
+    ///
+    /// The answer comes at once and starts nothing: a viewer starts a rung by
+    /// picking it ([`Self::ensure_rung_stream`]).
+    pub async fn offered(
+        self: &Arc<Self>,
+        room_id: &str,
+        media_id: &str,
+    ) -> StreamResult<Vec<String>> {
+        Ok(self
+            .ladder_for(room_id, media_id, Duration::ZERO)
+            .await?
+            .offered)
+    }
+
+    /// The ladder of a stream: the rungs a viewer may pick and the ones that
+    /// are live. The owner brings the best rung that is not live yet live and
+    /// waits for it for at most `warm_wait` first; a wait of zero starts
+    /// nothing.
+    pub(crate) async fn ladder_for(
+        self: &Arc<Self>,
+        room_id: &str,
+        media_id: &str,
+        warm_wait: Duration,
+    ) -> StreamResult<RungLadder> {
         let publisher = self
             .inner
             .registry
@@ -437,22 +505,65 @@ impl TranscodeManager {
                 ))
             })?;
         let Some(publisher) = publisher else {
-            return Ok(Vec::new());
+            return Ok(RungLadder::default());
         };
         if publisher.node_id != self.inner.local_node_id {
-            // Only the owner brings a rung live. When it cannot be asked, the
-            // ladder is what the registry states.
-            return match self.inner.rung_starter.get() {
-                Some(starter) => match starter.ladder(&publisher, room_id, media_id, wait).await {
-                    Ok(rungs) => Ok(rungs),
-                    Err(_) => self.live_rungs(room_id, media_id).await,
-                },
-                None => self.live_rungs(room_id, media_id).await,
-            };
+            // Only the owner knows which rungs it can start. When it cannot be
+            // asked, the rungs that are live are the ones a viewer can pick.
+            if let Some(starter) = self.inner.rung_starter.get() {
+                match starter
+                    .ladder(&publisher, room_id, media_id, warm_wait)
+                    .await
+                {
+                    Ok(ladder) => return Ok(ladder),
+                    Err(error) => debug!(
+                        room_id,
+                        media_id,
+                        %error,
+                        "The owner did not answer for the ladder; listing the rungs that are live"
+                    ),
+                }
+            }
+            let live = self.live_rungs(room_id, media_id).await?;
+            return Ok(RungLadder {
+                offered: live.clone(),
+                live,
+            });
         }
 
-        self.warm_best_rung(room_id, media_id, wait).await;
-        self.live_rungs(room_id, media_id).await
+        if !warm_wait.is_zero() {
+            self.warm_best_rung(room_id, media_id, warm_wait).await;
+        }
+        self.learn_source_metadata(room_id, media_id).await;
+        let live = self.live_rungs(room_id, media_id).await?;
+        let offered = self.offered_rungs(room_id, media_id, &live);
+        Ok(RungLadder { offered, live })
+    }
+
+    /// The rungs of a stream of this node a viewer may pick, in ladder order:
+    /// the live ones whatever their state, and otherwise the eligible ones a
+    /// pick would not be refused on account of a failure cooldown.
+    fn offered_rungs(&self, room_id: &str, media_id: &str, live: &[String]) -> Vec<String> {
+        let deadline = std::time::Instant::now() + RUNG_READY_TIMEOUT;
+        let state = self.inner.state.lock().expect("transcode state poisoned");
+        let source = state.get(&(room_id.to_string(), media_id.to_string()));
+        let eligible: Vec<&str> = eligible_presets_for(&self.inner.config.presets, source)
+            .iter()
+            .map(|preset| preset.name.as_str())
+            .collect();
+        self.inner
+            .config
+            .presets
+            .iter()
+            .filter(|preset| {
+                live.contains(&preset.name)
+                    || (eligible.contains(&preset.name.as_str())
+                        && !source
+                            .and_then(|source| source.rungs.get(&preset.name))
+                            .is_some_and(|rung| rung.cooling_down_past(deadline)))
+            })
+            .map(|preset| preset.name.clone())
+            .collect()
     }
 
     /// Brings the best rung of a stream of this node that is not live yet
@@ -530,9 +641,9 @@ impl TranscodeManager {
     }
 
     /// Reads the source's `onMetaData` from this node's hub while the shape
-    /// of the stream is unknown, so that the first rung chosen for a stream is
-    /// one worth running: the presets that would only re-encode at the
-    /// source's own quality are left out from the first ladder request on.
+    /// of the stream is unknown, so that the rungs worth offering for a
+    /// stream are known before anyone asks: the presets that would only
+    /// re-encode at the source's own quality are left out.
     ///
     /// Nothing is learned from a stream that is not in this node's hub, and a
     /// stream that publishes no metadata is read once per session.
@@ -725,6 +836,16 @@ impl TranscodeManager {
                 return Err(error);
             }
 
+            // No worker has a free slot and no rung would give one up: only a
+            // viewer leaving a rung changes that, and waiting does not bring
+            // it about.
+            if self.inner.no_capacity_for_viewer() {
+                guard.release();
+                return Err(StreamError::ResourceExhausted(format!(
+                    "transcode rung '{rung}' for {room_id}/{media_id} is not available: every transcode worker is busy with a quality other viewers watch"
+                )));
+            }
+
             if tokio::time::Instant::now() >= deadline {
                 return Err(StreamError::ResourceExhausted(format!(
                     "transcode rung '{rung}' for {room_id}/{media_id} did not become ready in time"
@@ -850,11 +971,28 @@ impl TranscodeManager {
         self.inner.schedule_wake.notify_one();
     }
 
+    /// Read the shape of a source of this node as soon as it publishes, so
+    /// that the first request for its qualities is answered with the right
+    /// rungs and no request waits for the probe.
+    fn learn_source_metadata_soon(self: &Arc<Self>, room_id: &str, media_id: &str) {
+        let manager = Arc::clone(self);
+        let (room_id, media_id) = (room_id.to_string(), media_id.to_string());
+        self.inner.tasks.spawn(
+            self.inner
+                .shutdown
+                .clone()
+                .run_until_cancelled_owned(async move {
+                    manager.learn_source_metadata(&room_id, &media_id).await;
+                }),
+        );
+    }
+
     /// Consume hub publish lifecycle events to keep per-source session state
     /// honest. A source end cancels its rungs and drops its bookkeeping; a
-    /// source start clears stale metadata from a previous session. Rung
-    /// publications carry the rung stream name, which never matches a
-    /// source's `(room, media)` key, so they land as harmless no-ops.
+    /// source start clears stale metadata from a previous session and reads
+    /// the new session's. Rung publications carry the rung stream name, which
+    /// never matches a source's `(room, media)` key, so they land as harmless
+    /// no-ops.
     pub fn spawn_lifecycle_watcher(
         self: &Arc<Self>,
         mut events: synctv_xiu::streamhub::define::BroadcastEventReceiver,
@@ -878,6 +1016,9 @@ impl TranscodeManager {
                             stream_name,
                         } = identifier;
                         manager.note_source_started(&app_name, &stream_name);
+                        if split_rung_stream_name(&stream_name).is_none() {
+                            manager.learn_source_metadata_soon(&app_name, &stream_name);
+                        }
                     }
                     Ok(BroadcastEvent::UnPublish { identifier, .. }) => {
                         let StreamIdentifier::Rtmp {
@@ -937,15 +1078,26 @@ impl ManagerInner {
         }
         // A rung that failed lately is not scheduled until its cooldown is
         // over.
-        let cooldown_left = rung_state
-            .last_failure
-            .map(|failed_at| RUNG_FAILURE_COOLDOWN.saturating_sub(failed_at.elapsed()));
-        if cooldown_left.is_some_and(|left| std::time::Instant::now() + left > deadline) {
+        if rung_state.cooling_down_past(deadline) {
             return Some(StreamError::ResourceExhausted(format!(
                 "transcode rung '{rung}' for {room_id}/{media_id} is not available: it failed lately and cools down"
             )));
         }
         None
+    }
+
+    /// Whether no rung can start for a viewer now: every worker was at
+    /// capacity at the last placement, no job has started or ended since, and
+    /// no rung would give up its slot for a viewer.
+    fn no_capacity_for_viewer(&self) -> bool {
+        if !self.capacity_saturated() {
+            return false;
+        }
+        let state = self.state.lock().expect("transcode state poisoned");
+        !state
+            .values()
+            .flat_map(|source| source.rungs.values())
+            .any(RungState::is_unwatched)
     }
 
     /// Stop a rung nobody has watched yet to free its slot for a viewer
@@ -964,11 +1116,9 @@ impl ManagerInner {
         let stopped = state.iter().find_map(|(key, source)| {
             source.rungs.iter().find_map(|(rung, rung_state)| {
                 let running = rung_state.running.as_ref()?;
-                let unwatched = !running.watched
-                    && !running.cancel.is_cancelled()
-                    && rung_state.subscribers == 0
-                    && rung_state.waiting_viewers == 0;
-                unwatched.then(|| (key.clone(), rung.clone(), running.cancel.clone()))
+                rung_state
+                    .is_unwatched()
+                    .then(|| (key.clone(), rung.clone(), running.cancel.clone()))
             })
         });
         if let Some((key, rung, cancel)) = &stopped {

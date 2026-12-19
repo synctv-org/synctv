@@ -101,7 +101,7 @@ impl AdminApiImpl {
         )?;
         // Match the client playback menu: live sources advertise their
         // transcode rungs alongside the source quality.
-        crate::impls::client::playback::append_live_transcode_rungs(
+        crate::impls::client::playback::append_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
         )
@@ -218,7 +218,7 @@ impl AdminApiImpl {
         )?;
         // Match the client playback menu: live sources advertise their
         // transcode rungs alongside the source quality.
-        crate::impls::client::playback::append_live_transcode_rungs(
+        crate::impls::client::playback::append_transcode_rungs(
             self.live_streaming_infrastructure.as_ref(),
             &mut full_result,
         )

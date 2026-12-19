@@ -9,7 +9,7 @@ use synctv_xiu::flv::amf0::{Amf0ValueType, amf0_reader::Amf0Reader, amf0_writer:
 use synctv_xiu::streamhub::utils::Uuid;
 
 use super::{
-    RungStart, RungStarter, RungState, SourceState, TranscodeManager, TranscodePreset,
+    RungLadder, RungStart, RungStarter, RungState, SourceState, TranscodeManager, TranscodePreset,
     parse_source_metadata, pick_most_demanded, rung_stream_name, split_rung_stream_name,
 };
 use crate::error::{StreamError, StreamResult};
@@ -906,6 +906,8 @@ struct RemoteOwner {
     answer: Answer,
     asks: AtomicUsize,
     ladders: AtomicUsize,
+    /// The waits of the ladder requests it was asked, in order.
+    waits: std::sync::Mutex<Vec<Duration>>,
 }
 
 #[derive(Clone, Copy)]
@@ -951,17 +953,26 @@ impl RungStarter for RemoteOwner {
         owner: &StreamGeneration,
         room_id: &str,
         media_id: &str,
-        _wait: Duration,
-    ) -> StreamResult<Vec<String>> {
+        wait: Duration,
+    ) -> StreamResult<RungLadder> {
         self.ladders.fetch_add(1, Ordering::SeqCst);
+        self.waits.lock().expect("waits").push(wait);
         assert_eq!(owner.node_id, "node-a", "the owner of the source is asked");
         assert_eq!((room_id, media_id), ("12", "2001"));
         match self.answer {
             Answer::Unreachable => Err(StreamError::ConnectionFailed(
                 "the owner did not answer".to_string(),
             )),
-            // The owner's rung of the source, as its ladder states it.
-            _ => Ok(vec!["480p".to_string()]),
+            // The owner's rung of the source: offered to every viewer, and
+            // live once a request waited for it.
+            _ => Ok(RungLadder {
+                offered: vec!["480p".to_string()],
+                live: if wait.is_zero() {
+                    Vec::new()
+                } else {
+                    vec!["480p".to_string()]
+                },
+            }),
         }
     }
 }
@@ -1021,6 +1032,7 @@ fn viewer_node(
         answer,
         asks: AtomicUsize::new(0),
         ladders: AtomicUsize::new(0),
+        waits: std::sync::Mutex::new(Vec::new()),
     });
     if starter {
         manager.set_rung_starter(std::sync::Arc::clone(&owner) as std::sync::Arc<dyn RungStarter>);
@@ -1117,13 +1129,19 @@ async fn the_ladder_of_a_stream_of_another_node_is_its_owner_s() -> anyhow::Resu
     let (manager, owner) = viewer_node(Answer::Live, true);
     source_is_live(&owner).await;
 
+    let wait = Duration::from_secs(3);
     assert_eq!(
-        manager.ladder("12", "2001", Duration::from_secs(3)).await?,
+        manager.ladder("12", "2001", wait).await?,
         ["480p"],
         "the rungs the owner states are the ladder"
     );
     assert_eq!(owner.ladders.load(Ordering::SeqCst), 1);
     assert_eq!(owner.asks.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *owner.waits.lock().expect("waits"),
+        [wait],
+        "the owner is asked to wait as long as the request does"
+    );
     let state = manager
         .inner
         .state
@@ -1134,6 +1152,37 @@ async fn the_ladder_of_a_stream_of_another_node_is_its_owner_s() -> anyhow::Resu
             .get(&("12".to_string(), "2001".to_string()))
             .is_none_or(|source| source.rungs.is_empty()),
         "the viewer's node warms nothing itself"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_qualities_of_a_stream_of_another_node_are_its_owner_s() -> anyhow::Result<()> {
+    let (manager, owner) = viewer_node(Answer::Live, true);
+    source_is_live(&owner).await;
+
+    assert_eq!(
+        manager.offered("12", "2001").await?,
+        ["480p"],
+        "the rungs the owner offers are the qualities a viewer may pick"
+    );
+    assert_eq!(owner.ladders.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *owner.waits.lock().expect("waits"),
+        [Duration::ZERO],
+        "the owner brings no rung live for the quality list"
+    );
+    assert_eq!(owner.asks.load(Ordering::SeqCst), 0);
+    let state = manager
+        .inner
+        .state
+        .lock()
+        .expect("transcode state poisoned");
+    assert!(
+        state
+            .get(&("12".to_string(), "2001".to_string()))
+            .is_none_or(|source| source.rungs.is_empty()),
+        "the quality list leaves no demand behind"
     );
     Ok(())
 }
@@ -1150,11 +1199,17 @@ async fn the_ladder_falls_back_to_the_registry_when_the_owner_cannot_be_asked() 
             .await?
             .is_empty()
     );
+    assert!(manager.offered("12", "2001").await?.is_empty());
     register(owner.registry.as_ref(), "node-a", "2001-480p").await;
     assert_eq!(
         manager.ladder("12", "2001", Duration::from_secs(3)).await?,
         ["480p"],
         "a rung that is live is offered whatever the owner answers"
+    );
+    assert_eq!(
+        manager.offered("12", "2001").await?,
+        ["480p"],
+        "a rung that is live can be picked whatever the owner answers"
     );
     Ok(())
 }
@@ -1169,6 +1224,7 @@ async fn a_stream_that_is_not_live_has_no_ladder() -> anyhow::Result<()> {
             .await?
             .is_empty()
     );
+    assert!(manager.offered("12", "2001").await?.is_empty());
     assert_eq!(owner.ladders.load(Ordering::SeqCst), 0);
     Ok(())
 }
@@ -1404,20 +1460,41 @@ async fn the_ladder_brings_the_best_rung_worth_running_live_and_offers_it() -> a
 }
 
 #[tokio::test]
-async fn a_ladder_request_leaves_no_rung_to_start_once_it_stops_waiting() -> anyhow::Result<()> {
-    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+async fn the_qualities_name_every_rung_the_source_needs_and_start_nothing() -> anyhow::Result<()> {
+    let mut node = OwnerNode::new(1, &[("720p", 720), ("480p", 480)]);
     node.publish("room", "media", (1920, 1080)).await?;
+    // A 720p30 source has nothing to gain from its 720p rung.
+    node.publish("room", "small", (1280, 720)).await?;
 
+    let started = Instant::now();
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["720p", "480p"],
+        "every quality the source needs is offered, transcoding or not"
+    );
+    assert_eq!(
+        node.manager.offered("room", "small").await?,
+        ["480p"],
+        "a rung that would only re-encode at the source's own quality is left out"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the qualities are answered without waiting for a rung"
+    );
     assert!(
         node.manager
             .ladder("room", "media", Duration::ZERO)
             .await?
-            .is_empty()
+            .is_empty(),
+        "nothing is live until a viewer picks a quality"
     );
+
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !node.rung_is_live("room", "media", "480p").await,
-        "a request that waited for nothing warmed nothing"
+        !node.rung_is_live("room", "media", "720p").await
+            && !node.rung_is_live("room", "media", "480p").await
+            && !node.rung_is_live("room", "small", "480p").await,
+        "asking for the qualities starts no rung"
     );
     let state = node
         .manager
@@ -1429,7 +1506,135 @@ async fn a_ladder_request_leaves_no_rung_to_start_once_it_stops_waiting() -> any
         state
             .get(&("room".to_string(), "media".to_string()))
             .is_none_or(|source| source.rungs.is_empty()),
-        "no demand outlives the request that made it"
+        "the quality list leaves no demand behind"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_shape_of_a_source_is_read_as_it_publishes() -> anyhow::Result<()> {
+    use synctv_xiu::streamhub::define::{BroadcastEvent, PublishType};
+
+    let mut node = OwnerNode::new(1, &[("720p", 720), ("480p", 480)]);
+    let (events, events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
+
+    // A 720p30 source has nothing to gain from its 720p rung.
+    node.publish("room", "media", (1280, 720)).await?;
+    events
+        .send(BroadcastEvent::Publish {
+            identifier: synctv_xiu::streamhub::stream::StreamIdentifier::Rtmp {
+                app_name: "room".to_string(),
+                stream_name: "media".to_string(),
+            },
+            pub_type: PublishType::RtmpPush,
+            generation_id: Uuid::new(),
+        })
+        .expect("send publish");
+
+    // The shape is read before anyone asks for the stream's qualities.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let known = {
+            let state = node
+                .manager
+                .inner
+                .state
+                .lock()
+                .expect("transcode state poisoned");
+            state
+                .get(&("room".to_string(), "media".to_string()))
+                .is_some_and(|source| source.metadata_checked)
+        };
+        if known || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let source = state
+            .get(&("room".to_string(), "media".to_string()))
+            .expect("the source is known once it publishes");
+        assert_eq!(source.source_resolution, Some((1280, 720)));
+    }
+
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["480p"],
+        "the first request for the qualities gets the rungs the source needs"
+    );
+    watcher.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rung_that_failed_lately_is_not_offered_until_it_cools_down() -> anyhow::Result<()> {
+    let mut node = OwnerNode::new(1, &[("720p", 720), ("480p", 480)]);
+    node.publish("room", "media", (1920, 1080)).await?;
+    let key = ("room".to_string(), "media".to_string());
+    let cooled_down = std::time::Instant::now()
+        .checked_sub(super::RUNG_FAILURE_COOLDOWN + Duration::from_secs(1))
+        .expect("the clock reads from before the cooldown");
+    {
+        let mut state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let rungs = &mut state.entry(key.clone()).or_default().rungs;
+        rungs.entry("480p".to_string()).or_default().last_failure = Some(std::time::Instant::now());
+        rungs.entry("720p".to_string()).or_default().unsupported = Some("the codec".to_string());
+    }
+    assert!(
+        node.manager.offered("room", "media").await?.is_empty(),
+        "a rung cooling down after a failure and a rung the source cannot provide are left out"
+    );
+    {
+        let mut state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let rungs = &mut state.get_mut(&key).expect("the source").rungs;
+        rungs.get_mut("720p").expect("the rung").unsupported = None;
+        rungs.get_mut("480p").expect("the rung").last_failure = Some(cooled_down);
+    }
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["720p", "480p"],
+        "a rung is offered again once it cooled down"
+    );
+
+    // A live rung is offered whatever its state: picking it needs no scheduling.
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "720p")
+        .await?;
+    wait_until_live(&node, "room", "media", "720p").await?;
+    {
+        let mut state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let rungs = &mut state.get_mut(&key).expect("the source").rungs;
+        let failed_now = std::time::Instant::now();
+        rungs.get_mut("480p").expect("the rung").last_failure = Some(failed_now);
+        rungs.get_mut("720p").expect("the live rung").last_failure = Some(failed_now);
+    }
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["720p"],
+        "the live rung stays offered, the failed one does not"
     );
     Ok(())
 }
@@ -1521,11 +1726,14 @@ async fn a_rung_someone_watches_keeps_its_slot() -> anyhow::Result<()> {
         node.manager.ladder("room", "media", LADDER_WAIT).await?,
         ["480p"]
     );
-    let _viewer = node
+    let viewer = node
         .manager
         .ensure_rung_stream("room", "media", "480p")
         .await?;
 
+    // The single slot belongs to a rung someone watches: nothing can give it
+    // up, so the pick fails at once instead of waiting out its timeout.
+    let started = Instant::now();
     let Err(error) = node
         .manager
         .ensure_rung_stream("room", "other", "480p")
@@ -1534,10 +1742,70 @@ async fn a_rung_someone_watches_keeps_its_slot() -> anyhow::Result<()> {
         anyhow::bail!("the single slot was taken by a rung someone watches");
     };
     assert!(
-        error.to_string().contains("did not become ready in time"),
-        "{error}"
+        error.to_string().contains("every transcode worker is busy"),
+        "the viewer learns why the quality cannot start: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a pick nothing can serve fails at once, took {:?}",
+        started.elapsed()
     );
     assert!(node.rung_is_live("room", "media", "480p").await);
+    assert!(!node.rung_is_live("room", "other", "480p").await);
+
+    // The refused pick leaves no demand behind.
+    {
+        let state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        assert!(
+            state
+                .get(&("room".to_string(), "other".to_string()))
+                .is_none_or(|source| source.rungs.is_empty()),
+            "no demand outlives the refused pick"
+        );
+    }
+
+    // Once the watched rung idles out, the quality starts for the next pick.
+    // The scheduler measures the idle grace on the system clock, which the
+    // paused clock of this test does not move: the rung is aged by hand.
+    drop(viewer);
+    {
+        let mut state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let rung = state
+            .get_mut(&("room".to_string(), "media".to_string()))
+            .and_then(|source| source.rungs.get_mut("480p"))
+            .expect("the rung somebody watched");
+        rung.running
+            .as_mut()
+            .expect("the rung runs until the scheduler stops it")
+            .idle_since = Some(
+            std::time::Instant::now()
+                .checked_sub(super::RUNG_IDLE_GRACE)
+                .expect("the clock reads from before the grace period"),
+        );
+    }
+    tokio::time::advance(super::SCHEDULER_TICK).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node.rung_is_live("room", "media", "480p").await {
+        if Instant::now() >= deadline {
+            anyhow::bail!("the idle rung kept its slot");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _next = node
+        .manager
+        .ensure_rung_stream("room", "other", "480p")
+        .await?;
+    wait_until_live(&node, "room", "other", "480p").await?;
     Ok(())
 }
 

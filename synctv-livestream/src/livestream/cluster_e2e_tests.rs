@@ -591,11 +591,13 @@ async fn two_real_livestream_nodes_relay_rtmp_to_flv_and_proxy_memory_hls() -> R
 
 /// The transcode ladder across two nodes, end to end: the node that owns the
 /// source is the only one that transcodes, and the viewers of any node get
-/// the same ladder. A ladder request on another node has the owner warm the
+/// the same qualities. A quality list on another node is the owner's, answered
+/// at once and starting nothing; an HLS master playlist has the owner warm the
 /// best rung worth running; a viewer there naming a rung has the owner start
-/// it, taking the slot of a rung nobody watches; a rung the source does not
-/// need is refused at once; and the rung serves FLV and HLS through the
-/// relay. Requires Docker and a host `ffmpeg`.
+/// it, taking the slot of a rung nobody watches, and a pick nothing can serve
+/// fails at once; a rung the source does not need is refused at once; and the
+/// rung serves FLV and HLS through the relay. Requires Docker and a host
+/// `ffmpeg`.
 #[tokio::test]
 #[ignore = "Requires Docker (testcontainers) and a host ffmpeg binary"]
 async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()> {
@@ -765,9 +767,43 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
         .infrastructure
         .transcode_manager()
         .context("node-b runs the transcode manager")?;
+    let warmed_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, WARMED_RUNG);
+    let demanded_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, DEMANDED_RUNG);
 
-    // The ladder asked on node-b is answered by the owner: it brings the best
-    // rung the 720p source needs live, and lists no other.
+    // The qualities asked on node-b are the owner's, answered at once: every
+    // rung the 720p source needs, transcoding or not, without the one it does
+    // not need. Asking for them starts nothing.
+    let offered_started_at = Instant::now();
+    let offered = ladder_of_b
+        .offered(ROOM, RUNG_SOURCE_MEDIA)
+        .await
+        .context("the qualities of node-b did not resolve")?;
+    assert_eq!(
+        offered,
+        [WARMED_RUNG, DEMANDED_RUNG],
+        "the owner offers every rung the source needs, live or not"
+    );
+    assert!(
+        offered_started_at.elapsed() < Duration::from_secs(5),
+        "the quality list waits for no rung: {:?}",
+        offered_started_at.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for media_id in [&warmed_media_id, &demanded_media_id] {
+        assert!(
+            node_b
+                .infrastructure
+                .registry
+                .get_active_generation(ROOM, media_id)
+                .await?
+                .is_none(),
+            "asking for the qualities started the rung {media_id}"
+        );
+    }
+
+    // An HLS master playlist is read once per session: building it has the
+    // owner bring the best rung the 720p source needs live, and it lists no
+    // other.
     let ladder = ladder_of_b
         .ladder(ROOM, RUNG_SOURCE_MEDIA, LADDER_WAIT)
         .await
@@ -795,7 +831,6 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     // A variant URL names the generation the ladder listed. The rung stops
     // and starts again with new generations, so its playlist is served from
     // the rung's current generation under that URL.
-    let warmed_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, WARMED_RUNG);
     let live_warmed = node_b
         .infrastructure
         .registry
@@ -814,7 +849,6 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
 
     // A viewer on node-b naming a rung nobody started has the owner start
     // it. The single slot belongs to the warmed rung, which nobody watches.
-    let demanded_media_id = crate::rung_stream_name(RUNG_SOURCE_MEDIA, DEMANDED_RUNG);
     let (mut remote_flv, remote_guards) = tokio::time::timeout(
         LADDER_WAIT,
         FlvStreamingApi::create_session_with_pull(
@@ -833,6 +867,40 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
         Duration::from_secs(10),
     )
     .await?;
+
+    // The qualities still list the stopped rung, but the single slot now
+    // belongs to the rung the viewer watches: picking it fails at once with
+    // the owner's reason, instead of waiting out the timeout.
+    assert_eq!(
+        ladder_of_b
+            .offered(ROOM, RUNG_SOURCE_MEDIA)
+            .await
+            .context("the qualities of node-b did not resolve")?,
+        [WARMED_RUNG, DEMANDED_RUNG],
+        "the qualities do not change with what is live"
+    );
+    let busy_started_at = Instant::now();
+    let busy = FlvStreamingApi::create_session_with_pull(
+        &node_b.infrastructure,
+        ROOM,
+        &warmed_media_id,
+        None,
+    )
+    .await;
+    let busy_elapsed = busy_started_at.elapsed();
+    let Err(busy_reason) = busy else {
+        anyhow::bail!("the single slot belongs to a rung a viewer watches");
+    };
+    assert!(
+        busy_reason
+            .to_string()
+            .contains("every transcode worker is busy"),
+        "the reason of the owner reaches the viewer: {busy_reason}"
+    );
+    assert!(
+        busy_elapsed < Duration::from_secs(5),
+        "a pick nothing can serve fails at once, took {busy_elapsed:?}"
+    );
 
     // A rung the source does not need is refused at once, with the owner's
     // reason; an unconfigured rung never resolves.

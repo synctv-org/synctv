@@ -22,14 +22,15 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use percent_encoding::percent_decode_str;
 use synctv_adapter::PublicIdCodec;
+use synctv_cluster::discovery::{ClusterHealthRuntime, NodeHealth};
 use synctv_core::{
     Error as CoreError, RedisConnectionRuntime, SharedStateMode, SharedStateProfile,
     models::{MediaId, Room, RoomId, RoomStatus, UserId},
     service::{RoomService, StreamingPublishKeyService, UserService},
 };
 use synctv_livestream::{
-    PUBLISHER_TTL_SECS, PublisherControlHandle, PublisherStopOutcome, PublisherStopRequest,
-    StreamRegistryTrait, StreamTracker,
+    NodeVerdict, NodeVerdicts, PUBLISHER_TTL_SECS, PublisherControlHandle, PublisherStopOutcome,
+    PublisherStopRequest, StreamRegistryTrait, StreamTracker, release_stream_of_gone_node,
 };
 // TTL for the per-user rtmp:user_stream:{user_id} Redis key, matching the publisher TTL.
 use synctv_xiu::rtmp::auth::{
@@ -188,6 +189,28 @@ pub(crate) fn user_stream_index_from_shared_state_profile(
     }
 }
 
+/// What the cluster says about its nodes, for a publish attempt that finds the
+/// stream registered by another node.
+pub(crate) struct ClusterNodeVerdicts(pub(crate) Arc<dyn ClusterHealthRuntime>);
+
+#[async_trait]
+impl NodeVerdicts for ClusterNodeVerdicts {
+    async fn verdict_on(&self, node_id: &str) -> Option<NodeVerdict> {
+        self.0
+            .get_node_status(node_id)
+            .await
+            .map(|health| match health {
+                NodeHealth::Healthy => NodeVerdict::Healthy,
+                NodeHealth::Degraded => NodeVerdict::Degraded,
+                NodeHealth::Unhealthy => NodeVerdict::Unhealthy,
+            })
+    }
+
+    fn are_current(&self) -> bool {
+        self.0.has_current_snapshot()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PendingPublishCleanup {
     lease_epoch: u64,
@@ -205,6 +228,10 @@ struct PublisherCleanupRuntime {
     user_stream_index: Arc<dyn UserStreamIndex>,
     publisher_stop_control: Arc<dyn PublisherStopControl>,
     pending_publish_cleanups: Arc<DashMap<Uuid, PendingPublishCleanup>>,
+    /// The verdicts of the cluster on its nodes. A publish attempt that finds
+    /// the stream registered by a node the cluster reports gone takes the
+    /// stream over; without them such an attempt is refused.
+    node_verdicts: Option<Arc<dyn NodeVerdicts>>,
 }
 
 struct PublisherCleanupRuntimeConfig {
@@ -226,6 +253,7 @@ impl PublisherCleanupRuntime {
             user_stream_index: config.user_stream_index,
             publisher_stop_control: config.publisher_stop_control,
             pending_publish_cleanups: Arc::new(DashMap::new()),
+            node_verdicts: None,
         }
     }
 }
@@ -285,6 +313,13 @@ impl SyncTvRtmpAuth {
             public_id_codec: config.public_id_codec,
             is_restarting: config.is_restarting,
         }
+    }
+
+    /// Lets a publish attempt take a stream over from a node the cluster
+    /// reports gone.
+    pub fn with_node_verdicts(mut self, verdicts: Arc<dyn NodeVerdicts>) -> Self {
+        self.publisher_cleanup.node_verdicts = Some(verdicts);
+        self
     }
 
     fn decode_rtmp_room_id(
@@ -440,18 +475,24 @@ impl PublisherCleanupRuntime {
         validated: &ValidatedPublish,
         generation_id: Uuid,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let registered = self
-            .registry
-            .try_activate_generation(
+        let mut registered = self.register_in_registry(validated, generation_id).await?;
+
+        // A node that went away leaves its registration behind until its
+        // lease expires, minutes later. When the cluster reports that node
+        // gone, its registration gives way to this attempt.
+        if !registered
+            && let Some(verdicts) = &self.node_verdicts
+            && release_stream_of_gone_node(
+                self.registry.as_ref(),
+                verdicts.as_ref(),
+                &self.node_id,
                 &validated.room_id.to_string(),
                 &validated.media_id.to_string(),
-                &self.node_id,
-                &validated.user_id.to_string(),
-                &self.cluster_address,
-                &generation_id.to_string(),
             )
-            .await
-            .map_err(|e| format!("Failed to register publisher in Redis: {e}"))?;
+            .await?
+        {
+            registered = self.register_in_registry(validated, generation_id).await?;
+        }
 
         if !registered {
             return Err(format!(
@@ -534,6 +575,26 @@ impl PublisherCleanupRuntime {
         );
 
         Ok(())
+    }
+
+    /// Registers the publisher in the registry, and tells whether the stream
+    /// was free for it.
+    async fn register_in_registry(
+        &self,
+        validated: &ValidatedPublish,
+        generation_id: Uuid,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        self.registry
+            .try_activate_generation(
+                &validated.room_id.to_string(),
+                &validated.media_id.to_string(),
+                &self.node_id,
+                &validated.user_id.to_string(),
+                &self.cluster_address,
+                &generation_id.to_string(),
+            )
+            .await
+            .map_err(|e| format!("Failed to register publisher in Redis: {e}").into())
     }
 
     async fn cleanup_on_unpublish(&self, generation_id: Uuid, room_id: &str, media_id: &str) {
@@ -1006,6 +1067,7 @@ impl SyncTvRtmpAuth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1620,6 +1682,147 @@ mod tests {
             auth_level: "test",
             media_mode: synctv_core::models::RtmpStreamMode::Default,
         }
+    }
+
+    /// What the cluster says about its nodes, as a test states it.
+    struct StatedNodeVerdicts {
+        verdicts: HashMap<&'static str, Option<NodeVerdict>>,
+        current: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl NodeVerdicts for StatedNodeVerdicts {
+        async fn verdict_on(&self, node_id: &str) -> Option<NodeVerdict> {
+            self.verdicts.get(node_id).copied().flatten()
+        }
+
+        fn are_current(&self) -> bool {
+            self.current
+        }
+    }
+
+    const EARLIER_OWNER: &str = "node-that-went-away";
+
+    /// A registry in which a node that publishes nothing here registered the
+    /// stream, as one that went away leaves it.
+    async fn stream_left_by_earlier_owner(
+        registry: &Arc<dyn StreamRegistryTrait>,
+        room_id: &str,
+        media_id: &str,
+    ) {
+        assert!(
+            registry
+                .try_activate_generation(
+                    room_id,
+                    media_id,
+                    EARLIER_OWNER,
+                    "7",
+                    "127.0.0.1:1936",
+                    &Uuid::new().to_string(),
+                )
+                .await
+                .expect("the earlier owner registers the stream"),
+            "the stream takes its key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_takes_a_stream_over_from_a_node_the_cluster_reports_gone() {
+        let registry = local_stream_registry();
+        let mut runtime = make_publisher_cleanup_runtime(registry.clone());
+        runtime.node_verdicts = Some(Arc::new(StatedNodeVerdicts {
+            verdicts: HashMap::from([(EARLIER_OWNER, Some(NodeVerdict::Unhealthy))]),
+            current: true,
+        }));
+        stream_left_by_earlier_owner(&registry, "108", "208").await;
+
+        runtime
+            .register_and_start_ttl(&validated_publish("108", "208", "308"), Uuid::new())
+            .await
+            .expect("the registration of a node the cluster reports gone gives way");
+
+        let registered = registry
+            .get_active_generation("108", "208")
+            .await
+            .expect("publisher lookup should succeed")
+            .expect("this node registered the stream");
+        assert_eq!(registered.node_id, "node-1");
+    }
+
+    #[tokio::test]
+    async fn a_publish_leaves_a_stream_to_a_node_the_cluster_reports_alive() {
+        for alive in [NodeVerdict::Healthy, NodeVerdict::Degraded] {
+            let registry = local_stream_registry();
+            let mut runtime = make_publisher_cleanup_runtime(registry.clone());
+            runtime.node_verdicts = Some(Arc::new(StatedNodeVerdicts {
+                verdicts: HashMap::from([(EARLIER_OWNER, Some(alive))]),
+                current: true,
+            }));
+            stream_left_by_earlier_owner(&registry, "109", "209").await;
+
+            let refused = runtime
+                .register_and_start_ttl(&validated_publish("109", "209", "309"), Uuid::new())
+                .await
+                .expect_err("a node the cluster reports alive keeps its stream");
+
+            assert!(
+                refused
+                    .to_string()
+                    .contains("Another publisher is already active"),
+                "the publish is refused as before: {refused}"
+            );
+            assert_eq!(
+                registry
+                    .get_active_generation("109", "209")
+                    .await
+                    .expect("publisher lookup should succeed")
+                    .expect("the registration of the node reported alive stays")
+                    .node_id,
+                EARLIER_OWNER
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publish_decides_nothing_on_verdicts_that_are_not_current() {
+        let registry = local_stream_registry();
+        let mut runtime = make_publisher_cleanup_runtime(registry.clone());
+        runtime.node_verdicts = Some(Arc::new(StatedNodeVerdicts {
+            verdicts: HashMap::from([(EARLIER_OWNER, Some(NodeVerdict::Unhealthy))]),
+            current: false,
+        }));
+        stream_left_by_earlier_owner(&registry, "110", "210").await;
+
+        let refused = runtime
+            .register_and_start_ttl(&validated_publish("110", "210", "310"), Uuid::new())
+            .await
+            .expect_err("a verdict read earlier decides nothing");
+
+        assert!(
+            refused
+                .to_string()
+                .contains("Another publisher is already active"),
+            "the publish is refused as before: {refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_without_the_cluster_verdicts_is_refused_as_before() {
+        let registry = local_stream_registry();
+        let runtime = make_publisher_cleanup_runtime(registry.clone());
+        stream_left_by_earlier_owner(&registry, "111", "211").await;
+
+        let refused = runtime
+            .register_and_start_ttl(&validated_publish("111", "211", "311"), Uuid::new())
+            .await
+            .expect_err("without the verdicts of the cluster nothing is taken over");
+
+        assert!(
+            refused
+                .to_string()
+                .contains("Another publisher is already active"),
+            "the publish is refused as before: {refused}"
+        );
     }
 
     #[tokio::test]

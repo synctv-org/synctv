@@ -1891,10 +1891,19 @@ impl crate::relay::NodeVerdicts for ProbingVerdicts {
         Some(crate::relay::NodeVerdict::Healthy)
     }
 
+    /// Asks the node, as the health monitor does: a probe that fails is
+    /// followed by a second, so that one lost probe does not make a node gone.
     async fn verdict_on_now(&self, _node_id: &str) -> Option<crate::relay::NodeVerdict> {
-        self.probes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(if answers_rtmp_handshake(self.address).await {
+        let mut answered = false;
+        for _ in 0..2 {
+            self.probes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answered |= answers_rtmp_handshake(self.address).await;
+            if answered {
+                break;
+            }
+        }
+        Some(if answered {
             crate::relay::NodeVerdict::Healthy
         } else {
             crate::relay::NodeVerdict::Unhealthy
@@ -1930,21 +1939,35 @@ async fn answers_rtmp_handshake(address: std::net::SocketAddr) -> bool {
         .is_ok_and(|answered| answered.is_ok())
 }
 
+/// What a test has a node on its own thread do.
+enum NodeCommand {
+    /// Hold every connection and answer nothing, as a replica does whose
+    /// machine stops. The next word on the other line lets it answer again.
+    FallSilent,
+    /// Pull a source from its origin for the cluster, and keep pulling it.
+    Pull {
+        source: synctv_core::models::LiveProxyMediaSourceConfig,
+        pulled: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+}
+
 /// A node on a runtime of its own thread, so that a test can have it go away
 /// the way a replica does: at once, or without a word.
 struct NodeOnItsOwnThread {
     rtmp_address: std::net::SocketAddr,
     _control: crate::PublisherControlHandle,
-    command: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    command: Option<tokio::sync::mpsc::UnboundedSender<NodeCommand>>,
     answer_again: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<Result<()>>>,
 }
 
 impl NodeOnItsOwnThread {
     /// Serves the node on the listeners given, from a registry it connects
-    /// to itself.
+    /// to itself. A node that pulls sources may pull them from anywhere,
+    /// an origin of the test included.
     async fn start(
         node_id: &'static str,
+        pulls_sources: bool,
         redis: redis::Client,
         key_prefix: String,
         rtmp_listener: TcpListener,
@@ -1953,7 +1976,7 @@ impl NodeOnItsOwnThread {
         let rtmp_address = rtmp_listener.local_addr()?;
         let relay_address = relay_listener.local_addr()?;
         let (ready, started) = tokio::sync::oneshot::channel();
-        let (command, mut commands) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (command, mut commands) = tokio::sync::mpsc::unbounded_channel::<NodeCommand>();
         let (answer_again, answered) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("cluster-test-node".to_string())
@@ -1964,8 +1987,12 @@ impl NodeOnItsOwnThread {
                 let served = runtime.block_on(async {
                     let registry =
                         shared_registry(redis.get_connection_manager().await?, &key_prefix);
+                    let mut node_config = config(node_id, rtmp_address, relay_address);
+                    if pulls_sources {
+                        node_config.ssrf_guard = SsrfGuard::disabled();
+                    }
                     let server = LivestreamServer::new(
-                        config(node_id, rtmp_address, relay_address),
+                        node_config,
                         Arc::clone(&registry),
                         Arc::new(StreamTracker::new()),
                     )
@@ -1981,12 +2008,25 @@ impl NodeOnItsOwnThread {
                     let relay_cancel = CancellationToken::new();
                     let _relay = serve_relay(&node, node_id, relay_listener, relay_cancel);
                     let _ = ready.send(control);
-                    // Each word tells the node to hold its connections and
-                    // answer nothing, as a replica does whose machine stops;
-                    // the next word on the other line lets it answer again.
-                    while commands.recv().await.is_some() {
-                        let _ = answered.recv();
+                    // What the node pulls stays pulled for as long as it runs.
+                    let mut pulls = Vec::new();
+                    loop {
+                        match commands.recv().await {
+                            Some(NodeCommand::FallSilent) => {
+                                let _ = answered.recv();
+                            }
+                            Some(NodeCommand::Pull { source, pulled }) => {
+                                let _ = pulled.send(
+                                    node.infrastructure
+                                        .ensure_external_pull_stream(ROOM, MEDIA, &source)
+                                        .await
+                                        .map(|pull| pulls.push(pull)),
+                                );
+                            }
+                            None => break,
+                        }
                     }
+                    drop(pulls);
                     Ok(())
                 });
                 // Every task of the node ends here, as a process's do when it
@@ -2010,9 +2050,24 @@ impl NodeOnItsOwnThread {
         self.command
             .as_ref()
             .context("the node is gone")?
-            .send(())
+            .send(NodeCommand::FallSilent)
             .context("the node is gone")?;
         Ok(())
+    }
+
+    /// The node pulls a source from its origin for the cluster from now on,
+    /// as the first viewer to ask it has it do.
+    async fn pull(&self, source: synctv_core::models::LiveProxyMediaSourceConfig) -> Result<()> {
+        let (pulled, pulled_result) = tokio::sync::oneshot::channel();
+        self.command
+            .as_ref()
+            .context("the node is gone")?
+            .send(NodeCommand::Pull { source, pulled })
+            .context("the node is gone")?;
+        tokio::time::timeout(Duration::from_secs(10), pulled_result)
+            .await
+            .context("the node did not answer about the pull")?
+            .context("the node is gone")?
     }
 
     /// A node that fell silent answers again.
@@ -2055,13 +2110,16 @@ struct ClusterWithAnAwayNode {
 }
 
 impl ClusterWithAnAwayNode {
-    async fn start(label: &str) -> Result<Self> {
+    /// Starts the two nodes. Nodes that pull sources may pull them from
+    /// anywhere, an origin of the test included.
+    async fn start(label: &str, pulls_sources: bool) -> Result<Self> {
         let (redis, client, manager) =
             synctv_core_testing::start_redis_client_manager_with_label(label).await;
         let prefix = synctv_core_testing::test_redis_key_prefix(label);
         let registry_b = shared_registry(manager, &prefix);
         let node_a = NodeOnItsOwnThread::start(
             "node-a",
+            pulls_sources,
             client,
             prefix,
             TcpListener::bind("127.0.0.1:0").await?,
@@ -2076,8 +2134,12 @@ impl ClusterWithAnAwayNode {
         let relay_listener_b = TcpListener::bind("127.0.0.1:0").await?;
         let rtmp_address_b = rtmp_listener_b.local_addr()?;
         let relay_address_b = relay_listener_b.local_addr()?;
+        let mut node_b_config = config("node-b", rtmp_address_b, relay_address_b);
+        if pulls_sources {
+            node_b_config.ssrf_guard = SsrfGuard::disabled();
+        }
         let server_b = LivestreamServer::new(
-            config("node-b", rtmp_address_b, relay_address_b),
+            node_b_config,
             Arc::clone(&registry_b),
             Arc::new(StreamTracker::new()),
         )
@@ -2150,7 +2212,7 @@ async fn until_the_session_ends(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Requires Docker (testcontainers)"]
 async fn a_node_that_goes_away_takes_no_viewer_with_it() -> Result<()> {
-    let mut cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-away").await?;
+    let mut cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-away", false).await?;
     let mut publisher = RtmpPublisher::connect(cluster.node_a.rtmp_address, ROOM, MEDIA).await?;
     let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
     assert_eq!(first.node_id, "node-a");
@@ -2245,7 +2307,7 @@ async fn a_node_that_goes_away_takes_no_viewer_with_it() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Requires Docker (testcontainers)"]
 async fn a_node_that_falls_silent_takes_no_viewer_with_it() -> Result<()> {
-    let cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-silent").await?;
+    let cluster = ClusterWithAnAwayNode::start("livestream-cluster-node-silent", false).await?;
     let mut publisher = RtmpPublisher::connect(cluster.node_a.rtmp_address, ROOM, MEDIA).await?;
     let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
     assert_eq!(first.node_id, "node-a");
@@ -2282,5 +2344,211 @@ async fn a_node_that_falls_silent_takes_no_viewer_with_it() -> Result<()> {
         "a stream of a node that answers is not taken over"
     );
     publisher.close();
+    cluster.stop().await
+}
+
+/// An origin that serves a live stream over HTTP-FLV to whoever asks, for as
+/// long as they read: an encoder of the test.
+async fn spawn_http_flv_origin() -> Result<(std::net::SocketAddr, CancellationToken)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let serving = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = serving.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, _)) => stream,
+                    Err(_) => break,
+                },
+            };
+            let serving = serving.clone();
+            tokio::spawn(async move {
+                let mut stream = accepted;
+                // A request ends with an empty line.
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 || request.len() > 16 * 1024 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                // The answer, then the file header with its audio and video
+                // flags and the leading tag size of zero.
+                let head = [
+                    &b"HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n"[..],
+                    &b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00"[..],
+                ]
+                .concat();
+                if stream.write_all(&head).await.is_err() {
+                    return;
+                }
+                let mut timestamp = 0_u32;
+                loop {
+                    if serving.is_cancelled() {
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let video =
+                        synctv_core_testing::avc_test_tag(timestamp, timestamp % 2_000 == 0);
+                    let audio = synctv_core_testing::aac_test_tag(timestamp);
+                    for (kind, payload) in [(9_u8, video), (8, audio)] {
+                        let size =
+                            u32::try_from(payload.len()).expect("a tag of the test is small");
+                        let mut tag = vec![
+                            kind,
+                            u8::try_from(size >> 16).expect("a tag of the test is small"),
+                            u8::try_from(size >> 8).expect("a tag of the test is small"),
+                            u8::try_from(size).expect("a tag of the test is small"),
+                            u8::try_from(timestamp >> 16).expect("a timestamp fits"),
+                            u8::try_from(timestamp >> 8).expect("a timestamp fits"),
+                            u8::try_from(timestamp & 0xff).expect("a timestamp fits"),
+                            u8::try_from(timestamp >> 24).expect("a timestamp fits"),
+                            0,
+                            0,
+                            0,
+                        ];
+                        tag.extend_from_slice(&payload);
+                        tag.extend_from_slice(&(size + 11).to_be_bytes());
+                        if stream.write_all(&tag).await.is_err() {
+                            let _ = stream.shutdown().await;
+                            return;
+                        }
+                    }
+                    timestamp = timestamp.wrapping_add(40);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            });
+        }
+    });
+    Ok((address, cancel))
+}
+
+/// A source of the test, pulled over HTTP-FLV from an origin of the test.
+fn pulled_source(origin: std::net::SocketAddr) -> synctv_core::models::LiveProxyMediaSourceConfig {
+    synctv_core::models::LiveProxyMediaSourceConfig {
+        source: synctv_core::models::ExternalLiveSourceConfig::HttpFlv {
+            url: format!("http://{origin}/live.flv"),
+        },
+    }
+}
+
+/// A source a replica pulls from its origin for the cluster is pulled by the
+/// replica a viewer asks once the replica that pulled it goes away without
+/// unregistering it: the viewer's session through the relay ends at once, and
+/// their next session is served from a pull on their own replica. Requires
+/// Docker (testcontainers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn a_pulled_source_moves_to_the_viewers_node_once_the_node_pulling_it_goes_away() -> Result<()>
+{
+    let (origin, origin_cancel) = spawn_http_flv_origin().await?;
+    let source = pulled_source(origin);
+    let mut cluster = ClusterWithAnAwayNode::start("livestream-cluster-source-away", true).await?;
+    cluster.node_a.pull(source.clone()).await?;
+    let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(first.node_id, "node-a");
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        Some(&source),
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+
+    cluster.node_a.crash();
+    let let_go_after = until_the_session_ends(&mut flv, Duration::from_secs(5)).await?;
+    eprintln!(
+        "a viewer of a source another node pulls was let go {let_go_after:?} after that node went away"
+    );
+    assert!(
+        let_go_after < Duration::from_secs(2),
+        "a viewer of a source another node pulls was let go {let_go_after:?} after that node went away"
+    );
+
+    // The viewer asks again, on their own replica: the source is pulled there.
+    let asked = Instant::now();
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        Some(&source),
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+    let served_after = asked.elapsed();
+    let holder = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(
+        holder.node_id, "node-b",
+        "the source is pulled on the node the viewer asks"
+    );
+    eprintln!(
+        "a viewer asking again was served from a pull on their own node {served_after:?} after asking"
+    );
+    assert!(
+        served_after < Duration::from_secs(5),
+        "a viewer asking again was served {served_after:?} after asking"
+    );
+
+    origin_cancel.cancel();
+    cluster.stop().await
+}
+
+/// A viewer who asks while the replica that pulls the source of their stream
+/// answers nothing, as one whose machine stops does, is served from a pull on
+/// their own replica: that replica is asked about at once, so the viewer does
+/// not wait for the silence to count as a failure. Requires Docker
+/// (testcontainers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires Docker (testcontainers)"]
+async fn a_pulled_source_is_served_while_the_node_pulling_it_answers_nothing() -> Result<()> {
+    let (origin, origin_cancel) = spawn_http_flv_origin().await?;
+    let source = pulled_source(origin);
+    let cluster = ClusterWithAnAwayNode::start("livestream-cluster-source-silent", true).await?;
+    cluster.node_a.pull(source.clone()).await?;
+    let first = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(first.node_id, "node-a");
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        Some(&source),
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+
+    cluster.node_a.fall_silent()?;
+    let asked = Instant::now();
+    let (mut flv, _guard) = FlvStreamingApi::create_session_with_pull(
+        &cluster.node_b.infrastructure,
+        ROOM,
+        MEDIA,
+        Some(&source),
+    )
+    .await?;
+    expect_flv_av(&mut flv).await?;
+    let served_after = asked.elapsed();
+    let holder = wait_for_publisher(&cluster.node_b.infrastructure, MEDIA).await?;
+    assert_eq!(
+        holder.node_id, "node-b",
+        "the source is pulled on the node the viewer asks"
+    );
+    eprintln!(
+        "a viewer asking while the node of their source answers nothing was served {served_after:?} after asking"
+    );
+    assert!(
+        served_after < Duration::from_secs(3),
+        "a viewer asking while the node of their source answers nothing waited {served_after:?}"
+    );
+
+    origin_cancel.cancel();
     cluster.stop().await
 }

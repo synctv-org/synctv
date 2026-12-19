@@ -809,6 +809,9 @@ pub struct LivestreamServer {
     /// Created early so it can be shared with auth callback before start().
     is_restarting_flag: Arc<AtomicBool>,
     lifecycle_tx: Option<mpsc::Sender<crate::relay::StreamLifecycleEvent>>,
+    /// The verdicts of the cluster on its nodes: they let a source be pulled
+    /// here again when the node that pulled it for the cluster went away.
+    node_verdicts: Option<std::sync::Arc<dyn crate::relay::NodeVerdicts>>,
     publisher_control: PublisherControlHandle,
     publisher_maintenance_rx: mpsc::Receiver<PublisherMaintenanceCommand>,
 }
@@ -830,9 +833,22 @@ impl LivestreamServer {
             srt_socket: None,
             is_restarting_flag: Arc::new(AtomicBool::new(false)),
             lifecycle_tx: None,
+            node_verdicts: None,
             publisher_control,
             publisher_maintenance_rx,
         }
+    }
+
+    /// Give the server what the cluster says about its nodes: a source that a
+    /// node the cluster reports gone pulled for the cluster is pulled here
+    /// when a viewer of this node asks for it.
+    #[must_use]
+    pub fn with_node_verdicts(
+        mut self,
+        verdicts: std::sync::Arc<dyn crate::relay::NodeVerdicts>,
+    ) -> Self {
+        self.node_verdicts = Some(verdicts);
+        self
     }
 
     /// Use a pre-bound TCP listener for RTMP instead of binding internally.
@@ -1454,23 +1470,25 @@ impl LivestreamServer {
                     .with_connection_pool(shared_grpc_pool),
             ));
         }
-        let infrastructure = Arc::new(
-            LiveStreamingInfrastructure::from_parts(
-                self.publisher_registry,
-                event_sender,
-                pull_manager.clone(),
-                external_publish_manager,
-                self.user_stream_tracker,
-                local_node_id,
-            )
-            .with_segment_manager(segment_manager)
-            .with_hls_stream_registry(stream_registry)
-            .with_hls_storage_backend(self.config.hls_storage_backend)
-            .with_hls_proxy(hls_proxy)
-            .with_webrtc_session_manager(webrtc_session_manager)
-            .with_webrtc_session_router(webrtc_session_router)
-            .with_transcode(transcode_manager),
-        );
+        let mut infrastructure = LiveStreamingInfrastructure::from_parts(
+            self.publisher_registry,
+            event_sender,
+            pull_manager.clone(),
+            external_publish_manager,
+            self.user_stream_tracker,
+            local_node_id,
+        )
+        .with_segment_manager(segment_manager)
+        .with_hls_stream_registry(stream_registry)
+        .with_hls_storage_backend(self.config.hls_storage_backend)
+        .with_hls_proxy(hls_proxy)
+        .with_webrtc_session_manager(webrtc_session_manager)
+        .with_webrtc_session_router(webrtc_session_router)
+        .with_transcode(transcode_manager);
+        if let Some(verdicts) = self.node_verdicts.clone() {
+            infrastructure = infrastructure.with_node_verdicts(verdicts);
+        }
+        let infrastructure = Arc::new(infrastructure);
 
         info!(
             "Livestream infrastructure initialized, RTMP server listening on rtmp://{}",

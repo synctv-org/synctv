@@ -52,6 +52,7 @@ fn sources(entries: SourceEntries) -> HashMap<(String, String), SourceState> {
                     source_video_bitrate_kbps: None,
                     metadata_checked: false,
                     source_has_no_video: false,
+                    leftovers_taken_back: false,
                 },
             )
         })
@@ -346,6 +347,7 @@ fn eligible_presets_filter_by_resolution_and_verdicts() {
         source_video_bitrate_kbps: None,
         metadata_checked: false,
         source_has_no_video: false,
+        leftovers_taken_back: false,
     };
     state.rungs.insert(
         "480p".to_string(),
@@ -495,6 +497,7 @@ fn bitrate_gate_skips_rungs_at_or_above_source_bitrate() {
         source_video_bitrate_kbps: Some(1000),
         metadata_checked: false,
         source_has_no_video: false,
+        leftovers_taken_back: false,
     };
     assert_eq!(eligible_presets_for(&presets, Some(&state)).len(), 0);
 
@@ -521,6 +524,7 @@ fn bitrate_gate_keeps_the_ladder_for_a_healthy_source() {
         source_video_bitrate_kbps: Some(8000),
         metadata_checked: false,
         source_has_no_video: false,
+        leftovers_taken_back: false,
     };
     assert_eq!(
         eligible_presets_for(&presets, Some(&state)).len(),
@@ -758,6 +762,7 @@ fn seed_lifecycle_source(manager: &super::TranscodeManager) {
             source_video_bitrate_kbps: Some(2500),
             metadata_checked: false,
             source_has_no_video: false,
+            leftovers_taken_back: false,
         },
     );
 }
@@ -1358,6 +1363,83 @@ impl OwnerNode {
         .await
     }
 
+    /// Publishes a 30 fps source of `resolution` the way a puller brings it
+    /// to this node: into the hub first, registered as this node's a moment
+    /// later. The hub's word of the publish goes out in between.
+    async fn publish_pulled(
+        &mut self,
+        events: &tokio::sync::broadcast::Sender<synctv_xiu::streamhub::define::BroadcastEvent>,
+        room: &str,
+        media: &str,
+        resolution: (u32, u32),
+    ) -> anyhow::Result<()> {
+        use synctv_xiu::streamhub::define::FrameData;
+
+        let (width, height) = resolution;
+        let mut properties = IndexMap::new();
+        properties.insert("width".to_string(), Amf0ValueType::Number(f64::from(width)));
+        properties.insert(
+            "height".to_string(),
+            Amf0ValueType::Number(f64::from(height)),
+        );
+        properties.insert("framerate".to_string(), Amf0ValueType::Number(30.0));
+        self.start_in_hub(room, media, properties, |timestamp| FrameData::Video {
+            timestamp,
+            data: bytes::Bytes::from_static(b"key frame"),
+        })
+        .await?;
+        source_published(events, room, media);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.register_source(room, media, "node").await
+    }
+
+    /// Registers qualities of `room`/`media` the way an owner that went away
+    /// without unregistering them leaves them.
+    async fn register_leftover_qualities(
+        &self,
+        room: &str,
+        media: &str,
+        rungs: &[(&str, &str)],
+    ) -> anyhow::Result<()> {
+        use crate::relay::registry_trait::StreamRegistryTrait as _;
+
+        for (rung, registered_by) in rungs {
+            assert!(
+                self.registry
+                    .try_activate_generation(
+                        room,
+                        &rung_stream_name(media, rung),
+                        registered_by,
+                        "7",
+                        "127.0.0.1:1936",
+                        &Uuid::new().to_string(),
+                    )
+                    .await?,
+                "the leftover quality takes its stream key"
+            );
+        }
+        Ok(())
+    }
+
+    /// Registers a source as `owner`'s.
+    async fn register_source(&self, room: &str, media: &str, owner: &str) -> anyhow::Result<()> {
+        use crate::relay::registry_trait::StreamRegistryTrait as _;
+
+        let registered = self
+            .registry
+            .try_activate_generation(
+                room,
+                media,
+                owner,
+                "7",
+                "127.0.0.1:1935",
+                &Uuid::new().to_string(),
+            )
+            .await?;
+        assert!(registered, "the source takes its stream key");
+        Ok(())
+    }
+
     /// Publishes a source without video the way encoders do: its metadata
     /// names no video field, and only audio frames follow it.
     async fn publish_audio_only(&mut self, room: &str, media: &str) -> anyhow::Result<()> {
@@ -1376,6 +1458,8 @@ impl OwnerNode {
         .await
     }
 
+    /// Registers a source as this node's, then publishes it into the hub, the
+    /// way an encoder's push arrives.
     async fn publish_source(
         &mut self,
         room: &str,
@@ -1383,24 +1467,22 @@ impl OwnerNode {
         properties: IndexMap<String, Amf0ValueType>,
         first_frame: fn(u32) -> synctv_xiu::streamhub::define::FrameData,
     ) -> anyhow::Result<()> {
-        use crate::relay::registry_trait::StreamRegistryTrait as _;
+        self.register_source(room, media, "node").await?;
+        self.start_in_hub(room, media, properties, first_frame)
+            .await
+    }
+
+    async fn start_in_hub(
+        &mut self,
+        room: &str,
+        media: &str,
+        properties: IndexMap<String, Amf0ValueType>,
+        first_frame: fn(u32) -> synctv_xiu::streamhub::define::FrameData,
+    ) -> anyhow::Result<()> {
         use synctv_xiu::rtmp::session::common::RtmpStreamHandler;
         use synctv_xiu::streamhub::define::{
             FrameData, NotifyInfo, PubDataType, PublishType, PublisherInfo, StreamHubEvent,
         };
-
-        let registered = self
-            .registry
-            .try_activate_generation(
-                room,
-                media,
-                "node",
-                "7",
-                "127.0.0.1:1935",
-                &Uuid::new().to_string(),
-            )
-            .await?;
-        assert!(registered, "the source takes its stream key");
 
         let mut writer = Amf0Writer::new();
         writer
@@ -1673,7 +1755,6 @@ async fn wait_until_no_rung_is_live(
 /// quality there instead of failing on the leftover.
 #[tokio::test]
 async fn an_owner_takes_back_the_qualities_an_earlier_owner_left() -> anyhow::Result<()> {
-    use crate::relay::registry_trait::StreamRegistryTrait as _;
     use synctv_xiu::streamhub::define::BroadcastEvent;
 
     let mut node = OwnerNode::new(1, &[("480p", 480), ("360p", 360)]);
@@ -1682,21 +1763,12 @@ async fn an_owner_takes_back_the_qualities_an_earlier_owner_left() -> anyhow::Re
 
     // The earlier owner's leftovers: one under its own node name, one under
     // this node's name from an earlier process of this node.
-    for (rung, registered_by) in [("480p", "node-that-went-away"), ("360p", "node")] {
-        assert!(
-            node.registry
-                .try_activate_generation(
-                    "room",
-                    &rung_stream_name("media", rung),
-                    registered_by,
-                    "7",
-                    "127.0.0.1:1936",
-                    &Uuid::new().to_string(),
-                )
-                .await?,
-            "the leftover quality takes its stream key"
-        );
-    }
+    node.register_leftover_qualities(
+        "room",
+        "media",
+        &[("480p", "node-that-went-away"), ("360p", "node")],
+    )
+    .await?;
     node.publish("room", "media", (1280, 720)).await?;
     source_published(&events, "room", "media");
     wait_until_no_rung_is_live(&node, "room", "media").await?;
@@ -1723,11 +1795,146 @@ async fn an_owner_takes_back_the_qualities_an_earlier_owner_left() -> anyhow::Re
     Ok(())
 }
 
+/// A puller publishes a source into its node's hub before the node registers
+/// as the owner, so the word of the publish is too early to take the qualities
+/// an earlier owner left back. The node that pulled the source takes them back
+/// as soon as its ladder is asked for, and lists none of them.
+#[tokio::test]
+async fn a_pulled_source_takes_back_the_leftover_qualities_as_its_ladder_is_asked_for()
+-> anyhow::Result<()> {
+    use synctv_xiu::streamhub::define::BroadcastEvent;
+
+    let mut node = OwnerNode::new(1, &[("480p", 480), ("360p", 360)]);
+    let (events, events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
+    node.register_leftover_qualities(
+        "room",
+        "media",
+        &[("480p", "node-that-went-away"), ("360p", "node")],
+    )
+    .await?;
+
+    node.publish_pulled(&events, "room", "media", (1280, 720))
+        .await?;
+    assert!(
+        node.rung_is_live("room", "media", "480p").await,
+        "the word of the publish came before the node was the owner"
+    );
+
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["480p", "360p"],
+        "the leftover qualities are taken back as the ladder is asked for, and none is live"
+    );
+    assert!(!node.rung_is_live("room", "media", "480p").await);
+    assert!(!node.rung_is_live("room", "media", "360p").await);
+    watcher.abort();
+    Ok(())
+}
+
+/// The first viewer after the takeover of a pulled source may pick a quality
+/// without asking for the ladder first: the pick takes the leftover back and
+/// starts the quality on the node that pulled the source.
+#[tokio::test]
+async fn a_pick_takes_back_the_leftover_quality_of_a_pulled_source_and_starts_it_here()
+-> anyhow::Result<()> {
+    use crate::relay::registry_trait::StreamRegistryTrait as _;
+    use synctv_xiu::streamhub::define::BroadcastEvent;
+
+    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+    let (events, _events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    node.register_leftover_qualities("room", "media", &[("480p", "node-that-went-away")])
+        .await?;
+    let leftover = node
+        .registry
+        .get_active_generation("room", &rung_stream_name("media", "480p"))
+        .await?
+        .expect("the leftover quality is registered");
+
+    node.publish_pulled(&events, "room", "media", (1280, 720))
+        .await?;
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+    wait_until_live(&node, "room", "media", "480p").await?;
+
+    let live = node
+        .registry
+        .get_active_generation("room", &rung_stream_name("media", "480p"))
+        .await?
+        .expect("the quality is live");
+    assert_eq!(live.node_id, "node", "the quality is the new owner's");
+    assert_ne!(
+        live.generation_id, leftover.generation_id,
+        "the quality was started here, not left as the earlier owner's registration"
+    );
+    Ok(())
+}
+
+/// A player that fetched its ladder before a replica went away asks the node
+/// that pulled the source since for the playlist of a quality that replica left
+/// registered: the registration is taken back instead of being served, and the
+/// quality is started where the player asks for it.
+#[tokio::test]
+async fn a_rung_playlist_takes_back_the_quality_a_gone_node_left() -> anyhow::Result<()> {
+    use crate::relay::registry_trait::StreamRegistryTrait as _;
+    use crate::{HlsStreamingApi, LiveStreamingInfrastructure, StreamTracker};
+    use std::sync::Arc;
+    use synctv_xiu::streamhub::define::BroadcastEvent;
+
+    let mut node = OwnerNode::new(1, &[("480p", 480)]);
+    let (events, _events_rx) = tokio::sync::broadcast::channel::<BroadcastEvent>(8);
+    node.register_leftover_qualities("room", "media", &[("480p", "node-that-went-away")])
+        .await?;
+    node.publish_pulled(&events, "room", "media", (1280, 720))
+        .await?;
+    let rung = rung_stream_name("media", "480p");
+    let leftover = node
+        .registry
+        .get_active_generation("room", &rung)
+        .await?
+        .expect("the leftover quality is registered");
+
+    let infrastructure = LiveStreamingInfrastructure::new(
+        node.manager.inner.registry.clone(),
+        node.manager.inner.stream_hub_event_sender.clone(),
+        std::sync::Arc::new(StreamTracker::new()),
+        "node".to_string(),
+        synctv_common::ssrf::SsrfGuard::disabled(),
+    )?
+    .with_transcode(Some(Arc::clone(&node.manager)));
+    let generation = HlsStreamingApi::rung_generation(
+        &infrastructure,
+        "room",
+        "media",
+        "480p",
+        "listed-generation",
+    )
+    .await?;
+
+    let live = node
+        .registry
+        .get_active_generation("room", &rung)
+        .await?
+        .expect("the quality is live on its new owner");
+    assert_eq!(live.node_id, "node", "the quality is the new owner's");
+    assert_ne!(
+        generation, leftover.generation_id,
+        "the leftover is not served"
+    );
+    assert_eq!(
+        generation, live.generation_id,
+        "the playlist names the quality started here"
+    );
+    Ok(())
+}
+
 /// A node that relays a source of another node publishes it into its own hub
-/// as well: the qualities of the owner are left alone there.
+/// as well: the qualities of the owner are left alone there, when the source
+/// publishes and when they are relied on.
 #[tokio::test]
 async fn a_node_that_relays_a_source_leaves_its_qualities_alone() -> anyhow::Result<()> {
-    use crate::relay::registry_trait::StreamRegistryTrait as _;
     use synctv_xiu::streamhub::define::BroadcastEvent;
 
     let node = OwnerNode::new(1, &[("480p", 480)]);
@@ -1735,27 +1942,30 @@ async fn a_node_that_relays_a_source_leaves_its_qualities_alone() -> anyhow::Res
     let watcher = node.manager.spawn_lifecycle_watcher(events_rx);
 
     // The source is the other node's, and so is its live quality.
-    for media in ["media", &rung_stream_name("media", "480p")] {
-        assert!(
-            node.registry
-                .try_activate_generation(
-                    "room",
-                    media,
-                    "other-node",
-                    "7",
-                    "127.0.0.1:1936",
-                    &Uuid::new().to_string(),
-                )
-                .await?,
-            "the source and its live quality are the other node's"
-        );
-    }
+    node.register_leftover_qualities("room", "media", &[("480p", "other-node")])
+        .await?;
+    node.register_source("room", "media", "other-node").await?;
 
     source_published(&events, "room", "media");
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         node.rung_is_live("room", "media", "480p").await,
         "the relay takes no quality back from the owner of the stream"
+    );
+
+    // A viewer on the relay node relying on the quality changes nothing.
+    let _viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+    assert_eq!(
+        node.manager.offered("room", "media").await?,
+        ["480p"],
+        "the owner's live quality is what a viewer on the relay may pick"
+    );
+    assert!(
+        node.rung_is_live("room", "media", "480p").await,
+        "a quality relied on is no leftover when its stream is another node's"
     );
     watcher.abort();
     Ok(())

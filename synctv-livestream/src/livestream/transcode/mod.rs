@@ -219,6 +219,10 @@ struct SourceState {
     /// transcode: its `onMetaData` says so, or it sent audio and no video
     /// frame while its shape was read.
     source_has_no_video: bool,
+    /// The qualities an earlier owner of the source left registered were
+    /// taken back since the source last started on this node, or this node
+    /// was found not to own the source. A new state has not checked yet.
+    leftovers_taken_back: bool,
 }
 
 struct ManagerInner {
@@ -547,6 +551,11 @@ impl TranscodeManager {
             });
         }
 
+        // A quality an earlier owner left registered is not one this node can
+        // serve: it is taken back before the ladder is read, so that none is
+        // listed or mistaken for one that needs no starting.
+        self.take_back_leftover_rungs(room_id, media_id).await;
+
         if !warm_wait.is_zero() {
             self.warm_best_rung(room_id, media_id, warm_wait).await;
         }
@@ -796,6 +805,11 @@ impl TranscodeManager {
         }
         let rung_key = rung_stream_name(media_id, rung);
 
+        // A quality an earlier owner of the source left registered is taken
+        // back first, when this node owns the source: picking it must start
+        // it here, not fail on the leftover.
+        self.take_back_leftover_rungs(room_id, media_id).await;
+
         // A rung that any node already registered needs no scheduling; the
         // normal serving/relay paths resolve it.
         if self.rung_is_registered(room_id, &rung_key).await {
@@ -1005,6 +1019,29 @@ impl TranscodeManager {
         )
     }
 
+    /// Marks a rung as one this node runs, for a test that registers a live
+    /// rung behind the manager's back: a registration of this node that it
+    /// does not run is one an earlier process of it left, and is taken back
+    /// when relied on.
+    #[cfg(test)]
+    pub(crate) fn note_rung_running(&self, room_id: &str, media_id: &str, rung: &str) {
+        let mut state = self.inner.state.lock().expect("transcode state poisoned");
+        let rung_state = state
+            .entry((room_id.to_string(), media_id.to_string()))
+            .or_default()
+            .rungs
+            .entry(rung.to_string())
+            .or_default();
+        *rung_state = RungState {
+            running: Some(RunningRung {
+                cancel: tokio_util::sync::CancellationToken::new(),
+                idle_since: None,
+                watched: true,
+            }),
+            ..RungState::default()
+        };
+    }
+
     /// Record that a source stream has ended on this node: cancel all its
     /// rungs and drop the bookkeeping.
     pub fn note_source_ended(&self, room_id: &str, media_id: &str) {
@@ -1026,6 +1063,7 @@ impl TranscodeManager {
             source.source_video_bitrate_kbps = None;
             source.source_has_no_video = false;
             source.metadata_checked = false;
+            source.leftovers_taken_back = false;
         }
         drop(state);
         self.inner.schedule_wake.notify_one();
@@ -1059,9 +1097,26 @@ impl TranscodeManager {
                 .shutdown
                 .clone()
                 .run_until_cancelled_owned(async move {
-                    manager.reclaim_leftover_rungs(&room_id, &media_id).await;
+                    manager.take_back_leftover_rungs(&room_id, &media_id).await;
                 }),
         );
+    }
+
+    /// Take the qualities an earlier owner of the source left registered back
+    /// before they are relied on: listed, picked, or asked for by playlist.
+    ///
+    /// A puller publishes a source into this node's hub before this node
+    /// registers as its owner, so the word of the publish can come too early
+    /// for the owner to be known. The check is kept until it has run with the
+    /// owner known, and runs again each time the source starts on this node;
+    /// in between it costs nothing.
+    pub async fn take_back_leftover_rungs(&self, room_id: &str, media_id: &str) {
+        if !self.inner.leftovers_pending(room_id, media_id) {
+            return;
+        }
+        if self.reclaim_leftover_rungs(room_id, media_id).await {
+            self.inner.note_leftovers_taken_back(room_id, media_id);
+        }
     }
 
     /// Take the qualities of a source back for the node the registry names
@@ -1071,7 +1126,10 @@ impl TranscodeManager {
     /// or under this node's from an earlier process of it. Listed as live,
     /// such a quality refused every pick until the registration's lease
     /// expired, which can be a heartbeat later than the source's own.
-    async fn reclaim_leftover_rungs(&self, room_id: &str, media_id: &str) {
+    ///
+    /// Returns whether the owner is known, which settles the question for this
+    /// source: another node's qualities are its own to run.
+    async fn reclaim_leftover_rungs(&self, room_id: &str, media_id: &str) -> bool {
         // A relay pull publishes a source of another node into this node's
         // hub as well: the node the registry names is the one to act.
         let owner = match self
@@ -1081,7 +1139,7 @@ impl TranscodeManager {
             .await
         {
             Ok(Some(owner)) => owner,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(error) => {
                 debug!(
                     room_id,
@@ -1089,11 +1147,11 @@ impl TranscodeManager {
                     %error,
                     "The owner of a source is unknown; its leftover qualities are left alone"
                 );
-                return;
+                return false;
             }
         };
         if owner.node_id != self.inner.local_node_id {
-            return;
+            return true;
         }
         for preset in &self.inner.config.presets {
             let rung_key = rung_stream_name(media_id, &preset.name);
@@ -1152,6 +1210,7 @@ impl TranscodeManager {
                 );
             }
         }
+        true
     }
 
     /// Consume hub publish lifecycle events to keep per-source session state
@@ -1381,6 +1440,28 @@ impl ManagerInner {
             cancel.cancel();
         }
         self.schedule_wake.notify_one();
+    }
+
+    /// Whether the qualities an earlier owner of the source left registered
+    /// still have to be taken back. A source without state here has not been
+    /// checked in its session.
+    fn leftovers_pending(&self, room_id: &str, media_id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("transcode state poisoned")
+            .get(&(room_id.to_string(), media_id.to_string()))
+            .is_none_or(|source| !source.leftovers_taken_back)
+    }
+
+    /// Record that the qualities of the source were taken back, or that there
+    /// are none this node could take back.
+    fn note_leftovers_taken_back(&self, room_id: &str, media_id: &str) {
+        self.state
+            .lock()
+            .expect("transcode state poisoned")
+            .entry((room_id.to_string(), media_id.to_string()))
+            .or_default()
+            .leftovers_taken_back = true;
     }
 
     /// Record a submission rejection (`job` is absent) or the outcome of

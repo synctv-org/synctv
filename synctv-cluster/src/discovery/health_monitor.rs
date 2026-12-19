@@ -563,6 +563,18 @@ impl HealthMonitor {
         now.saturating_sub(last) > stale_after_secs
     }
 
+    /// Whether the node statuses were read from the registry-backed node list
+    /// just now: the monitor refreshed them at least once, and the last
+    /// refresh is not stale.
+    ///
+    /// A decision that reads a node's absence or failure status as a fact
+    /// wants this: before the first refresh the statuses say nothing, and a
+    /// stale snapshot repeats what was true when it was taken.
+    #[must_use]
+    pub fn has_current_snapshot(&self) -> bool {
+        self.last_successful_refresh_at.load(Ordering::Relaxed) != 0 && !self.is_snapshot_stale()
+    }
+
     #[doc(hidden)]
     #[cfg(test)]
     pub fn test_set_last_successful_refresh_at(&self, unix_secs: u64) {
@@ -591,6 +603,10 @@ impl ClusterHealthRuntime for HealthMonitor {
 
     fn is_snapshot_stale(&self) -> bool {
         Self::is_snapshot_stale(self)
+    }
+
+    fn has_current_snapshot(&self) -> bool {
+        Self::has_current_snapshot(self)
     }
 }
 
@@ -917,6 +933,35 @@ mod tests {
         assert!(
             monitor.is_snapshot_stale(),
             "health snapshot should be stale after exceeding one monitor interval"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_snapshot_is_current_only_after_a_fresh_successful_refresh() -> Result<()> {
+        let registry = make_registry()?;
+        let monitor = HealthMonitor::new(registry, 10);
+
+        assert!(
+            !monitor.has_current_snapshot(),
+            "before the first refresh the statuses say nothing"
+        );
+
+        monitor
+            .last_successful_refresh_at
+            .store(current_unix_timestamp_secs(), Ordering::Relaxed);
+        assert!(
+            monitor.has_current_snapshot(),
+            "statuses read within one monitor interval are current"
+        );
+
+        monitor.last_successful_refresh_at.store(
+            current_unix_timestamp_secs().saturating_sub(11),
+            Ordering::Relaxed,
+        );
+        assert!(
+            !monitor.has_current_snapshot(),
+            "statuses older than one monitor interval are not current"
         );
         Ok(())
     }

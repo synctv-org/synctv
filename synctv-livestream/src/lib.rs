@@ -24,10 +24,11 @@ pub use livestream::webrtc_session_manager::{
     IceCandidateOutcome, WebRtcAnswer, WebRtcSessionConfig, WebRtcSessionManager,
 };
 pub use relay::{
-    ActiveStreamGeneration, LeaseRefreshOutcome, PUBLISHER_TTL_SECS, PublisherControlHandle,
-    PublisherStopOutcome, PublisherStopRequest, RegistryConnectionRuntime, StreamGeneration,
-    StreamGenerationRegistration, StreamLifecycleEvent, StreamRegistryTrait, WebRtcSessionKind,
-    WebRtcSessionOwner, local_stream_registry, shared_stream_registry,
+    ActiveStreamGeneration, LeaseRefreshOutcome, NodeVerdict, NodeVerdicts, PUBLISHER_TTL_SECS,
+    PublisherControlHandle, PublisherStopOutcome, PublisherStopRequest, RegistryConnectionRuntime,
+    StreamGeneration, StreamGenerationRegistration, StreamLifecycleEvent, StreamRegistryTrait,
+    WebRtcSessionKind, WebRtcSessionOwner, local_stream_registry, release_stream_of_gone_node,
+    shared_stream_registry,
 };
 pub use synctv_xiu::webrtc::{WebRtcConfig, WebRtcIceServer};
 pub use util::validate_hls_segment_name;

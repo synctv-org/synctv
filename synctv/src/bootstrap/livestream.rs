@@ -25,6 +25,10 @@ pub struct LivestreamInitOptions {
     pub hls_cleanup_leader: Arc<dyn synctv_core::service::LeaderCheck>,
     pub rtmp_listener: Option<tokio::net::TcpListener>,
     pub srt_socket: Option<tokio::net::UdpSocket>,
+    /// What the cluster says about its nodes, when the server is one of a
+    /// cluster. It lets a publisher take a stream over from a node the cluster
+    /// reports gone.
+    pub node_verdicts: Option<Arc<dyn synctv_livestream::NodeVerdicts>>,
 }
 
 struct CoreRegistryConnectionRuntime {
@@ -106,6 +110,7 @@ pub async fn init_livestream(
         hls_cleanup_leader,
         rtmp_listener,
         srt_socket,
+        node_verdicts,
     } = init_options;
 
     let shared_state_profile = SharedStateProfile::for_cluster_runtime(
@@ -258,6 +263,12 @@ pub async fn init_livestream(
         user_stream_index,
         publisher_control,
     });
+    // A publisher that reaches this replica can take over a stream from a
+    // replica the cluster reports gone.
+    let rtmp_auth_impl = match node_verdicts {
+        Some(verdicts) => rtmp_auth_impl.with_node_verdicts(verdicts),
+        None => rtmp_auth_impl,
+    };
     let rtmp_auth: Arc<dyn synctv_xiu::rtmp::auth::AuthCallback> = Arc::new(rtmp_auth_impl);
 
     // One-shot facade: start all xiu components

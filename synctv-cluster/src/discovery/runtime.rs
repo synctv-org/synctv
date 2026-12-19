@@ -41,4 +41,7 @@ pub trait ClusterHealthRuntime: Send + Sync {
     async fn get_all_status(&self) -> HashMap<String, NodeHealth>;
     async fn get_node_status(&self, node_id: &str) -> Option<NodeHealth>;
     fn is_snapshot_stale(&self) -> bool;
+    /// Whether the node statuses were read from the registry-backed node list
+    /// just now: refreshed at least once, and not stale.
+    fn has_current_snapshot(&self) -> bool;
 }

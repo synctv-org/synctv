@@ -1871,6 +1871,10 @@ impl Application {
                 }),
                 rtmp_listener,
                 srt_socket,
+                node_verdicts: cluster.health_monitor.clone().map(|health| {
+                    Arc::new(crate::rtmp_auth::ClusterNodeVerdicts(health))
+                        as Arc<dyn synctv_livestream::NodeVerdicts>
+                }),
             },
             &infra.node_id,
         )

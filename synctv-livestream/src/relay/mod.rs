@@ -3,6 +3,7 @@ pub(crate) mod in_memory_registry;
 pub(crate) mod publisher_manager;
 pub(crate) mod registry;
 pub(crate) mod registry_trait;
+pub(crate) mod stream_takeover;
 #[cfg(test)]
 pub(crate) mod test_registry;
 
@@ -20,6 +21,7 @@ pub use registry::{
 pub use registry_trait::{
     ActiveStreamGeneration, LeaseRefreshOutcome, StreamGenerationRegistration, StreamRegistryTrait,
 };
+pub use stream_takeover::{NodeVerdict, NodeVerdicts, release_stream_of_gone_node};
 
 #[cfg(test)]
 pub(crate) use test_registry::TestStreamRegistry;

@@ -235,6 +235,16 @@ Only the replica that owns a live stream runs ffmpeg for it. Size the workers of
 
 See [Live Transcoding (Quality Rungs)](../livestream/#live-transcoding-quality-rungs).
 
+## A Replica That Goes Away
+
+Each replica registers the live streams it serves in the publisher registry under a lease that outlasts short outages of Redis: a stream stays registered for five minutes without a heartbeat. A replica that stops without unregistering, because it crashed, therefore leaves its streams registered for up to that long. Its publishers do not wait for it.
+
+- Within about half a minute of a failure the cluster judges the replica gone: two probes of the health monitor in a row fail (they run every 15 seconds), or its entry in the node list expires (30 seconds without a heartbeat).
+- From then on a publisher that reaches another replica, or the same one after it restarted, takes the stream over. The registration of the replica that went away is released and the publisher registers in its place, and the qualities that replica left registered go with the stream. An encoder reconnects on its own, so a stream is back on another replica within about half a minute of the crash.
+- A replica the cluster reports alive keeps its streams. A second publisher of a stream is refused while the replica that serves it answers, as before.
+- A replica that restarts under the same node name, as a Kubernetes StatefulSet pod does, removes the registrations its earlier process left as it starts.
+- A stream whose publisher does not come back stays listed until its lease expires. A viewer who asks for it in that time gets an error that the stream is unavailable.
+
 ## Helm Checklist
 
 The Helm chart does not enable cluster mode by default. Before scaling replicas, explicitly set `config.cluster.enabled=true`. HLS can start with the publisher-node proxy model; when you need a more stable segment storage and recovery boundary, configure `shared_file` HLS or S3-backed HLS.

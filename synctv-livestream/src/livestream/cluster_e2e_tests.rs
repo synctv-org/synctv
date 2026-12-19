@@ -869,6 +869,10 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     .await
     .context("the owner did not bring the demanded rung live in time")??;
     expect_flv_av(&mut remote_flv).await?;
+    // The viewer stays across the steps below, which take longer than the
+    // patience of a reader that stalls: it keeps reading, as a player does,
+    // until it leaves.
+    let remote_viewer = tokio::spawn(async move { while remote_flv.recv().await.is_some() {} });
     wait_for_registry_absent(
         &node_b.infrastructure,
         &warmed_media_id,
@@ -978,7 +982,8 @@ async fn two_nodes_share_the_transcode_ladder_of_the_source_owner() -> Result<()
     // with the slot while the relay pull lingers, and the single slot then
     // goes to the quality the next viewer picks.
     drop(remote_guards);
-    drop(remote_flv);
+    remote_viewer.abort();
+    let _ = remote_viewer.await;
     let unwatched_at = Instant::now();
     wait_for_registry_absent(
         &node_b.infrastructure,

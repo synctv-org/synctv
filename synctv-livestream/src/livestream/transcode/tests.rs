@@ -1241,7 +1241,12 @@ async fn a_stream_that_is_not_live_has_no_ladder() -> anyhow::Result<()> {
 
 /// A transcode engine with a fixed number of slots whose jobs run until they
 /// are cancelled: what the scheduler needs to place, reject, and evict jobs.
-struct SlotWorker(std::sync::Arc<tokio::sync::Semaphore>);
+struct SlotWorker {
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+    /// When set, a cancelled job keeps its slot until a permit is added here:
+    /// a worker that takes a moment to let go of a job it was told to stop.
+    release: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+}
 
 impl super::TranscodeWorker for SlotWorker {
     fn name(&self) -> &'static str {
@@ -1257,10 +1262,11 @@ impl super::TranscodeWorker for SlotWorker {
         (super::TranscodeError, super::TranscodeInput),
     > {
         let permit = self
-            .0
+            .slots
             .clone()
             .try_acquire_owned()
             .map_err(|_full| (super::TranscodeError::CapacityExhausted, input))?;
+        let release = self.release.clone();
         let (output, receiver) = tokio::sync::mpsc::channel(4);
         let cancel = tokio_util::sync::CancellationToken::new();
         let job_cancel = cancel.clone();
@@ -1269,6 +1275,9 @@ impl super::TranscodeWorker for SlotWorker {
             let _guard = job_cancel.clone().drop_guard();
             let _permit = permit;
             job_cancel.cancelled().await;
+            if let Some(release) = release {
+                let _passed = release.acquire().await.expect("the gate is never closed");
+            }
             drop(output);
             let _ = done.send(Ok(()));
         });
@@ -1295,6 +1304,23 @@ struct OwnerNode {
 
 impl OwnerNode {
     fn new(slots: usize, presets: &[(&str, u32)]) -> Self {
+        Self::with_release_gate(slots, presets, false).0
+    }
+
+    /// A node whose worker keeps the slot of a job it was told to stop until
+    /// a permit is added to the returned gate.
+    fn new_slow_release(
+        slots: usize,
+        presets: &[(&str, u32)],
+    ) -> (Self, std::sync::Arc<tokio::sync::Semaphore>) {
+        Self::with_release_gate(slots, presets, true)
+    }
+
+    fn with_release_gate(
+        slots: usize,
+        presets: &[(&str, u32)],
+        slow_release: bool,
+    ) -> (Self, std::sync::Arc<tokio::sync::Semaphore>) {
         use crate::relay::in_memory_registry::InMemoryStreamRegistry;
 
         let (hub, events) = tokio::sync::mpsc::channel(256);
@@ -1318,24 +1344,29 @@ impl OwnerNode {
                 .collect(),
         };
         assert!(config.validate().is_empty());
+        let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let manager = super::TranscodeManager::new(
             config,
             // The engine above only labels the worker; the slot worker runs.
-            vec![std::sync::Arc::new(SlotWorker(std::sync::Arc::new(
-                tokio::sync::Semaphore::new(slots),
-            )))],
+            vec![std::sync::Arc::new(SlotWorker {
+                slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
+                release: slow_release.then(|| std::sync::Arc::clone(&release)),
+            })],
             registry.clone(),
             hub.clone(),
             "node".to_string(),
             "127.0.0.1:1935".to_string(),
         );
-        Self {
-            manager,
-            hub,
-            registry,
-            sources: Vec::new(),
-            _hub_task: hub_task,
-        }
+        (
+            Self {
+                manager,
+                hub,
+                registry,
+                sources: Vec::new(),
+                _hub_task: hub_task,
+            },
+            release,
+        )
     }
 
     /// Publishes a 30 fps source of `resolution` into the hub and registers
@@ -1558,6 +1589,34 @@ async fn wait_until_live(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(())
+}
+
+/// A viewer's pick of the 480p quality of `room`/`media`, on its own until it
+/// is waited on.
+fn pick_quality(
+    node: &OwnerNode,
+    room: &str,
+    media: &str,
+) -> tokio::task::JoinHandle<StreamResult<()>> {
+    let manager = std::sync::Arc::clone(&node.manager);
+    let (room, media) = (room.to_string(), media.to_string());
+    tokio::spawn(async move {
+        manager
+            .ensure_rung_stream(&room, &media, "480p")
+            .await
+            .map(|_guard| ())
+    })
+}
+
+/// Lets the scheduler and the requests in flight run while the paused clock
+/// passes `elapsed`, in steps short enough for each of their timers.
+async fn pass(elapsed: Duration) {
+    let mut left = elapsed;
+    while !left.is_zero() {
+        let step = left.min(Duration::from_millis(20));
+        tokio::time::sleep(step).await;
+        left -= step;
+    }
 }
 
 const LADDER_WAIT: Duration = Duration::from_secs(10);
@@ -2204,6 +2263,162 @@ async fn a_rung_someone_watches_keeps_its_slot() -> anyhow::Result<()> {
         .ensure_rung_stream("room", "other", "480p")
         .await?;
     wait_until_live(&node, "room", "other", "480p").await?;
+    Ok(())
+}
+
+/// A quality that is stopping has left the registry but still holds its
+/// worker's slot for a moment. A viewer who picks a quality in that moment is
+/// not told that every worker is busy: the pick waits for the slot, and the
+/// quality starts as soon as the worker has let go of it.
+#[tokio::test(start_paused = true)]
+async fn a_pick_waits_for_the_slot_of_a_quality_that_is_stopping() -> anyhow::Result<()> {
+    let (mut node, release) = OwnerNode::new_slow_release(1, &[("480p", 480)]);
+    node.publish("room", "media", (1920, 1080)).await?;
+    node.publish("room", "other", (1920, 1080)).await?;
+    assert_eq!(
+        node.manager.ladder("room", "media", LADDER_WAIT).await?,
+        ["480p"]
+    );
+    let viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+
+    // The watched quality idles out and is told to stop. Its worker keeps the
+    // slot: the scheduler measures the idle grace on the system clock, which
+    // the paused clock of this test does not move, so the rung is aged by hand.
+    drop(viewer);
+    {
+        let mut state = node
+            .manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned");
+        let rung = state
+            .get_mut(&("room".to_string(), "media".to_string()))
+            .and_then(|source| source.rungs.get_mut("480p"))
+            .expect("the rung somebody watched");
+        rung.running
+            .as_mut()
+            .expect("the rung runs until the scheduler stops it")
+            .idle_since = Some(
+            std::time::Instant::now()
+                .checked_sub(super::RUNG_IDLE_GRACE)
+                .expect("the clock reads from before the grace period"),
+        );
+    }
+    let is_stopping = || {
+        node.manager
+            .inner
+            .state
+            .lock()
+            .expect("transcode state poisoned")
+            .get(&("room".to_string(), "media".to_string()))
+            .and_then(|source| source.rungs.get("480p"))
+            .is_some_and(|rung| {
+                rung.running
+                    .as_ref()
+                    .is_some_and(|running| running.cancel.is_cancelled())
+            })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !is_stopping() {
+        if Instant::now() >= deadline {
+            anyhow::bail!("the idle rung was not stopped");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !node.rung_is_live("room", "media", "480p").await,
+        "a stopping quality is no longer listed"
+    );
+
+    // Another viewer picks a quality while the slot is still held. The
+    // scheduler weighs the pick and finds no slot; the pick asks again
+    // instead of being refused.
+    let pick = pick_quality(&node, "room", "other");
+    pass(Duration::from_millis(1200)).await;
+    assert!(
+        !pick.is_finished(),
+        "a pick is not refused while a worker is letting go of a stopped quality"
+    );
+    assert!(
+        is_stopping(),
+        "the worker keeps the slot until it has let go of the job"
+    );
+
+    // The worker lets go of the slot: the quality starts for the waiting viewer.
+    release.add_permits(1);
+    tokio::time::timeout(LADDER_WAIT, pick)
+        .await
+        .expect("the pick did not end")
+        .expect("the pick task panicked")?;
+    wait_until_live(&node, "room", "other", "480p").await?;
+    Ok(())
+}
+
+/// A stream that ends takes its qualities with it, but the worker of a quality
+/// holds its slot for a moment longer. A viewer who picks a quality of another
+/// stream in that moment is not told that every worker is busy either.
+#[tokio::test(start_paused = true)]
+async fn a_pick_waits_for_the_slot_of_a_quality_of_a_stream_that_ended() -> anyhow::Result<()> {
+    let (mut node, release) = OwnerNode::new_slow_release(1, &[("480p", 480)]);
+    node.publish("room", "media", (1920, 1080)).await?;
+    node.publish("room", "other", (1920, 1080)).await?;
+    assert_eq!(
+        node.manager.ladder("room", "media", LADDER_WAIT).await?,
+        ["480p"]
+    );
+    let viewer = node
+        .manager
+        .ensure_rung_stream("room", "media", "480p")
+        .await?;
+
+    // The stream ends: its quality is told to stop at once, and its worker
+    // keeps the slot.
+    drop(viewer);
+    node.manager.note_source_ended("room", "media");
+    pass(Duration::from_millis(400)).await;
+    assert!(
+        !node.rung_is_live("room", "media", "480p").await,
+        "the quality of an ended stream is no longer listed"
+    );
+
+    let pick = pick_quality(&node, "room", "other");
+    pass(Duration::from_millis(1200)).await;
+    assert!(
+        !pick.is_finished(),
+        "a pick is not refused while a worker is letting go of the quality of a stream that ended"
+    );
+    assert_eq!(
+        *node
+            .manager
+            .inner
+            .ended_source_jobs
+            .lock()
+            .expect("transcode state poisoned"),
+        1,
+        "the worker keeps the slot until it has let go of the job"
+    );
+
+    // The worker lets go of the slot: the quality starts for the waiting viewer.
+    release.add_permits(1);
+    tokio::time::timeout(LADDER_WAIT, pick)
+        .await
+        .expect("the pick did not end")
+        .expect("the pick task panicked")?;
+    wait_until_live(&node, "room", "other", "480p").await?;
+    assert_eq!(
+        *node
+            .manager
+            .inner
+            .ended_source_jobs
+            .lock()
+            .expect("transcode state poisoned"),
+        0,
+        "a job that let go of its slot is not counted any longer"
+    );
     Ok(())
 }
 

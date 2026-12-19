@@ -165,6 +165,7 @@ pub async fn get_rtmp_hls_playlist(
                     signature_expires_at,
                     route_provider: synctv_core::provider::RtmpProvider::PUBLIC_NAME.to_string(),
                     rung,
+                    source: None,
                 },
             )
             .await?

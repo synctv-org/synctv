@@ -389,6 +389,17 @@ pub struct LiveHlsMasterChunksRequest {
     pub external_source: Option<synctv_core::models::LiveProxyMediaSourceConfig>,
 }
 
+/// Tells where a live stream is pulled from, for a media playlist request
+/// that finds the node holding the stream gone. It is asked only then: the
+/// answer costs a lookup of the media.
+pub type LiveSourceResolver = Box<
+    dyn Fn() -> futures::future::BoxFuture<
+            'static,
+            Option<synctv_core::models::LiveProxyMediaSourceConfig>,
+        > + Send
+        + Sync,
+>;
+
 pub struct LiveHlsPlaylistChunksRequest {
     pub provider_name: String,
     pub room_id: RoomId,
@@ -401,6 +412,9 @@ pub struct LiveHlsPlaylistChunksRequest {
     pub route_provider: String,
     /// Transcode rung preset; `None` addresses the source quality.
     pub rung: Option<String>,
+    /// Where the stream is pulled from when it has to be pulled on this
+    /// node; `None` for a stream that is pushed to a replica.
+    pub source: Option<LiveSourceResolver>,
 }
 
 pub struct LiveHlsSegmentChunksRequest {
@@ -809,8 +823,8 @@ pub async fn get_live_hls_playlist_chunks(
     let rung = req.rung.clone();
     // The playlist of a rung is served from the rung's current generation: a
     // rung that is not live is brought live for it.
-    let generation_id = match rung.as_deref() {
-        Some(rung) => synctv_livestream::HlsStreamingApi::rung_generation(
+    let generation_id = if let Some(rung) = rung.as_deref() {
+        synctv_livestream::HlsStreamingApi::rung_generation(
             infrastructure,
             &req.room_id.to_string(),
             &req.media_id.to_string(),
@@ -818,8 +832,16 @@ pub async fn get_live_hls_playlist_chunks(
             &generation_id,
         )
         .await
-        .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))?,
-        None => generation_id,
+        .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))?
+    } else {
+        source_playlist_generation(
+            infrastructure,
+            &req.room_id.to_string(),
+            &req.media_id.to_string(),
+            &generation_id,
+            req.source.as_ref(),
+        )
+        .await?
     };
     let segment_claims = ProxyUrlClaims {
         provider: req.provider_name.clone(),
@@ -866,6 +888,71 @@ pub async fn get_live_hls_playlist_chunks(
     };
 
     Ok(hls_manifest_chunk_stream(content, 200, false))
+}
+
+/// The generation the media playlist of the source quality of a stream comes
+/// from.
+///
+/// A stream is registered again under a new generation whenever its encoder
+/// reconnects or another replica takes it over; the playlist is the one of
+/// the generation the stream is registered under, so that a player follows
+/// the stream under the URLs it holds. A source is pulled here for the
+/// request as it is for a master playlist: when the stream is registered
+/// nowhere, or when the node that holds it is gone. Only a media that has a
+/// source is asked about the node holding its stream, and where the stream
+/// is pulled from is looked up only once it is to be pulled here.
+async fn source_playlist_generation(
+    infrastructure: &Arc<synctv_livestream::LiveStreamingInfrastructure>,
+    room_id: &str,
+    media_id: &str,
+    listed_generation_id: &str,
+    source: Option<&LiveSourceResolver>,
+) -> Result<String, ApiError> {
+    async fn current(
+        infrastructure: &Arc<synctv_livestream::LiveStreamingInfrastructure>,
+        room_id: &str,
+        media_id: &str,
+        listed_generation_id: &str,
+    ) -> Result<String, ApiError> {
+        synctv_livestream::HlsStreamingApi::source_generation_of(
+            infrastructure,
+            room_id,
+            media_id,
+            listed_generation_id,
+        )
+        .await
+        .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))
+    }
+    let backend_error =
+        |error: anyhow::Error| crate::impls::map_livestream_backend_error(error.as_ref());
+    let Some(resolve) = source else {
+        return current(infrastructure, room_id, media_id, listed_generation_id).await;
+    };
+    let pull_here = synctv_livestream::HlsStreamingApi::source_is_to_be_pulled_here(
+        infrastructure,
+        room_id,
+        media_id,
+    )
+    .await
+    .map_err(backend_error)?;
+    if !pull_here {
+        return current(infrastructure, room_id, media_id, listed_generation_id).await;
+    }
+    if let Some(source) = resolve().await {
+        synctv_livestream::HlsStreamingApi::source_generation(
+            infrastructure,
+            room_id,
+            media_id,
+            listed_generation_id,
+            &source,
+        )
+        .await
+        .map_err(backend_error)
+    } else {
+        // A stream nobody pulls from an origin comes back when its
+        // publisher reconnects.
+        Ok(listed_generation_id.to_string())
+    }
 }
 
 pub async fn get_live_hls_segment_chunks(

@@ -201,6 +201,15 @@ impl RungState {
                 && self.waiting_viewers == 0
         })
     }
+
+    /// Whether the rung was told to stop and its worker has not let go of its
+    /// slot yet. A rung that stops has already left the registry, so this is
+    /// the only sign that a slot is about to be free.
+    fn is_stopping(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.cancel.is_cancelled())
+    }
 }
 
 #[derive(Default)]
@@ -242,6 +251,11 @@ struct ManagerInner {
     /// to yield its slot, and no job has started or ended since. Requests read
     /// it to answer at once instead of waiting for a rung that cannot start.
     capacity_saturated: Mutex<Option<std::time::Instant>>,
+    /// Jobs of sources that ended on this node which were told to stop and
+    /// have not let go of their slot yet. Their rungs left the state with
+    /// their source, so they are counted here to stay visible to the
+    /// scheduler.
+    ended_source_jobs: Mutex<usize>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
 }
@@ -413,6 +427,7 @@ impl TranscodeManager {
             state: Mutex::new(HashMap::new()),
             schedule_wake: Notify::new(),
             capacity_saturated: Mutex::new(None),
+            ended_source_jobs: Mutex::new(0),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
         });
@@ -1280,14 +1295,15 @@ impl ManagerInner {
 
     /// Whether no rung can start for a viewer who arrived at `arrived`: a
     /// placement since then found every worker at capacity, no job has started
-    /// or ended since, and no rung would give up its slot for a viewer.
+    /// or ended since, and no slot is being or about to be given up for a
+    /// viewer.
     fn no_capacity_for_viewer(&self, arrived: std::time::Instant) -> bool {
         let saturated = self
             .capacity_saturated
             .lock()
             .expect("transcode capacity poisoned")
             .is_some_and(|since| since >= arrived);
-        if !saturated {
+        if !saturated || self.slot_releasing() {
             return false;
         }
         let state = self.state.lock().expect("transcode state poisoned");
@@ -1395,6 +1411,26 @@ impl ManagerInner {
         stopped.map(|(key, rung, _)| (key, rung))
     }
 
+    /// Whether a worker is letting go of the slot of a job it was told to
+    /// stop: a rung that is stopping, or a job of a source that just ended on
+    /// this node and took its rungs out of the state with it.
+    fn slot_releasing(&self) -> bool {
+        if *self
+            .ended_source_jobs
+            .lock()
+            .expect("transcode state poisoned")
+            > 0
+        {
+            return true;
+        }
+        self.state
+            .lock()
+            .expect("transcode state poisoned")
+            .values()
+            .flat_map(|source| source.rungs.values())
+            .any(RungState::is_stopping)
+    }
+
     fn add_viewer(&self, room_id: &str, media_id: &str, rung: &str, role: ViewerRole) {
         let mut state = self.state.lock().expect("transcode state poisoned");
         let source = state
@@ -1436,6 +1472,14 @@ impl ManagerInner {
                         .collect::<Vec<_>>()
                 })
         };
+        // The jobs keep their slots until they stop, and no longer show in
+        // the state: count them until they do.
+        if !cancels.is_empty() {
+            *self
+                .ended_source_jobs
+                .lock()
+                .expect("transcode state poisoned") += cancels.len();
+        }
         for cancel in cancels {
             cancel.cancel();
         }
@@ -1475,15 +1519,20 @@ impl ManagerInner {
         outcome: &Result<(), TranscodeError>,
     ) {
         let mut wake = false;
-        {
+        // Whether the source of the job ended meanwhile and its state went
+        // with it: the job was then counted as one still holding a slot.
+        let source_ended = {
             let mut state = self.state.lock().expect("transcode state poisoned");
             let now = std::time::Instant::now();
             let key = (room_id.to_string(), media_id.to_string());
-            if let Some(rung_state) = state
+            let recorded = state
                 .get_mut(&key)
                 .and_then(|source| source.rungs.get_mut(rung))
-                && rung_state.running.as_ref().map(|running| &running.cancel) == job
-            {
+                .filter(|rung_state| {
+                    rung_state.running.as_ref().map(|running| &running.cancel) == job
+                });
+            let mut source_ended = false;
+            if let Some(rung_state) = recorded {
                 rung_state.running = None;
                 wake = true;
                 match outcome {
@@ -1502,8 +1551,18 @@ impl ManagerInner {
                         rung_state.last_failure = Some(now);
                     }
                 }
+            } else {
+                source_ended = job.is_some();
             }
             prune_source(&mut state, &key);
+            source_ended
+        };
+        if source_ended {
+            let mut ending = self
+                .ended_source_jobs
+                .lock()
+                .expect("transcode state poisoned");
+            *ending = ending.saturating_sub(1);
         }
         // A slot this job held is free again, whatever became of the
         // bookkeeping of its stream: the source may have ended meanwhile.
@@ -1531,23 +1590,37 @@ async fn scheduler_loop(inner: Arc<ManagerInner>) {
 async fn scheduler_tick(inner: &Arc<ManagerInner>) {
     let now = std::time::Instant::now();
 
-    // Cancel rungs idle past the grace period.
-    let idle_cancels = {
+    // Stop rungs idle past the grace period. One already told to stop is
+    // leaving on its own.
+    let idle_stops = {
         let state = inner.state.lock().expect("transcode state poisoned");
         state
-            .values()
-            .flat_map(|source| source.rungs.values())
-            .filter_map(|rung_state| rung_state.running.as_ref())
-            .filter(|running| {
-                running
-                    .idle_since
-                    .is_some_and(|idle_since| now.duration_since(idle_since) >= RUNG_IDLE_GRACE)
+            .iter()
+            .flat_map(|((room_id, media_id), source)| {
+                source.rungs.iter().filter_map(move |(rung, rung_state)| {
+                    let running = rung_state.running.as_ref()?;
+                    (!running.cancel.is_cancelled()
+                        && running.idle_since.is_some_and(|idle_since| {
+                            now.duration_since(idle_since) >= RUNG_IDLE_GRACE
+                        }))
+                    .then(|| {
+                        (
+                            (room_id.clone(), media_id.clone()),
+                            rung.clone(),
+                            running.cancel.clone(),
+                        )
+                    })
+                })
             })
-            .map(|running| running.cancel.clone())
             .collect::<Vec<_>>()
     };
-    for cancel in idle_cancels {
-        info!("Stopping idle transcode rung");
+    for ((room_id, media_id), rung, cancel) in idle_stops {
+        info!(
+            room_id = %room_id,
+            media_id = %media_id,
+            rung = %rung,
+            "Stopping idle transcode rung"
+        );
         cancel.cancel();
     }
 
@@ -1679,20 +1752,16 @@ async fn scheduler_tick(inner: &Arc<ManagerInner>) {
 
     let Some((handle, output, worker_label)) = started else {
         if at_capacity {
-            if let Some((key, yielded_rung)) = inner.yield_unwatched_rung() {
-                // Try again once the slot is released rather than after the
-                // capacity backoff.
+            // A rung nobody watches gives up its slot for the waiting viewer.
+            // A job that is stopping gives it up in a moment, whether its rung
+            // idled out or its source just ended. Either way the job is placed
+            // again once the slot is released, rather than after the capacity
+            // backoff.
+            let yielded = inner.yield_unwatched_rung().is_some();
+            if yielded || inner.slot_releasing() {
                 let deadline = tokio::time::Instant::now() + SLOT_RELEASE_WAIT;
-                loop {
-                    let released = {
-                        let state = inner.state.lock().expect("transcode state poisoned");
-                        state
-                            .get(&key)
-                            .and_then(|source| source.rungs.get(&yielded_rung))
-                            .and_then(|rung_state| rung_state.running.as_ref())
-                            .is_none()
-                    };
-                    if released || tokio::time::Instant::now() >= deadline {
+                while inner.slot_releasing() {
+                    if tokio::time::Instant::now() >= deadline {
                         break;
                     }
                     tokio::time::sleep(RUNG_READY_POLL).await;

@@ -450,16 +450,50 @@ pub(crate) fn hls_playlist_resource(generation_id: &str, rung: Option<&str>) -> 
     }
 }
 
-/// Signed resource for a live HLS segment.
-pub(crate) fn hls_segment_resource(
-    generation_id: &str,
-    segment_name: &str,
-    rung: Option<&str>,
-) -> String {
+/// Signed resource for the segments of a live HLS generation.
+///
+/// One resource covers every segment of the generation. A replica that
+/// relays the stream signs a single URL with a placeholder in place of the
+/// segment name and has the node that holds the stream write the names into
+/// the playlist, so the signature cannot depend on a name the replica does
+/// not know when it signs.
+pub(crate) fn hls_segment_resource(generation_id: &str, rung: Option<&str>) -> String {
     match rung {
-        Some(rung) => format!("hls/{generation_id}/{rung}/{segment_name}"),
-        None => format!("hls/{generation_id}/{segment_name}"),
+        Some(rung) => format!("hls/{generation_id}/{rung}/segments"),
+        None => format!("hls/{generation_id}/segments"),
     }
+}
+
+/// Where a live HLS playlist is served: the parts of its URL the signature
+/// does not cover.
+#[derive(Clone, Copy)]
+struct LiveHlsSegmentRoute<'a> {
+    room_id: &'a str,
+    route_provider: &'a str,
+    generation_id: &'a str,
+    rung: Option<&'a str>,
+}
+
+/// The URL of one part of a live HLS playlist, signed with `claims` for the
+/// segments of its generation.
+fn live_hls_part_url(
+    signing_key: &ProxySigningKey,
+    claims: &ProxyUrlClaims,
+    route: LiveHlsSegmentRoute<'_>,
+    part_name: &str,
+    extension: &str,
+) -> String {
+    let segment_name = format!("{part_name}.{extension}");
+    let signed_query = signing_key.build_signed_playback_query(claims);
+    build_hls_segment_path(
+        route.room_id,
+        route.route_provider,
+        &claims.version,
+        route.generation_id,
+        &segment_name,
+        route.rung,
+        &signed_query,
+    )
 }
 
 /// Total bitrate advertised for a rung in an HLS master playlist, taken from
@@ -787,6 +821,21 @@ pub async fn get_live_hls_playlist_chunks(
         .map_err(|error| crate::impls::map_livestream_backend_error(error.as_ref()))?,
         None => generation_id,
     };
+    let segment_claims = ProxyUrlClaims {
+        provider: req.provider_name.clone(),
+        version: req.version.clone(),
+        resource: hls_segment_resource(&generation_id, rung.as_deref()),
+        room_id: req.signature_room_id.clone(),
+        user_id: req.signature_user_id.clone(),
+        expires_at: media_expires_at,
+        target_url: None,
+    };
+    let segment_route = LiveHlsSegmentRoute {
+        room_id: &req.signature_room_id,
+        route_provider: &req.route_provider,
+        generation_id: &generation_id,
+        rung: rung.as_deref(),
+    };
     let playlist = synctv_livestream::HlsStreamingApi::generate_playlist(
         infrastructure,
         &req.room_id.to_string(),
@@ -798,25 +847,12 @@ pub async fn get_live_hls_playlist_chunks(
             } else {
                 part.extension()
             };
-            let segment_name = format!("{part_name}.{extension}");
-            let claims = ProxyUrlClaims {
-                provider: req.provider_name.clone(),
-                version: req.version.clone(),
-                resource: hls_segment_resource(&generation_id, &segment_name, rung.as_deref()),
-                room_id: req.signature_room_id.clone(),
-                user_id: req.signature_user_id.clone(),
-                expires_at: media_expires_at,
-                target_url: None,
-            };
-            let signed_query = deps.proxy_signing_key.build_signed_playback_query(&claims);
-            build_hls_segment_path(
-                &claims.room_id,
-                &req.route_provider,
-                &req.version,
-                &generation_id,
-                &segment_name,
-                rung.as_deref(),
-                &signed_query,
+            live_hls_part_url(
+                deps.proxy_signing_key,
+                &segment_claims,
+                segment_route,
+                part_name,
+                extension,
             )
         },
     )
@@ -1994,13 +2030,76 @@ mod tests {
         );
 
         assert_eq!(
-            hls_segment_resource("gen1", "seg0.ts", None),
-            "hls/gen1/seg0.ts".to_string()
+            hls_segment_resource("gen1", None),
+            "hls/gen1/segments".to_string()
         );
         assert_eq!(
-            hls_segment_resource("gen1", "seg0.ts", Some("360p")),
-            "hls/gen1/360p/seg0.ts".to_string()
+            hls_segment_resource("gen1", Some("360p")),
+            "hls/gen1/360p/segments".to_string()
         );
+    }
+
+    /// A replica that relays a live stream signs one URL with a placeholder in
+    /// place of the segment name and has the node that holds the stream write
+    /// the names into the playlist: every segment URL of that playlist has to
+    /// verify on the replica, and only for the generation it was signed for.
+    #[test]
+    fn a_relayed_live_playlist_signs_every_segment_of_its_generation() -> anyhow::Result<()> {
+        use crate::proxy_signature::ProxySigningKeyQueryExt as _;
+
+        let signing_key =
+            ProxySigningKey::try_derive_from(b"test-secret-key-for-relayed-live-segments")?;
+        let expires_at = synctv_core::SystemClock.now().timestamp() + 120;
+        for (generation_id, rung) in [("gen1", None), ("gen2", Some("360p"))] {
+            let resource = hls_segment_resource(generation_id, rung);
+            let claims = ProxyUrlClaims {
+                provider: "live-proxy".to_string(),
+                version: "v1".to_string(),
+                resource: resource.clone(),
+                room_id: "room-1".to_string(),
+                user_id: "user-1".to_string(),
+                expires_at,
+                target_url: None,
+            };
+            let route = LiveHlsSegmentRoute {
+                room_id: "room-1",
+                route_provider: "live-proxy",
+                generation_id,
+                rung,
+            };
+
+            // What the relaying replica hands the node that holds the stream.
+            let template = live_hls_part_url(&signing_key, &claims, route, "__PLACEHOLDER__", "ts");
+            let (base, suffix) = template
+                .rsplit_once("__PLACEHOLDER__")
+                .expect("the template names where the segment name goes");
+
+            // What that node writes into the playlist, once per segment.
+            for name in ["1719380012_Ab3Cd4", "1719380014_Ef5Gh6"] {
+                let url = format!("{base}{name}{suffix}");
+                let (path, query) = url.split_once('?').expect("the URL is signed");
+                assert!(path.ends_with(&format!("/{name}.ts")), "{path}");
+                signing_key
+                    .parse_and_verify_playback_query(query, "live-proxy", "v1", &resource, "room-1")
+                    .unwrap_or_else(|error| {
+                        panic!("a segment URL of {generation_id} verifies on the replica: {error}")
+                    });
+                let other = hls_segment_resource("another-generation", rung);
+                assert!(
+                    signing_key
+                        .parse_and_verify_playback_query(
+                            query,
+                            "live-proxy",
+                            "v1",
+                            &other,
+                            "room-1"
+                        )
+                        .is_err(),
+                    "a segment URL does not open another generation"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn start_mock_server() -> MockServer {

@@ -308,11 +308,7 @@ async fn resolve_live_proxy_hls_segment_action(
         deps,
         PlaybackProviderAccessRequest {
             version: &req.version,
-            resource: hls_segment_resource(
-                &req.generation_id,
-                &req.segment_name,
-                optional_rung(&req.rung).as_deref(),
-            ),
+            resource: hls_segment_resource(&req.generation_id, optional_rung(&req.rung).as_deref()),
             signature: &req.sig,
             user_id: &req.uid,
             room_id: &req.rid,
